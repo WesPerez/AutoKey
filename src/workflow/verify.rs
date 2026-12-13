@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Request {
+    pub mode: MatchMode,
     pub pictures: Vec<Picture>,
     pub threshold: u16,
     pub region: Option<Region>,
@@ -17,12 +18,16 @@ impl Request {
         mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
     ) -> Result<String> {
         check()?;
-        let templates = self
-            .pictures
-            .iter()
-            .map(|p| vision::Template::new(&p.decode()?))
-            .collect::<Result<Vec<_>>>()?;
-        let matcher = vision::Matcher::prepare(&templates, self.threshold)?;
+        let spec = recognition::Recognition {
+            mode: self.mode,
+            pictures: &self.pictures,
+            threshold: self.threshold,
+            region: self.region,
+            timeout_ms: (self.mode == MatchMode::Unique).then_some(self.timeout_ms),
+            poll_ms: self.poll_ms,
+        };
+        spec.validate()?;
+        let matcher = spec.prepare(&mut 0, &mut check)?;
         // Match execution's initial repaint settling period. The editor has
         // already been hidden, so its pixels cannot mask the first target frame.
         wait(Duration::from_millis(100), &mut check)?;
@@ -77,7 +82,9 @@ impl Request {
             return Ok(match hit {
                 Some(h) => format!(
                     "{} {:.2}% · 中心 {:?} · {:.1} ms（仅验证，未点击）",
-                    if h.ambiguous {
+                    if self.mode == MatchMode::Presence {
+                        "图片已出现，可继续下一步"
+                    } else if h.ambiguous {
                         "多个目标，禁止点击"
                     } else {
                         "唯一匹配"
@@ -134,6 +141,7 @@ mod tests {
         image::imageops::replace(&mut frame, &template, 91, 43);
         (
             Request {
+                mode: MatchMode::Unique,
                 pictures: vec![Picture::from_image("验证模板".into(), &template).unwrap()],
                 threshold: 980,
                 region: None,

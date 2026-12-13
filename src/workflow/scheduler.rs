@@ -79,7 +79,11 @@ impl TaskStatus {
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct Scheduled {
-    task: Task,
+    id: u64,
+    name: String,
+    interval_ms: u32,
+    workflow: Workflow,
+    round: Round,
     due: Instant,
     remaining: Option<u32>,
 }
@@ -89,21 +93,13 @@ struct Queue {
 }
 impl Queue {
     fn add(&mut self, task: Task, once: bool) -> Result<bool> {
-        if self.tasks.iter().any(|t| t.task.id == task.id) {
+        if self.tasks.iter().any(|t| t.id == task.id) {
             return Ok(false);
         }
         ensure!(self.tasks.len() < 32, "最多同时启动 32 个任务");
-        ensure!(
-            (100..=86_400_000).contains(&task.interval_ms),
-            "任务间隔须在 0.1 秒到 24 小时之间"
-        );
-        ensure!(
-            task.repeat_count <= 1_000_000,
-            "运行次数最多为 1000000 次，0 表示持续循环"
-        );
-        ensure!(task.start_delay_ms <= 86_400_000, "启动延迟最多为 24 小时");
-        task.workflow().validate()?;
-        task.workflow().validate_key_flow()?;
+        task.validate_schedule()?;
+        let workflow = Workflow { steps: task.steps };
+        workflow.validate_run()?;
         let remaining = if once {
             Some(1)
         } else {
@@ -111,7 +107,11 @@ impl Queue {
         };
         let due = Instant::now() + Duration::from_millis(u64::from(task.start_delay_ms));
         self.tasks.push(Scheduled {
-            task,
+            id: task.id,
+            name: task.name,
+            interval_ms: task.interval_ms,
+            workflow,
+            round: Round::default(),
             due,
             remaining,
         });
@@ -125,17 +125,27 @@ impl Queue {
             .map(|(i, _)| i)
     }
     fn stop(&mut self, id: u64) {
-        self.tasks.retain(|t| t.task.id != id);
+        self.tasks.retain(|t| t.id != id);
+    }
+    fn park(&mut self, index: usize, due: Instant) {
+        self.tasks[index].due = due;
+        // All waiting tasks share one 32 MiB negative-frame budget. Dropping
+        // a cache entry only means more work on that task's next check.
+        let total: usize = self.tasks.iter().map(|t| t.round.cached_bytes()).sum();
+        if total > 32 * 1024 * 1024 {
+            self.tasks[index].round.discard_frame();
+        }
     }
     fn finish(&mut self, id: u64, now: Instant) {
-        if let Some(t) = self.tasks.iter_mut().find(|t| t.task.id == id) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             if t.remaining == Some(1) {
                 self.stop(id);
             } else {
                 if let Some(remaining) = &mut t.remaining {
                     *remaining -= 1;
                 }
-                t.due = now + Duration::from_millis(u64::from(t.task.interval_ms));
+                t.round = Round::default();
+                t.due = now + Duration::from_millis(u64::from(t.interval_ms));
             }
         }
     }
@@ -161,7 +171,19 @@ pub fn run(
         binding,
         output,
         status,
-        execute_task,
+        |workflow, round, commands, binding, snapshot, output, status, id| {
+            execute_slice(
+                workflow,
+                round,
+                commands,
+                binding,
+                snapshot,
+                output,
+                status,
+                id,
+                |snap, check| platform::capture(binding, snap, check),
+            )
+        },
     )
 }
 
@@ -177,6 +199,7 @@ fn run_with_executor(
     status: &RwLock<String>,
     mut execute: impl FnMut(
         &Workflow,
+        &mut Round,
         &Receiver<AppCommand>,
         &Arc<WindowBinding>,
         BindingSnapshot,
@@ -196,7 +219,7 @@ fn run_with_executor(
     loop {
         while let Some(command) = pending.pop_front() {
             let command = if let AppCommand::ToggleTask(id) = command {
-                if queue.tasks.iter().any(|t| t.task.id == id) {
+                if queue.tasks.iter().any(|t| t.id == id) {
                     AppCommand::StopTask(id)
                 } else {
                     AppCommand::StartTask(id)
@@ -211,12 +234,15 @@ fn run_with_executor(
                 }
                 AppCommand::Stop | AppCommand::StopWorkflow | AppCommand::ToggleWorkflow => {
                     queue.tasks.clear();
+                    *status.write() = "任务编排已停止".into();
                     pending.clear();
                 }
                 AppCommand::StopTask(id) => {
                     queue.stop(id);
-                    if let Some(view) = RUNTIME.write().get_mut(&id) {
+                    if let Some(view) = RUNTIME.write().get_mut(&id).filter(|v| v.active) {
+                        *status.write() = format!("{} · 已停止", view.name);
                         view.active = false;
+                        view.deadline = None;
                         view.next_due = None;
                         view.message = "已停止".into();
                     }
@@ -271,12 +297,12 @@ fn run_with_executor(
                                 view.total_runs = queue
                                     .tasks
                                     .iter()
-                                    .find(|t| t.task.id == id)
+                                    .find(|t| t.id == id)
                                     .and_then(|t| t.remaining);
                                 view.phase = "启动等待".into();
                                 view.active = true;
                                 view.next_due =
-                                    queue.tasks.iter().find(|t| t.task.id == id).map(|t| t.due);
+                                    queue.tasks.iter().find(|t| t.id == id).map(|t| t.due);
                                 view.message = "等待第 1 轮".into();
                                 crate::logging::log_event(
                                     "workflow_task",
@@ -336,26 +362,29 @@ fn run_with_executor(
             }
             continue;
         }
-        let task = queue.tasks[index].task.clone();
+        let task = &mut queue.tasks[index];
         let id = task.id;
         let _log_context = crate::logging::task_step(id, 0);
-        if let Some(view) = RUNTIME.write().get_mut(&id) {
-            view.message = format!("正在执行第 {} 轮", view.finished_rounds() + 1);
-            view.next_due = None;
-            view.phase = "准备执行".into();
-            view.deadline = None;
-            view.step = 0;
-        }
         let run_number = RUNTIME
             .read()
             .get(&id)
             .map_or(1, |s| s.finished_rounds() + 1);
-        crate::logging::log_event(
-            "workflow_task",
-            &format!("task_id={id} event=run_started round={run_number}"),
-        );
+        if !task.round.is_waiting() {
+            if let Some(view) = RUNTIME.write().get_mut(&id) {
+                view.message = format!("正在执行第 {} 轮", view.finished_rounds() + 1);
+                view.next_due = None;
+                view.phase = "准备执行".into();
+                view.deadline = None;
+                view.step = 0;
+            }
+            crate::logging::log_event(
+                "workflow_task",
+                &format!("task_id={id} event=run_started round={run_number}"),
+            );
+        }
         let outcome = execute(
-            &task.workflow(),
+            &task.workflow,
+            &mut task.round,
             commands,
             binding,
             snapshot.clone(),
@@ -363,6 +392,19 @@ fn run_with_executor(
             status,
             id,
         );
+        let cancelled = outcome.stopped
+            || outcome.exit
+            || outcome.stop_all
+            || !binding.is_current(&snapshot)
+            || !tasks.read().tasks.iter().any(|task| task.id == id);
+        if let Ok(Progress::Waiting(due)) = &outcome.result {
+            if !cancelled {
+                queue.park(index, *due);
+                pending.extend(outcome.pending);
+                continue;
+            }
+        }
+        let name = task.name.clone();
         // A repeated click on the running task's start button must not enqueue
         // another run after this one-shot task has just completed.
         let mut pending_commands = Vec::new();
@@ -378,7 +420,7 @@ fn run_with_executor(
                             .tasks
                             .iter()
                             .filter(|task| {
-                                task.enabled && !queue.tasks.iter().any(|t| t.task.id == task.id)
+                                task.enabled && !queue.tasks.iter().any(|t| t.id == task.id)
                             })
                             .map(|task| AppCommand::StartTask(task.id)),
                     );
@@ -391,22 +433,17 @@ fn run_with_executor(
         }
         // Explicit cancellation stops the schedule. An ordinary step error only
         // consumes this round; the next round starts fresh after the interval.
-        let cancelled = outcome.stopped
-            || outcome.exit
-            || outcome.stop_all
-            || !binding.is_current(&snapshot)
-            || !tasks.read().tasks.iter().any(|task| task.id == id);
         if cancelled {
             queue.stop(id);
         } else {
             queue.finish(id, Instant::now());
         }
-        let active = queue.tasks.iter().any(|t| t.task.id == id);
+        let active = queue.tasks.iter().any(|t| t.id == id);
         let message = match &outcome.result {
             Err(e) if cancelled => format!("第 {run_number} 轮已停止：{e:#}"),
-            Ok(()) if cancelled => format!("第 {run_number} 轮已停止"),
-            Ok(()) if active => format!("第 {run_number} 轮完成，等待下一轮"),
-            Ok(()) => format!("已完成，共 {run_number} 轮"),
+            Ok(_) if cancelled => format!("第 {run_number} 轮已停止"),
+            Ok(_) if active => format!("第 {run_number} 轮完成，等待下一轮"),
+            Ok(_) => format!("已完成，共 {run_number} 轮"),
             Err(e) if active => format!("第 {run_number} 轮已跳过，等待下一轮：{e:#}"),
             Err(e) => format!("第 {run_number} 轮已跳过，设定轮次已结束：{e:#}"),
         };
@@ -419,7 +456,7 @@ fn run_with_executor(
         } else {
             message
         };
-        *status.write() = format!("{} · {message}", task.name);
+        *status.write() = format!("{name} · {message}");
         crate::logging::log_event(
             "workflow_task",
             &format!(
@@ -434,7 +471,7 @@ fn run_with_executor(
                 views.remove(&id);
             } else {
                 let view = views.entry(id).or_default();
-                if outcome.result.is_ok() {
+                if outcome.result.is_ok() && !cancelled {
                     view.runs += 1;
                 } else if !cancelled {
                     view.skipped += 1;
@@ -449,7 +486,7 @@ fn run_with_executor(
                     "已结束"
                 }
                 .into();
-                view.next_due = queue.tasks.iter().find(|t| t.task.id == id).map(|t| t.due);
+                view.next_due = queue.tasks.iter().find(|t| t.id == id).map(|t| t.due);
                 view.message = message;
             }
         }
@@ -472,6 +509,9 @@ fn run_with_executor(
     }
     exit
 }
+
+#[cfg(test)]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {
@@ -497,7 +537,7 @@ mod tests {
             &binding,
             &Arc::new(OutputGate::default()),
             &RwLock::new(String::new()),
-            |_, commands, _, _, _, _, _| {
+            |_, _, commands, _, _, _, _, _| {
                 rounds += 1;
                 assert_eq!(rounds, 1);
                 book.write().tasks.clear();
@@ -505,7 +545,7 @@ mod tests {
                 tx.send(AppCommand::StopTask(id)).unwrap();
                 assert_eq!(commands.try_recv().unwrap(), AppCommand::StopTask(id));
                 Outcome {
-                    result: Ok(()),
+                    result: Ok(Progress::Complete),
                     stopped: true,
                     stop_all: false,
                     exit: false,
@@ -599,7 +639,7 @@ mod tests {
                 &binding,
                 &Arc::new(OutputGate::default()),
                 &RwLock::new(String::new()),
-                |workflow, commands, binding, snapshot, output, status, task_id| {
+                |workflow, _round, commands, binding, snapshot, output, status, task_id| {
                     if let Some(ended) = ended {
                         assert!(Instant::now().duration_since(ended) >= Duration::from_millis(100));
                     }
@@ -685,7 +725,7 @@ mod tests {
                 &binding,
                 &Arc::new(OutputGate::default()),
                 &RwLock::new(String::new()),
-                |workflow, commands, binding, snapshot, output, status, task_id| {
+                |workflow, _round, commands, binding, snapshot, output, status, task_id| {
                     attempts += 1;
                     assert!(attempts <= 3, "cancellation restarted a task");
                     if attempts == 3 {

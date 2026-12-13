@@ -579,6 +579,89 @@ fn workflow_image_dialog_pastes_original_pixels_only_after_confirmation() {
 }
 
 #[test]
+fn workflow_wait_image_editor_shortcut_and_regular_step_fit() {
+    use crate::workflow::{Action, Picture};
+    for (size, scale) in [
+        (vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), 1.0),
+        (vec2(1000.0, 760.0), 1.0),
+        (vec2(1000.0, 760.0), 1.5),
+    ] {
+        let mut layout = Layout::new(size, scale);
+        let (tx, rx) = std::sync::mpsc::channel();
+        layout.app.command_tx = tx;
+        layout.app.workflow_tab = true;
+        workflow_click(&mut layout, "＋ 识图循环");
+        workflow_click(&mut layout, "取消");
+        assert!(!layout.app.workflow_editor.busy());
+        workflow_click(&mut layout, "＋ 识图循环");
+        let pixels = image::RgbaImage::from_fn(72, 32, |x, y| {
+            if (6..66).contains(&x) && (6..26).contains(&y) {
+                image::Rgba([23, 135, 132, 255])
+            } else {
+                image::Rgba([200, 232, 226, 255])
+            }
+        });
+        let picture = Picture::for_monitor("目标".into(), &pixels).unwrap();
+        layout.app.workflow_editor.inject_paste(picture.clone());
+        workflow_click(&mut layout, "粘贴图片");
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let output = layout.stable_frame();
+            if painted_text(&output)
+                .iter()
+                .any(|t| t.contents.contains("图片已粘贴"))
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let output = layout.stable_frame();
+        for label in ["检测间隔", "相似阈值", "确认步骤", "验证匹配（不点击）"]
+        {
+            let texts = painted_text(&output);
+            let t = texts.iter().find(|t| t.contents == label).unwrap();
+            assert_visible(t, Rect::from_min_size(pos2(0.0, 0.0), size), size);
+        }
+        assert!(!painted_text(&output)
+            .iter()
+            .any(|t| matches!(t.contents, "最多等待" | "移动后等待")));
+        if scale == 1.0 {
+            save_layout_png(&layout, output, &format!("wait-{}.png", size.x));
+        }
+        workflow_click(&mut layout, "确认步骤");
+        assert!(layout.app.tasks.read().tasks.is_empty());
+        add_keyboard_step(&mut layout, "AB");
+        let output = layout.stable_frame();
+        if scale == 1.0 {
+            save_layout_png(&layout, output, &format!("wait-steps-{}.png", size.x));
+        }
+        workflow_click(&mut layout, "保存任务");
+        let saved = layout.app.tasks.read().tasks[0].clone();
+        assert_eq!(
+            (saved.repeat_count, saved.interval_ms, saved.steps.len()),
+            (0, 10_000, 2)
+        );
+        assert_eq!(saved.steps[0].delay_ms, 0);
+        assert!(
+            matches!(&saved.steps[0].action,Action::WaitImage{templates,threshold:900,poll_ms:250,region:None} if templates==&[picture])
+        );
+        workflow_click(&mut layout, "开始循环");
+        assert_eq!(rx.try_recv().unwrap(), AppCommand::StartTask(saved.id));
+        workflow_click(&mut layout, "查看步骤");
+        workflow_click(&mut layout, "＋ 添加步骤");
+        let output = layout.stable_frame();
+        if scale == 1.0 {
+            save_layout_png(&layout, output, &format!("wait-types-{}.png", size.x));
+        }
+        workflow_click(&mut layout, "等待图片\n任一图片出现就继续，不点击");
+        workflow_click(&mut layout, "取消");
+        workflow_click(&mut layout, "保存任务");
+        assert_eq!(layout.app.tasks.read().tasks[0], saved);
+    }
+}
+
+#[test]
 fn workflow_key_duration_and_release_modes_survive_the_dialog() {
     use crate::workflow::{Action, KeyMode};
     let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);

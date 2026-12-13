@@ -1,4 +1,5 @@
 use super::*;
+mod image_step;
 use crate::key_capture::WindowKeyCapture;
 use egui::{Color32, Context as EguiContext, TextureHandle};
 use std::sync::{
@@ -17,7 +18,7 @@ pub fn native_message(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) {
 }
 
 enum JobResult {
-    Picture(Picture),
+    Pictures(Vec<Picture>),
     Point(i32, i32),
     Match(String),
 }
@@ -33,11 +34,68 @@ impl Drop for Job {
         self.cancel.store(true, Ordering::Release);
     }
 }
+#[derive(Clone, Copy)]
+enum StepEdit {
+    Up,
+    Down,
+    Duplicate,
+    Delete,
+}
+
+impl StepEdit {
+    const ACTIONS: [Self; 4] = [Self::Up, Self::Down, Self::Duplicate, Self::Delete];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Up => "上移",
+            Self::Down => "下移",
+            Self::Duplicate => "复制步骤",
+            Self::Delete => "删除步骤",
+        }
+    }
+
+    fn available(self, index: usize, count: usize) -> bool {
+        index < count
+            && match self {
+                Self::Up => index > 0,
+                Self::Down => index + 1 < count,
+                Self::Duplicate => count < 100,
+                Self::Delete => true,
+            }
+    }
+
+    fn apply(self, steps: &mut Vec<Step>, index: usize) -> Option<usize> {
+        if !self.available(index, steps.len()) {
+            return None;
+        }
+        let selected = match self {
+            Self::Up => {
+                steps.swap(index, index - 1);
+                index - 1
+            }
+            Self::Down => {
+                steps.swap(index, index + 1);
+                index + 1
+            }
+            Self::Duplicate => {
+                steps.insert(index + 1, steps[index].clone());
+                index + 1
+            }
+            Self::Delete => {
+                steps.remove(index);
+                index.saturating_sub(1)
+            }
+        };
+        Some(selected)
+    }
+}
+
 struct TaskDraft {
     task: Task,
     original: Option<u64>,
 }
 struct StepDraft {
+    starts_task: bool,
     step: Step,
     index: Option<usize>,
     generation: u64,
@@ -46,6 +104,8 @@ struct StepDraft {
 pub struct Editor {
     task: Option<u64>,
     selected: usize,
+    reveal_selection: bool,
+    editing_number: usize,
     draft: Option<TaskDraft>,
     step: Option<StepDraft>,
     choosing: bool,
@@ -79,6 +139,7 @@ impl Editor {
     }
     fn open_task(&mut self, task: Task, original: Option<u64>) {
         self.selected = 0;
+        self.reveal_selection = true;
         self.message.clear();
         self.draft = Some(TaskDraft { task, original });
     }
@@ -90,6 +151,7 @@ impl Editor {
         }
         self.generation = self.generation.wrapping_add(1);
         self.step = Some(StepDraft {
+            starts_task: false,
             step,
             index,
             generation: self.generation,
@@ -131,11 +193,7 @@ impl Editor {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let context = ctx.clone();
-        let step_number = self
-            .step
-            .as_ref()
-            .and_then(|s| s.index)
-            .map_or(0, |i| i + 1);
+        let step_number = self.editing_number;
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
             .name("task-editor".into())
@@ -186,13 +244,18 @@ impl Editor {
                 .filter(|s| s.generation == job.generation)
                 .context("原步骤已关闭")?;
             match result {
-                JobResult::Picture(picture) => {
-                    let Action::ImageClick { templates, .. } = &mut draft.step.action else {
+                JobResult::Pictures(pictures) => {
+                    let (Action::ImageClick { templates, .. }
+                    | Action::WaitImage { templates, .. }) = &mut draft.step.action
+                    else {
                         bail!("原步骤类型已改变")
                     };
-                    ensure!(templates.len() < 8, "最多 8 张候选图");
-                    templates.push(picture);
-                    self.thumbs.clear();
+                    ensure!(
+                        templates.len() + pictures.len() <= 8,
+                        "最多 8 张候选图，当前已添加 {} 张",
+                        templates.len()
+                    );
+                    templates.extend(pictures);
                     self.message = "图片已粘贴，确认步骤后保存。".into();
                 }
                 JobResult::Point(x, y) => {
@@ -211,21 +274,27 @@ impl Editor {
             self.message = e.to_string();
         }
     }
-    fn paste(&mut self, ctx: &EguiContext, task: u64) {
+    fn paste(&mut self, ctx: &EguiContext, task: u64, mode: MatchMode) {
         #[cfg(test)]
         {
+            let _ = mode;
             let picture = self.paste_fixture.take();
             self.job(ctx, task, false, move |_| {
-                Ok(JobResult::Picture(picture.context("测试未提供图片")?))
+                Ok(JobResult::Pictures(
+                    vec![picture.context("测试未提供图片")?],
+                ))
             });
         }
         #[cfg(not(test))]
-        self.job(ctx, task, false, |cancel| {
+        self.job(ctx, task, false, move |cancel| {
             ensure!(!cancel.load(Ordering::Acquire), "已取消");
-            Ok(JobResult::Picture(Picture::from_image(
-                "粘贴图片".into(),
-                &clipboard::read()?,
-            )?))
+            let pictures = match mode {
+                MatchMode::Presence => clipboard::read_many()?,
+                MatchMode::Unique => {
+                    vec![Picture::from_image("粘贴图片".into(), &clipboard::read()?)?]
+                }
+            };
+            Ok(JobResult::Pictures(pictures))
         });
     }
     #[cfg(test)]
@@ -257,7 +326,6 @@ impl Editor {
         self.poll();
         PASTE_FOCUSED.store(false, Ordering::Release);
         let runtime = scheduler::RUNTIME.read().clone();
-        let can_start = true;
         let modal = self.draft.is_some() || self.delete_task.is_some();
         egui::CentralPanel::default()
             .frame(
@@ -290,9 +358,22 @@ impl Editor {
                                     None,
                                 );
                             }
+                            if ui.add_enabled(book.tasks.len() < 32,
+                                egui::Button::new("＋ 识图循环").fill(Color32::from_rgb(225, 245, 241)))
+                                .on_hover_text("从等待图片开始，整轮结束后间隔 10 秒，可修改")
+                                .clicked() {
+                                self.open_task(Task {
+                                    name: format!("识图循环 {}", book.tasks.len() + 1),
+                                    repeat_count: 0, interval_ms: 10_000, ..Default::default()
+                                }, None);
+                                self.open_step(Step::new(wait_image()), None);
+                                if let Some(step) = &mut self.step {
+                                    step.starts_task = true;
+                                }
+                            }
                             if ui
                                 .add_enabled(
-                                    can_start && book.tasks.iter().any(|t| t.enabled),
+                                    book.tasks.iter().any(|t| t.enabled && !runtime.get(&t.id).is_some_and(|v| v.active)),
                                     egui::Button::new("运行勾选任务"),
                                 )
                                 .clicked()
@@ -319,7 +400,7 @@ impl Editor {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| {
                                     ui.heading("创建你的第一个任务");
-                                    ui.label("按顺序添加键盘、鼠标或识图点击步骤。");
+                                    ui.label("选择「识图循环」粘贴触发图片，或从「新建任务」自由添加步骤。");
                                 });
                             }
                             for task in &mut book.tasks {
@@ -344,14 +425,15 @@ impl Editor {
                                                     !active,
                                                     egui::Checkbox::new(&mut task.enabled, ""),
                                                 );
-                                                let response = ui.add(
-                                                    egui::Button::new(
+                                                let response = ui.scope(|ui| {
+                                                    ui.set_max_width((ui.available_width() - 370.0).max(80.0));
+                                                    ui.add(egui::Button::new(
                                                         egui::RichText::new(&task.name)
                                                             .strong()
                                                             .size(16.0),
                                                     )
-                                                    .frame(false),
-                                                );
+                                                    .truncate().frame(false))
+                                                }).inner.on_hover_text(&task.name);
                                                 if response.clicked() {
                                                     self.task = Some(task.id);
                                                 }
@@ -405,8 +487,7 @@ impl Editor {
                                                                 );
                                                             }
                                                         } else if ui
-                                                            .add_enabled(
-                                                                can_start,
+                                                            .add(
                                                                 egui::Button::new(
                                                                     if task.repeat_count == 0 {
                                                                         "开始循环"
@@ -425,8 +506,9 @@ impl Editor {
                                                 );
                                             });
                                             ui.label(format!(
-                                                "{} 个步骤  ·  {}  ·  启动延迟 {:.2} 秒",
+                                                "{} 个步骤{}  ·  {}  ·  启动延迟 {:.2} 秒",
                                                 task.steps.len(),
+                                                if task.has_image_wait() { " · 等待图片" } else { "" },
                                                 schedule_summary(task),
                                                 task.start_delay_ms as f64 / 1000.0
                                             ));
@@ -508,7 +590,12 @@ impl Editor {
             return;
         }
         let mut draft = self.draft.take().unwrap();
-        let active = runtime.get(&draft.task.id).is_some_and(|s| s.active);
+        let running_view = runtime.get(&draft.task.id).filter(|v| v.active);
+        let active = running_view.is_some();
+        let has_wait = draft.task.has_image_wait();
+        let current_step = running_view
+            .filter(|v| v.next_due.is_none())
+            .and_then(|v| v.step.checked_sub(1));
         let mut save = false;
         let mut close = false;
         let mut open = true;
@@ -587,19 +674,32 @@ impl Editor {
                             };
                         }
                         if mode == 1 {
-                            crate::gui::normal_numeric_cursor(ui.add(
-                                egui::DragValue::new(&mut draft.task.repeat_count)
-                                    .range(2..=1_000_000)
-                                    .suffix(" 次"),
-                            ));
+                            crate::gui::normal_numeric_cursor(
+                                ui.add(
+                                    egui::DragValue::new(&mut draft.task.repeat_count)
+                                        .range(2..=1_000_000)
+                                        .suffix(" 次"),
+                                ),
+                            );
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("启动延迟");
                         seconds(ui, &mut draft.task.start_delay_ms, 0.0..=86400.0);
                         if draft.task.repeat_count != 1 {
-                            ui.label("每轮完成后间隔");
+                            ui.label("轮次间隔");
                             seconds(ui, &mut draft.task.interval_ms, 0.1..=86400.0);
+                            ui.label("整轮结束后计时");
+                        }
+                        if has_wait {
+                            ui.colored_label(
+                                Color32::from_rgb(18, 112, 100),
+                                if draft.task.repeat_count == 1 {
+                                    "命中并执行完后结束，可选持续循环"
+                                } else {
+                                    "下轮图片仍在也会触发"
+                                },
+                            );
                         }
                     });
                 });
@@ -607,7 +707,11 @@ impl Editor {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("执行步骤");
-                    ui.label("从上到下执行");
+                    ui.label(format!(
+                        "已启用 {} / {} 步",
+                        draft.task.steps.iter().filter(|s| s.enabled).count(),
+                        draft.task.steps.len()
+                    ));
                     if ui
                         .add_enabled(
                             !active && draft.task.steps.len() < 100,
@@ -618,30 +722,63 @@ impl Editor {
                         self.choosing = true;
                     }
                 });
-                if active {
-                    ui.label("任务正在运行，可以查看；停止后才能编辑。");
+                if let Some(view) = running_view {
+                    ui.colored_label(
+                        Color32::from_rgb(24, 96, 174),
+                        format!(
+                            "{} · {} · 停止后可编辑",
+                            view.activity(Instant::now()),
+                            view.progress()
+                        ),
+                    );
+                } else if has_wait && draft.task.steps.len() == 1 {
+                    ui.colored_label(
+                        Color32::from_rgb(12, 109, 100),
+                        "继续添加按键或鼠标步骤，设置图片出现后要执行的操作。",
+                    );
                 }
-                let max_height = (ctx.screen_rect().height() - 365.0).clamp(70.0, 480.0);
+                let extra = if active || !self.message.is_empty() {
+                    24.0
+                } else {
+                    0.0
+                };
+                let max_height = (ctx.screen_rect().height() - 335.0 - extra).clamp(70.0, 480.0);
+                let reveal = std::mem::take(&mut self.reveal_selection);
                 let mut edit = None;
                 let mut operation = None;
                 egui::ScrollArea::vertical()
-                    .id_salt("step-lines")
+                    .id_salt(("step-lines", draft.task.id))
                     .max_height(max_height)
                     .show(ui, |ui| {
                         if draft.task.steps.is_empty() {
                             ui.add_space(20.0);
-                            ui.label("还没有步骤。点击添加步骤，选择类型并确认。");
+                            ui.label(
+                                "点击「添加步骤」。想等图片出现再操作，可先添加「等待图片」。",
+                            );
                             ui.add_space(20.0);
                         }
+                        let count = draft.task.steps.len();
                         for (index, step) in draft.task.steps.iter_mut().enumerate() {
                             ui.push_id(index, |ui| {
-                                egui::Frame::none()
-                                    .fill(if self.selected == index {
+                                let highlighted = if active {
+                                    current_step == Some(index)
+                                } else {
+                                    self.selected == index
+                                };
+                                let row = egui::Frame::none()
+                                    .fill(if highlighted {
                                         Color32::from_rgb(236, 244, 255)
                                     } else {
                                         Color32::from_rgb(248, 250, 252)
                                     })
-                                    .stroke(egui::Stroke::new(1.0,if self.selected==index{Color32::from_rgb(167,196,237)}else{Color32::from_rgb(226,232,241)}))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if highlighted {
+                                            Color32::from_rgb(167, 196, 237)
+                                        } else {
+                                            Color32::from_rgb(226, 232, 241)
+                                        },
+                                    ))
                                     .rounding(8.0)
                                     .inner_margin(10.0)
                                     .show(ui, |ui| {
@@ -655,11 +792,51 @@ impl Editor {
                                                     .monospace()
                                                     .color(Color32::from_rgb(91, 111, 137)),
                                             );
-                                            let tint = match step.action {Action::KeySequence{..}|Action::Keys{..}=>Color32::from_rgb(64,106,178), Action::Mouse{..}|Action::Click{..}=>Color32::from_rgb(36,139,120), _=>Color32::from_rgb(133,91,181)};
-                                            let response = ui.vertical(|ui| {
-                                                ui.label(egui::RichText::new(action_name(&step.action)).strong().size(13.0).color(tint));
-                                                ui.add(egui::Label::new(egui::RichText::new(action_summary(&step.action)).size(12.0).color(Color32::from_rgb(104,116,135))).truncate().sense(egui::Sense::click()))
-                                            }).inner;
+                                            let tint = match step.action {
+                                                Action::WaitImage { .. } => {
+                                                    Color32::from_rgb(10, 118, 113)
+                                                }
+                                                Action::KeySequence { .. }
+                                                | Action::Keys { .. } => {
+                                                    Color32::from_rgb(64, 106, 178)
+                                                }
+                                                Action::Mouse { .. } | Action::Click { .. } => {
+                                                    Color32::from_rgb(36, 139, 120)
+                                                }
+                                                _ => Color32::from_rgb(133, 91, 181),
+                                            };
+                                            let summary = action_summary(&step.action);
+                                            let response = ui
+                                                .vertical(|ui| {
+                                                    ui.set_max_width(
+                                                        (ui.available_width() - 170.0).max(80.0),
+                                                    );
+                                                    let title = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(action_name(
+                                                                &step.action,
+                                                            ))
+                                                            .strong()
+                                                            .size(13.0)
+                                                            .color(tint),
+                                                        )
+                                                        .sense(egui::Sense::click()),
+                                                    );
+                                                    let body = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&summary)
+                                                                .size(12.0)
+                                                                .color(Color32::from_rgb(
+                                                                    76, 95, 117,
+                                                                )),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    );
+                                                    title.union(body)
+                                                })
+                                                .inner
+                                                .on_hover_text(summary);
                                             if response.clicked() {
                                                 self.selected = index;
                                             }
@@ -677,16 +854,11 @@ impl Editor {
                                                     edit = Some(index);
                                                     ui.close_menu();
                                                 }
-                                                for (label, op) in [
-                                                    ("上移", -1),
-                                                    ("下移", 1),
-                                                    ("复制", 2),
-                                                    ("删除步骤", 3),
-                                                ] {
+                                                for op in StepEdit::ACTIONS {
                                                     if ui
                                                         .add_enabled(
-                                                            !active,
-                                                            egui::Button::new(label),
+                                                            !active && op.available(index, count),
+                                                            egui::Button::new(op.label()),
                                                         )
                                                         .clicked()
                                                     {
@@ -707,81 +879,62 @@ impl Editor {
                                                     {
                                                         edit = Some(index);
                                                     }
-                                                    ui.small(format!(
-                                                        "等待 {:.2}s",
-                                                        step.delay_ms as f64 / 1000.0
-                                                    ));
+                                                    if step.delay_ms == 0 {
+                                                        ui.label("立即继续");
+                                                    } else {
+                                                        ui.label(format!(
+                                                            "完成后等 {:.2} 秒",
+                                                            step.delay_ms as f64 / 1000.0
+                                                        ));
+                                                    }
                                                 },
                                             );
                                         });
                                     });
+                                if highlighted && reveal {
+                                    row.response.scroll_to_me(None);
+                                }
                                 ui.add_space(4.0);
                             });
                         }
                     });
+                ui.add_space(5.0);
                 ui.add_enabled_ui(!active, |ui| {
                     ui.horizontal(|ui| {
                         let count = draft.task.steps.len();
-                        if ui
-                            .add_enabled(self.selected > 0 && count > 0, egui::Button::new("上移"))
-                            .clicked()
-                        {
-                            operation = Some((self.selected, -1));
+                        for op in StepEdit::ACTIONS {
+                            if ui
+                                .add_enabled(
+                                    op.available(self.selected, count),
+                                    egui::Button::new(op.label()),
+                                )
+                                .clicked()
+                            {
+                                operation = Some((self.selected, op));
+                            }
                         }
-                        if ui
-                            .add_enabled(self.selected + 1 < count, egui::Button::new("下移"))
-                            .clicked()
-                        {
-                            operation = Some((self.selected, 1));
-                        }
-                        if ui
-                            .add_enabled(count > 0, egui::Button::new("删除步骤"))
-                            .clicked()
-                        {
-                            operation = Some((self.selected, 3));
-                        }
-                        ui.small("双击编辑 · Insert 添加 · Ctrl+↑/↓ 排序");
+                        ui.weak("双击编辑 · Insert 添加 · Ctrl+↑/↓ 排序");
                     });
-                    if !ctx.wants_keyboard_input() {
-                        if ui.input(|i| i.key_pressed(egui::Key::Insert)) {
+                    if !active && !ctx.wants_keyboard_input() {
+                        let count = draft.task.steps.len();
+                        if count < 100 && ui.input(|i| i.key_pressed(egui::Key::Insert)) {
                             self.choosing = true;
                         }
                         if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowUp)) {
-                            operation = Some((self.selected, -1));
+                            operation = Some((self.selected, StepEdit::Up));
                         }
                         if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowDown)) {
-                            operation = Some((self.selected, 1));
+                            operation = Some((self.selected, StepEdit::Down));
                         }
                     }
                 });
                 if let Some(index) = edit {
                     self.open_step(draft.task.steps[index].clone(), Some(index));
                 }
-                if let Some((index, op)) = operation {
-                    let count = draft.task.steps.len();
-                    if index < count {
-                        match op {
-                            -1 if index > 0 => {
-                                draft.task.steps.swap(index, index - 1);
-                                self.selected = index - 1;
-                            }
-                            1 if index + 1 < count => {
-                                draft.task.steps.swap(index, index + 1);
-                                self.selected = index + 1;
-                            }
-                            2 if count < 100 => {
-                                draft
-                                    .task
-                                    .steps
-                                    .insert(index + 1, draft.task.steps[index].clone());
-                                self.selected = index + 1;
-                            }
-                            3 => {
-                                draft.task.steps.remove(index);
-                                self.selected = index.saturating_sub(1);
-                            }
-                            _ => {}
-                        }
+                if let Some((index, op)) = operation.filter(|_| !active) {
+                    if let Some(selected) = op.apply(&mut draft.task.steps, index) {
+                        self.selected = selected;
+                        self.reveal_selection = true;
                     }
                 }
                 ui.separator();
@@ -824,7 +977,7 @@ impl Editor {
                     self.message.clear();
                     return;
                 }
-                Err(e) => self.message = e.to_string(),
+                Err(e) => self.message = format!("{e:#}"),
             }
         }
         self.draft = Some(draft);
@@ -864,6 +1017,7 @@ impl Editor {
                             click: ClickOptions::default(),
                         },
                     ),
+                    ("等待图片", "任一图片出现就继续，不点击", wait_image()),
                     (
                         "识图点击",
                         "粘贴图片，匹配后点击中心",
@@ -877,10 +1031,11 @@ impl Editor {
                         },
                     ),
                 ] {
-                    if ui
-                        .add_sized([320.0, 48.0], egui::Button::new(format!("{name}\n{hint}")))
-                        .clicked()
-                    {
+                    let mut choice = egui::Button::new(format!("{name}\n{hint}"));
+                    if matches!(value, Action::WaitImage { .. }) {
+                        choice = choice.fill(Color32::from_rgb(225, 245, 241));
+                    }
+                    if ui.add_sized([320.0, 48.0], choice).clicked() {
                         action = Some(value);
                     }
                     ui.add_space(5.0);
@@ -898,7 +1053,9 @@ impl Editor {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        let task = self.draft.as_ref().unwrap().task.id;
+        let task = &self.draft.as_ref().unwrap().task;
+        self.editing_number = draft.index.unwrap_or(task.steps.len()) + 1;
+        let task = task.id;
         let title = format!(
             "{} · {}",
             if draft.index.is_some() {
@@ -917,14 +1074,20 @@ impl Editor {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("step-fields")
+                    .id_salt(("step-fields", draft.generation))
                     .max_height((ctx.screen_rect().height() - 200.0).max(150.0))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(self.job.is_none(), |ui| {
                             self.event(ui, ctx, task, &mut draft.step, binding, !running);
                             ui.separator();
                             ui.horizontal(|ui| {
-                                ui.label("完成此步骤后等待");
+                                ui.label(
+                                    if matches!(draft.step.action, Action::WaitImage { .. }) {
+                                        "命中后等待"
+                                    } else {
+                                        "完成此步骤后等待"
+                                    },
+                                );
                                 seconds(ui, &mut draft.step.delay_ms, 0.0..=60.0);
                             });
                         });
@@ -960,6 +1123,9 @@ impl Editor {
                 });
             });
         if !open || cancel {
+            if draft.starts_task {
+                self.draft = None;
+            }
             self.close_step();
             return;
         }
@@ -974,6 +1140,7 @@ impl Editor {
                         self.selected = steps.len();
                         steps.push(draft.step);
                     }
+                    self.reveal_selection = true;
                     self.close_step();
                     return;
                 }
@@ -1091,174 +1258,8 @@ impl Editor {
                     click_options(ui, click);
                 }
             }
-            Action::ImageClick {
-                templates,
-                threshold,
-                timeout_ms,
-                poll_ms,
-                region,
-                click,
-            } => {
-                click_options(ui, click);
-                ui.small("识图点击会切到目标并使用真实鼠标；验证匹配不会点击。");
-                let response = ui.add_sized(
-                    [ui.available_width(), 80.0],
-                    egui::Button::new(
-                        "点击此空白区域，然后 Ctrl+V 粘贴图片\n也可按 V 或点击下方粘贴按钮",
-                    ),
-                );
-                if response.clicked() {
-                    response.request_focus();
-                }
-                let focused = response.has_focus() && ui.is_enabled();
-                PASTE_FOCUSED.store(focused, Ordering::Release);
-                let epoch = PASTE_REQUEST.load(Ordering::Acquire);
-                let paste = focused
-                    && (epoch != self.paste_epoch
-                        || ui.input(|i| {
-                            i.key_pressed(egui::Key::V)
-                                || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                        }));
-                self.paste_epoch = epoch;
-                let button = ui
-                    .add_enabled(templates.len() < 8, egui::Button::new("粘贴图片"))
-                    .clicked();
-                if (paste || button) && templates.len() < 8 {
-                    self.paste(ctx, task);
-                }
-                let mut remove = None;
-                for (i, picture) in templates.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        if !self
-                            .thumbs
-                            .iter()
-                            .any(|(png, _)| Arc::ptr_eq(png, &picture.png))
-                        {
-                            if let Ok(image) = picture.decode() {
-                                let texture = ctx.load_texture(
-                                    format!("template-{i}"),
-                                    egui::ColorImage::from_rgba_unmultiplied(
-                                        [image.width() as usize, image.height() as usize],
-                                        image.as_raw(),
-                                    ),
-                                    egui::TextureOptions::NEAREST,
-                                );
-                                self.thumbs.push((picture.png.clone(), texture));
-                            }
-                        }
-                        if let Some((_, texture)) = self
-                            .thumbs
-                            .iter()
-                            .find(|(png, _)| Arc::ptr_eq(png, &picture.png))
-                        {
-                            let size = texture.size_vec2();
-                            ui.image((
-                                texture.id(),
-                                size * (100.0 / size.x).min(48.0 / size.y).min(1.0),
-                            ));
-                        }
-                        ui.label(format!("候选图 {}", i + 1));
-                        if ui.small_button("移除图片").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    templates.remove(i);
-                    self.thumbs.clear();
-                }
-                ui.small(
-                    "命中后移到图片中心，按设定时间等待再点击。最多 8 张图；重复目标会跳过本轮。",
-                );
-                ui.horizontal(|ui| {
-                    ui.label("相似阈值");
-                    crate::gui::normal_numeric_cursor(
-                        ui.add(
-                            egui::DragValue::new(threshold)
-                                .range(500..=1000)
-                                .suffix(" /1000"),
-                        ),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("最多等待");
-                    seconds(ui, timeout_ms, 0.0..=60.0);
-                    if *timeout_ms == 0 {
-                        ui.weak("0 = 只识别一帧");
-                    }
-                    ui.label("重试间隔");
-                    seconds(ui, poll_ms, 0.05..=5.0);
-                });
-                ui.collapsing("限定搜索区域", |ui| {
-                    let mut limited = region.is_some();
-                    if ui
-                        .checkbox(&mut limited, "只在指定客户区范围搜索")
-                        .changed()
-                    {
-                        *region = limited.then_some(Region {
-                            x: 0,
-                            y: 0,
-                            width: 300,
-                            height: 200,
-                        });
-                    }
-                    if let Some(r) = region {
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, value) in [
-                                ("X", &mut r.x),
-                                ("Y", &mut r.y),
-                                ("宽", &mut r.width),
-                                ("高", &mut r.height),
-                            ] {
-                                ui.label(label);
-                                crate::gui::normal_numeric_cursor(
-                                    ui.add(egui::DragValue::new(value).range(0..=10000)),
-                                );
-                            }
-                        });
-                    }
-                });
-                if ui
-                    .add_enabled(
-                        can_verify && !templates.is_empty(),
-                        egui::Button::new("验证匹配（不点击）"),
-                    )
-                    .on_hover_text("临时隐藏编辑窗口，按本步骤的等待与重试设置验证，完成后恢复；不点击目标。请保持目标应用可见。")
-                    .clicked()
-                {
-                    let request = verify::Request {
-                        pictures: templates.clone(),
-                        threshold: *threshold,
-                        region: *region,
-                        timeout_ms: *timeout_ms,
-                        poll_ms: *poll_ms,
-                    };
-                    let snapshot = binding.snapshot().context("请先绑定窗口");
-                    let preview = snapshot.and_then(|snapshot| {
-                        crate::window::begin_capture_preview().map(|preview| (snapshot, preview))
-                    });
-                    match preview {
-                        Ok((snapshot, preview)) => {
-                            let binding = binding.clone();
-                            self.job(ctx, task, false, move |cancel| {
-                                let result = request.run(
-                                    || {
-                                        ensure!(!cancel.load(Ordering::Acquire), "已取消");
-                                        preview.check()?;
-                                        ensure!(binding.is_current(&snapshot), "绑定已改变");
-                                        Ok(())
-                                    },
-                                    |check| platform::capture(&binding, &snapshot, check),
-                                );
-                                // Restore even on errors/unwinding, via the UI message
-                                // queue. Never wait for a hidden viewport to repaint.
-                                drop(preview);
-                                result.map(JobResult::Match)
-                            });
-                        }
-                        Err(error) => self.message = format!("{error:#}"),
-                    }
-                }
+            action @ (Action::ImageClick { .. } | Action::WaitImage { .. }) => {
+                self.image_step(ui, ctx, task, action, binding, can_verify);
             }
             _ => {
                 ui.label("已保留旧事件的识别/点击方式。可删除后添加新的识图点击事件。");
@@ -1397,6 +1398,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Keys { text: true, .. } => "旧版文字输入",
         Action::Keys { .. } => "旧版键盘事件",
         Action::Mouse { .. } => "鼠标事件",
+        Action::WaitImage { .. } => "等待图片",
         Action::ImageClick { .. } => "识图点击",
         _ => "旧版事件",
     }
@@ -1434,6 +1436,17 @@ fn action_summary(action: &Action) -> String {
                 MouseKind::Move => "仅移动",
             }
         ),
+        Action::WaitImage {
+            templates,
+            threshold,
+            poll_ms,
+            ..
+        } => format!(
+            "任一命中即继续 · {} 张 · {:.1}% · 每 {} 秒检测",
+            templates.len(),
+            *threshold as f64 / 10.0,
+            *poll_ms as f64 / 1000.0
+        ),
         Action::ImageClick {
             templates,
             threshold,
@@ -1449,49 +1462,59 @@ fn action_summary(action: &Action) -> String {
 fn schedule_summary(task: &Task) -> String {
     match task.repeat_count {
         1 => "仅运行 1 次".into(),
-        0 => format!("持续循环 · 间隔 {:.2} 秒", task.interval_ms as f64 / 1000.0),
+        0 => format!(
+            "持续循环 · 轮次间隔 {:.2} 秒",
+            task.interval_ms as f64 / 1000.0
+        ),
         n => format!(
-            "运行 {n} 次 · 间隔 {:.2} 秒",
+            "运行 {n} 次 · 轮次间隔 {:.2} 秒",
             task.interval_ms as f64 / 1000.0
         ),
     }
 }
+fn wait_image() -> Action {
+    Action::WaitImage {
+        templates: Vec::new(),
+        threshold: 900,
+        poll_ms: 250,
+        region: None,
+    }
+}
+
 fn validate_step(step: &Step) -> Result<()> {
+    // A release is valid in isolation while editing. Check cross-step flow on task save.
     let mut step = step.clone();
     step.enabled = true;
-    Workflow {
-        steps: vec![step.clone()],
-    }
-    .validate()?;
-    if let Action::ImageClick { templates, .. } = &step.action {
-        for picture in templates {
-            vision::Template::new(&picture.decode()?)?;
-        }
-    }
-    Ok(())
+    let workflow = Workflow { steps: vec![step] };
+    workflow.validate()?;
+    workflow.validate_pictures()
 }
 fn validate_task(task: &Task) -> Result<()> {
     ensure!(!task.name.trim().is_empty(), "请填写任务名称");
-    task.workflow().validate()?;
-    task.workflow().validate_key_flow()?;
-    for (index, step) in task.steps.iter().enumerate().filter(|(_, s)| s.enabled) {
-        if matches!(
-            step.action,
-            Action::ImageClick { .. }
-                | Action::Keys { .. }
-                | Action::KeySequence { .. }
-                | Action::Mouse { .. }
-        ) {
-            validate_step(step).with_context(|| format!("第 {} 步", index + 1))?;
-        }
-    }
-    Ok(())
+    task.validate_schedule()?;
+    let workflow = task.workflow();
+    workflow.validate_run()?;
+    workflow.validate_pictures()
 }
 
 #[cfg(test)]
 mod key_recording_tests {
     use super::*;
 
+    #[test]
+    fn step_operations_use_the_same_bounds_for_keyboard_menu_and_toolbar() {
+        let mut steps = vec![Step::new(wait_image())];
+        assert!(StepEdit::Up.apply(&mut steps, 0).is_none());
+        assert!(StepEdit::Down.apply(&mut steps, 0).is_none());
+        assert_eq!(StepEdit::Duplicate.apply(&mut steps, 0), Some(1));
+        steps[1].delay_ms = 123;
+        assert_eq!(StepEdit::Up.apply(&mut steps, 1), Some(0));
+        assert_eq!(steps[0].delay_ms, 123);
+        assert_eq!(steps[1].delay_ms, 0);
+        assert_eq!(StepEdit::Delete.apply(&mut steps, 0), Some(0));
+        assert!(!StepEdit::Duplicate.available(0, 100));
+        assert!(!StepEdit::Delete.available(0, 0));
+    }
     #[test]
     fn entering_step_editor_cancels_task_shortcut_even_with_draft_taken() {
         let capture = WindowKeyCapture::default();

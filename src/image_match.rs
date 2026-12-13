@@ -18,6 +18,14 @@ pub(crate) fn prepare(
     images: impl IntoIterator<Item = (u64, RgbFrame)>,
     threshold: u16,
 ) -> Result<Option<Arc<PreparedDetector>>> {
+    prepare_with_workers(images, threshold, 2)
+}
+
+pub(crate) fn prepare_with_workers(
+    images: impl IntoIterator<Item = (u64, RgbFrame)>,
+    threshold: u16,
+    template_workers: usize,
+) -> Result<Option<Arc<PreparedDetector>>> {
     anyhow::ensure!(
         (500..=1000).contains(&threshold),
         "匹配阈值必须在 50% 到 100% 之间"
@@ -33,8 +41,9 @@ pub(crate) fn prepare(
     if targets.is_empty() {
         return Ok(None);
     }
-    let config: WatchConfig =
-        serde_json::from_value(serde_json::json!({"template_workers":2, "targets":targets}))?;
+    let config: WatchConfig = serde_json::from_value(serde_json::json!({
+        "template_workers":template_workers.max(1), "targets":targets
+    }))?;
     Ok(Some(Arc::new(PreparedDetector::from_config_with_loader(
         &config,
         "",
@@ -279,4 +288,19 @@ pub(crate) fn record_miss(frame: &image::RgbaImage, workflow: bool) {
     }
     #[cfg(test)]
     let _ = (frame, workflow);
+}
+
+/// Common cadence for long-lived image conditions and background monitoring.
+pub(crate) fn scan_delay(interval_ms: u32, elapsed: Duration, failed: bool) -> Duration {
+    if failed {
+        return Duration::from_secs(2);
+    }
+    let interval = Duration::from_millis(interval_ms.into());
+    if elapsed >= interval {
+        Duration::from_millis(250)
+    } else {
+        interval
+            .saturating_sub(elapsed)
+            .max(Duration::from_millis(80))
+    }
 }

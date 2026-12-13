@@ -1,5 +1,6 @@
 //! Both monitoring and workflow recognition use the Screen Watch detector.
 //! Workflow clicks add separate-location rejection after the shared match.
+use super::MatchMode;
 use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
 use anyhow::{ensure, Result};
 use image::RgbaImage;
@@ -29,15 +30,23 @@ pub struct Template {
 }
 impl Template {
     pub fn new(image: &RgbaImage) -> Result<Self> {
+        Self::for_mode(image.clone(), MatchMode::Unique)
+    }
+    pub(super) fn for_mode(image: RgbaImage, mode: MatchMode) -> Result<Self> {
+        if mode == MatchMode::Presence {
+            return Ok(Self {
+                rgb: rgb_frame(image),
+            });
+        }
         ensure!(
             image.width() >= 3 && image.height() >= 3,
             "模板至少需要 3 × 3 像素"
         );
         ensure!(
-            image.len() / 4 <= 512 * 512,
+            image.width() <= 512 && image.height() <= 512,
             "模板过大，请截取不超过 512 × 512 像素的目标"
         );
-        let rgb = rgb_frame(image.clone());
+        let rgb = rgb_frame(image);
         // A uniformly colored click target cannot identify a unique location.
         // Faint but textured images are valid, just as they are for monitoring.
         let first = &rgb.pixels[..3];
@@ -61,20 +70,31 @@ impl Template {
 pub struct Matcher {
     prepared: Arc<PreparedDetector>,
     count: usize,
+    mode: MatchMode,
 }
 impl Matcher {
+    #[cfg(test)]
     pub fn prepare(templates: &[Template], threshold: u16) -> Result<Self> {
-        let prepared = crate::image_match::prepare(
+        Self::for_mode(templates, threshold, MatchMode::Unique)
+    }
+    pub(super) fn for_mode(
+        templates: &[Template],
+        threshold: u16,
+        mode: MatchMode,
+    ) -> Result<Self> {
+        let prepared = crate::image_match::prepare_with_workers(
             templates
                 .iter()
                 .enumerate()
                 .map(|(i, t)| (i as u64, t.rgb.clone())),
             threshold,
+            if mode == MatchMode::Presence { 1 } else { 2 },
         )?
         .ok_or_else(|| anyhow::anyhow!("请添加识图模板"))?;
         Ok(Self {
             prepared,
             count: templates.len(),
+            mode,
         })
     }
     pub fn len(&self) -> usize {
@@ -88,9 +108,10 @@ impl Matcher {
         check()?;
         let frame = image.clone();
         let prepared = self.prepared.clone();
+        let unique = self.mode == MatchMode::Unique;
         let hits = run_detection(
             MATCH_BUSY.clone(),
-            move || crate::image_match::scan_visible(&prepared, &frame, true, &[]),
+            move || crate::image_match::scan_visible(&prepared, &frame, unique, &[]),
             &mut check,
         )??;
         let hits: Vec<_> = hits
@@ -111,6 +132,9 @@ impl Matcher {
         else {
             return Ok(None);
         };
+        if !unique {
+            return Ok(Some(best));
+        }
         best.ambiguous |= hits.iter().any(|h| {
             h.ambiguous
                 || ((h.x >= best.x + best.width

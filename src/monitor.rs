@@ -1,7 +1,7 @@
 pub mod background;
 pub mod counts;
 pub mod ui;
-use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
+use crate::image_match::{rgb_frame, run_detection, scan_delay, MATCH_BUSY};
 
 use crate::{
     config::Config,
@@ -529,19 +529,6 @@ impl Drop for Session {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-fn scan_delay(interval_ms: u32, elapsed: Duration, failed: bool) -> Duration {
-    if failed {
-        return Duration::from_secs(2);
-    }
-    let interval = Duration::from_millis(interval_ms.into());
-    if elapsed >= interval {
-        Duration::from_millis(250)
-    } else {
-        interval
-            .saturating_sub(elapsed)
-            .max(Duration::from_millis(80))
     }
 }
 fn play_alert(
