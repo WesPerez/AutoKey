@@ -181,11 +181,14 @@ impl AutomationEngine {
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
                 while let Ok(command) = commands.recv() {
-                    let Some(command) = crate::workflow::shortcut::route_command(command) else {
+                    let Some(command) = crate::control_keys::route_command(command)
+                        .and_then(crate::workflow::shortcut::route_command)
+                    else {
                         continue;
                     };
                     match command {
-                        AppCommand::StartTaskShortcut(..) => {
+                        AppCommand::StartTaskShortcut(..)
+                        | AppCommand::StartAutomaticShortcut(_) => {
                             unreachable!("shortcut normalized above")
                         }
                         AppCommand::Start
@@ -298,6 +301,7 @@ fn run_workflow_engine(
             AppCommand::StartWorkflow
             | AppCommand::StartTask(_)
             | AppCommand::StartTaskShortcut(..)
+            | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::RunTaskOnce(_)
             | AppCommand::RunWorkflowStep(..) => command,
             _ => continue,
@@ -342,6 +346,7 @@ fn run_engine(
             AppCommand::Exit => return,
             AppCommand::BindingChanged
             | AppCommand::StartTaskShortcut(..)
+            | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::StartWorkflow
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
@@ -441,41 +446,7 @@ fn run_engine(
         let run_started = Instant::now();
         *status.write() = format!("运行中，共 {} 个自动按键", keys.len());
 
-        let monitor = match crate::monitor::Session::start(
-            snapshot.image_monitor.clone(),
-            active_profile.read().clone().unwrap_or_default(),
-            config.clone(),
-            preferences.clone(),
-            profile_edit_gate.clone(),
-            bound_window.clone(),
-            run_binding.snapshot.clone(),
-        ) {
-            Ok(monitor) => Some(monitor),
-            Err(error) => {
-                crate::logging::log_error("image_monitor_start", &error);
-                crate::monitor::STATUS.write().message = format!("监控启动失败：{error}");
-                None
-            }
-        };
-
-        let outcome = if keys.is_empty() {
-            // Images can be monitored without emitting any key. This mode lasts
-            // until the common Stop control or binding loss.
-            let control = loop {
-                if !run_binding.still_current() {
-                    break Control::Stop;
-                }
-                let control =
-                    wait_for_control(&commands, Duration::from_millis(100), &run_binding, None);
-                if control != Control::Continue {
-                    break control;
-                }
-            };
-            RunOutcome {
-                control,
-                failure: None,
-            }
-        } else {
+        let outcome = {
             let _resolution = ActiveTimerResolution::acquire();
             run_schedule(
                 &commands,
@@ -489,7 +460,6 @@ fn run_engine(
 
         key_running.write().fill(false);
         is_running.store(false, Ordering::Release);
-        drop(monitor);
         *active_profile.write() = None;
         crate::logging::log_event(
             "automatic_run",
@@ -1195,6 +1165,7 @@ fn queued_control(commands: &Receiver<AppCommand>, target: &impl PressTarget) ->
                 | AppCommand::RunWorkflowStep(..)
                 | AppCommand::StartTask(_)
                 | AppCommand::StartTaskShortcut(..)
+                | AppCommand::StartAutomaticShortcut(_)
                 | AppCommand::RunTaskOnce(_)
                 | AppCommand::ToggleTask(_)
                 | AppCommand::StopTask(_)
@@ -1234,6 +1205,7 @@ fn wait_for_control(
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
             | AppCommand::StartTaskShortcut(..)
+            | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::RunTaskOnce(_)
             | AppCommand::ToggleTask(_)
             | AppCommand::StopTask(_)
@@ -2675,7 +2647,7 @@ mod tests {
     }
 
     #[test]
-    fn image_only_monitor_uses_automatic_start_stop_and_never_sends_keys() {
+    fn automatic_start_does_not_start_image_only_monitor() {
         use crate::input::tests::HiddenWindow;
         use windows::Win32::Foundation::HWND;
         let root = HiddenWindow::create(HWND::default());
@@ -2704,23 +2676,10 @@ mod tests {
             Arc::new(OutputGate::default()),
         )
         .unwrap();
-        let wait = |expected| {
-            let until = Instant::now() + Duration::from_secs(3);
-            while running.load(Ordering::Acquire) != expected {
-                assert!(Instant::now() < until, "automatic state did not change");
-                thread::sleep(Duration::from_millis(5));
-            }
-        };
         sender.send(AppCommand::Start).unwrap();
-        wait(true);
-        sender.send(AppCommand::StopAutomatic).unwrap();
-        wait(false);
         sender.send(AppCommand::ToggleRunning).unwrap();
-        wait(true);
-        binding.clear();
-        sender.send(AppCommand::BindingChanged).unwrap();
-        wait(false);
         engine.join();
+        assert!(!running.load(Ordering::Acquire));
         assert!(root.key_message().is_none());
     }
 

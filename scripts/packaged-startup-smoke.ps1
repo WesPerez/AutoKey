@@ -227,7 +227,7 @@ try {
         [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA2, 0xA0), 0x5A, 1, 8)
         [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA2, 0xA4), 0x20, 1, 8)
         Wait-Until 'global Ctrl+Shift+Z and Ctrl+Alt+Space' {
-            (Get-ShortcutLogCount 'Ctrl+Shift+Z toggled repeat') -eq 1 -and
+            (Get-ShortcutLogCount 'control shortcut toggled repeat') -eq 1 -and
             (Get-ShortcutLogCount 'window_binding: gesture=accepted') -eq 1
         } 4
         [AutoKeyWindowProbe]::Shortcut([uint16[]]@(0xA4), 0x46, 1, 0)
@@ -237,7 +237,7 @@ try {
             (Get-ShortcutLogCount 'left_alt: release=other_input') -ge 1 -and
             (Get-ShortcutLogCount 'run_command: source=left_alt') -eq 1
         } 4
-        if ((Get-ShortcutLogCount 'Ctrl+Shift+Z toggled repeat') -ne 1 -or
+        if ((Get-ShortcutLogCount 'control shortcut toggled repeat') -ne 1 -or
             (Get-ShortcutLogCount 'window_binding: gesture=accepted') -ne 1 -or
             (Get-SwitchCount) -ne 0) {
             throw 'A held chord fired more than once or selected the wrong action'

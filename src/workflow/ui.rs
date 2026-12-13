@@ -303,7 +303,7 @@ impl Editor {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "独立任务库 · 不随 Ctrl+Z 切换。双击查看步骤，快捷键独立启停。",
+                            "独立任务库 · 不随自动按键配置切换。双击查看步骤，快捷键独立启停。",
                         )
                         .color(Color32::from_rgb(109, 120, 138)),
                     );
@@ -430,8 +430,9 @@ impl Editor {
                                                 schedule_summary(task),
                                                 task.start_delay_ms as f64 / 1000.0
                                             ));
-                                            if let Some(error) =
-                                                shortcut::ERRORS.read().get(&task.id)
+                                            if let Some(error) = shortcut::ERRORS
+                                                .read()
+                                                .get(&shortcut::Owner::Task(task.id))
                                             {
                                                 ui.colored_label(
                                                     Color32::from_rgb(190, 60, 60),
@@ -1222,50 +1223,41 @@ impl Editor {
                         can_verify && !templates.is_empty(),
                         egui::Button::new("验证匹配（不点击）"),
                     )
+                    .on_hover_text("临时隐藏编辑窗口，按本步骤的等待与重试设置验证，完成后恢复；不点击目标。请保持目标应用可见。")
                     .clicked()
                 {
-                    let pictures = templates.clone();
-                    let threshold = *threshold;
-                    let region = *region;
-                    let binding = binding.clone();
-                    self.job(ctx, task, false, move |cancel| {
-                        let started = Instant::now();
-                        let snapshot = binding.snapshot().context("请先绑定窗口")?;
-                        let mut check = || {
-                            ensure!(!cancel.load(Ordering::Acquire), "已取消");
-                            ensure!(
-                                started.elapsed() < Duration::from_secs(5),
-                                "验证超时，请缩小范围"
-                            );
-                            Ok(())
-                        };
-                        let frame = platform::capture(&binding, &snapshot, &mut check).context("匹配验证的截图阶段失败")?;
-                        let prepared = pictures
-                            .iter()
-                            .map(|p| vision::Template::new(&p.decode()?))
-                            .collect::<Result<Vec<_>>>()?;
-                        let hit = locate(&frame, &vision::Matcher::prepare(&prepared, threshold)?, region, &mut check)?;
-                        crate::logging::log_event("workflow_image_verify", &format!(
-                            "matched={} score={:?} center={:?} ambiguous={} frame={}x{} elapsed_ms={}",
-                            hit.is_some(), hit.as_ref().map(|h| h.score), hit.as_ref().map(|h| h.center()),
-                            hit.as_ref().is_some_and(|h| h.ambiguous), frame.width(), frame.height(), started.elapsed().as_millis()
-                        ));
-                        ensure!(binding.is_current(&snapshot), "绑定已改变");
-                        Ok(JobResult::Match(match hit {
-                            Some(h) => format!(
-                                "{} {:.2}% · 中心 {:?} · {:.1} ms",
-                                if h.ambiguous {
-                                    "多个目标，禁止点击"
-                                } else {
-                                    "唯一匹配"
-                                },
-                                h.score * 100.0,
-                                h.center(),
-                                started.elapsed().as_secs_f64() * 1000.0
-                            ),
-                            None => "未匹配，不会点击".into(),
-                        }))
+                    let request = verify::Request {
+                        pictures: templates.clone(),
+                        threshold: *threshold,
+                        region: *region,
+                        timeout_ms: *timeout_ms,
+                        poll_ms: *poll_ms,
+                    };
+                    let snapshot = binding.snapshot().context("请先绑定窗口");
+                    let preview = snapshot.and_then(|snapshot| {
+                        crate::window::begin_capture_preview().map(|preview| (snapshot, preview))
                     });
+                    match preview {
+                        Ok((snapshot, preview)) => {
+                            let binding = binding.clone();
+                            self.job(ctx, task, false, move |cancel| {
+                                let result = request.run(
+                                    || {
+                                        ensure!(!cancel.load(Ordering::Acquire), "已取消");
+                                        preview.check()?;
+                                        ensure!(binding.is_current(&snapshot), "绑定已改变");
+                                        Ok(())
+                                    },
+                                    |check| platform::capture(&binding, &snapshot, check),
+                                );
+                                // Restore even on errors/unwinding, via the UI message
+                                // queue. Never wait for a hidden viewport to repaint.
+                                drop(preview);
+                                result.map(JobResult::Match)
+                            });
+                        }
+                        Err(error) => self.message = format!("{error:#}"),
+                    }
                 }
             }
             _ => {

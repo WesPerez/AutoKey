@@ -29,6 +29,8 @@ struct Recording {
     result: Option<(usize, u16)>,
     external: Option<u64>,
     shortcut: bool,
+    solo_alt: bool,
+    alt_pending: bool,
     modifiers: u32,
     external_result: Option<(u64, u16)>,
     swallow_until_up: Option<u16>,
@@ -45,6 +47,21 @@ impl Recording {
             }
             // A fresh press means the old release was missed.
             self.swallow_until_up = None;
+        }
+        if self.solo_alt && self.external.is_some() {
+            if key == 0xA4 {
+                if down && !repeat {
+                    self.alt_pending = true;
+                }
+                if !down && self.alt_pending {
+                    self.alt_pending = false;
+                    self.modifiers = 0;
+                    self.external_result = self.external.take().map(|tag| (tag, key));
+                    return true;
+                }
+            } else if down {
+                self.alt_pending = false;
+            }
         }
         if !down {
             return false;
@@ -121,6 +138,7 @@ impl WindowKeyCapture {
         if state.hwnd == 0 || foreground != state.hwnd {
             return false;
         }
+        state.recording = Recording::default();
         state.recording.slot = Some(slot);
         state.recording.result = None;
         state.recording.external = None;
@@ -140,10 +158,12 @@ impl WindowKeyCapture {
         if state.hwnd == 0 || foreground != state.hwnd {
             return false;
         }
-        state.recording.slot = None;
-        state.recording.result = None;
+        state.recording = Recording::default();
         state.recording.external = Some(tag);
         state.recording.shortcut = false;
+        state.recording.solo_alt = false;
+        state.recording.alt_pending = false;
+        state.recording.modifiers = 0;
         state.recording.external_result = None;
         ARMED_WINDOW.store(state.hwnd, Ordering::Release);
         true
@@ -154,6 +174,13 @@ impl WindowKeyCapture {
             return false;
         }
         self.0.borrow_mut().recording.shortcut = true;
+        true
+    }
+    pub fn arm_control(&self, tag: u64) -> bool {
+        if !self.arm_shortcut(tag) {
+            return false;
+        }
+        self.0.borrow_mut().recording.solo_alt = true;
         true
     }
     pub fn take_shortcut(&self, tag: u64) -> Option<crate::workflow::shortcut::Shortcut> {
@@ -318,6 +345,15 @@ impl WindowKeyCapture {
                 } else {
                     u16::try_from(msg.wParam.0).unwrap_or_default()
                 };
+                let key = if state.recording.solo_alt && key == 0x12 {
+                    if msg.lParam.0 & (1 << 24) == 0 {
+                        0xA4
+                    } else {
+                        0xA5
+                    }
+                } else {
+                    key
+                };
                 let alt = msg.lParam.0 & ALT_CONTEXT != 0;
                 let win = down && (key_down(0x5B) || key_down(0x5C));
                 let alt_shortcut = alt && matches!(key, 0x09 | ESCAPE | 0x20 | 0x73);
@@ -339,6 +375,11 @@ impl WindowKeyCapture {
                     msg.lParam.0 & PREVIOUS_KEY_STATE != 0,
                     system_shortcut,
                 );
+                if state.recording.solo_alt
+                    && (key_down(0x11) || key_down(0x10) || key_down(0x5B) || key_down(0x5C))
+                {
+                    state.recording.alt_pending = false;
+                }
                 if from_shortcut {
                     state.recording.swallow_until_up = None;
                 }
@@ -374,6 +415,97 @@ mod tests {
     use crate::config::{KeyConfig, KEY_SLOT_COUNT};
     use parking_lot::RwLock;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+    #[test]
+    fn control_recorder_distinguishes_solo_left_alt_chords_and_cancelled_gestures() {
+        let capture = WindowKeyCapture::default();
+        let editor = 8001;
+        capture.attach(editor, egui::Context::default());
+        let arm = || {
+            assert!(capture.arm_external_in_window(91, editor));
+            let mut state = capture.0.borrow_mut();
+            state.recording.shortcut = true;
+            state.recording.solo_alt = true;
+        };
+        let msg = |key, message, flags| MSG {
+            hwnd: HWND(editor as *mut _),
+            message,
+            wParam: WPARAM(key),
+            lParam: LPARAM(flags),
+            ..Default::default()
+        };
+        arm();
+        capture.handle_message_with(&msg(0x12, WM_SYSKEYDOWN, 0), || editor, |_| false, |_| 0);
+        assert!(capture.take_shortcut(91).is_none());
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYUP, ALT_CONTEXT),
+            || editor,
+            |_| false,
+            |_| 0,
+        );
+        assert_eq!(
+            capture.take_shortcut(91),
+            Some(crate::control_keys::LEFT_ALT)
+        );
+        arm();
+        capture.handle_message_with(&msg(0x12, WM_SYSKEYDOWN, 0), || editor, |_| false, |_| 0);
+        capture.handle_message_with(
+            &msg(0x51, WM_SYSKEYDOWN, ALT_CONTEXT),
+            || editor,
+            |k| k == 0x12,
+            |_| 0,
+        );
+        assert_eq!(
+            capture.take_shortcut(91),
+            Some(crate::workflow::shortcut::Shortcut {
+                key: 0x51,
+                modifiers: 1
+            })
+        );
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYUP, ALT_CONTEXT),
+            || editor,
+            |_| false,
+            |_| 0,
+        );
+        assert!(capture.take_shortcut(91).is_none());
+        arm();
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYDOWN, 0),
+            || editor,
+            |k| k == 0x11,
+            |_| 0,
+        );
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYUP, ALT_CONTEXT),
+            || editor,
+            |k| k == 0x11,
+            |_| 0,
+        );
+        assert!(capture.take_shortcut(91).is_none());
+        arm();
+        capture.handle_message_with(&msg(0x12, WM_SYSKEYDOWN, 0), || editor, |_| false, |_| 0);
+        capture.cancel_unfinished();
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYUP, ALT_CONTEXT),
+            || editor,
+            |_| false,
+            |_| 0,
+        );
+        assert!(capture.take_shortcut(91).is_none());
+        // Existing task-shortcut recording never accepts a modifier by itself.
+        capture.arm_external_in_window(91, editor);
+        capture.0.borrow_mut().recording.shortcut = true;
+        capture.handle_message_with(&msg(0x12, WM_SYSKEYDOWN, 0), || editor, |_| false, |_| 0);
+        capture.handle_message_with(
+            &msg(0x12, WM_SYSKEYUP, ALT_CONTEXT),
+            || editor,
+            |_| false,
+            |_| 0,
+        );
+        assert!(capture.take_shortcut(91).is_none());
+        capture.cancel();
+    }
 
     #[test]
     fn shortcut_capture_waits_for_terminal_key_and_preserves_modifiers() {

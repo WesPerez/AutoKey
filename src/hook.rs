@@ -25,6 +25,7 @@ const VK_LEFT_ALT: u16 = 0xA4;
 const VK_LEFT_CTRL: u16 = 0xA2;
 const VK_RIGHT_CTRL: u16 = 0xA3;
 const VK_SPACE: u16 = 0x20;
+#[cfg(test)]
 const VK_Z: u16 = 0x5A;
 
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -57,9 +58,7 @@ pub(crate) fn raw_release(vk: u16, time: u32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 enum ChordAction {
-    NextProfile = 1,
-    ToggleRepeat,
-    BindWindow,
+    BindWindow = 3,
 }
 
 struct Chord {
@@ -69,26 +68,12 @@ struct Chord {
     name: &'static str,
 }
 
-const CHORDS: [Chord; 3] = [
-    Chord {
-        action: ChordAction::NextProfile,
-        key: VK_Z,
-        modifiers: MOD_CONTROL,
-        name: "Ctrl+Z",
-    },
-    Chord {
-        action: ChordAction::ToggleRepeat,
-        key: VK_Z,
-        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
-        name: "Ctrl+Shift+Z",
-    },
-    Chord {
-        action: ChordAction::BindWindow,
-        key: VK_SPACE,
-        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
-        name: "Ctrl+Alt+Space",
-    },
-];
+const CHORDS: [Chord; 1] = [Chord {
+    action: ChordAction::BindWindow,
+    key: VK_SPACE,
+    modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+    name: "Ctrl+Alt+Space",
+}];
 
 impl ChordAction {
     fn bit(self) -> u8 {
@@ -122,10 +107,23 @@ enum HookAction {
     Toggle,
     ToggleRepeat,
     StartTask(u64, u64),
+    StartAutomatic(u64),
+    StopAutomatic,
+    ToggleMonitor,
     StopTask(u64),
 }
 
 impl HookAction {
+    fn control(action: crate::control_keys::Action) -> Self {
+        use crate::control_keys::Action;
+        match action {
+            Action::Automatic => Self::Toggle,
+            Action::Repeat => Self::ToggleRepeat,
+            Action::Profile => Self::NextProfile,
+            Action::Monitor => Self::ToggleMonitor,
+        }
+    }
+
     // Binding and the next Alt release are observed by one hook thread. Keep
     // that order through validation, the binding change and the subsequent Toggle.
     fn dispatch(
@@ -144,12 +142,18 @@ impl HookAction {
                 AppCommand::ToggleRunning
             }
             Self::StartTask(id, epoch) => AppCommand::StartTaskShortcut(id, epoch),
+            Self::StartAutomatic(epoch) => AppCommand::StartAutomaticShortcut(epoch),
+            Self::StopAutomatic => AppCommand::StopAutomatic,
+            Self::ToggleMonitor => {
+                crate::monitor::background::toggle();
+                return;
+            }
             Self::StopTask(id) => AppCommand::StopTask(id),
             Self::Bind(candidate) if bind(candidate) => AppCommand::BindingChanged,
             Self::Bind(_) => return,
             Self::ToggleRepeat => {
                 crate::resident::toggle_master();
-                crate::logging::log_event("global_hooks", "Ctrl+Shift+Z toggled repeat");
+                crate::logging::log_event("global_hooks", "control shortcut toggled repeat");
                 window::wake_own_main_window();
                 return;
             }
@@ -333,6 +337,7 @@ impl GlobalHooks {
         profile_handle: ProfileHandle,
         bound_window: Arc<window::WindowBinding>,
         status: Arc<parking_lot::RwLock<String>>,
+        automatic_running: Arc<AtomicBool>,
     ) -> Result<Self> {
         // Hooks capture the candidate handle only for the binding gestures.
         // Opening the process and validating its identity belong to the
@@ -396,6 +401,7 @@ impl GlobalHooks {
                 task_keys.refresh();
                 let mut task_release = crate::workflow::shortcut::ReleaseGate::default();
                 let mut task_release_timer = 0usize;
+                let mut control_release: Option<crate::control_keys::StartRelease> = None;
                 let mut installed = install_hooks();
                 if installed.keyboard.is_none()
                     && installed.mouse.is_none()
@@ -432,12 +438,43 @@ impl GlobalHooks {
                             && message.wParam.0 == task_release_timer
                         {
                             let recording = recording_in(foreground_window());
+                            if let Some(pending) = &mut control_release {
+                                let valid = !recording
+                                    && pending.epoch == crate::control_keys::start_epoch()
+                                    && task_keys.resolve(pending.registration)
+                                        == Some((
+                                            crate::workflow::shortcut::Owner::Control(
+                                                crate::control_keys::Action::Automatic,
+                                            ),
+                                            pending.key,
+                                        ));
+                                let ready = if valid {
+                                    pending.poll(std::time::Instant::now(), key_is_down)
+                                } else {
+                                    Some(false)
+                                };
+                                if let Some(fire) = ready {
+                                    let epoch = pending.epoch;
+                                    control_release = None;
+                                    if fire {
+                                        with_hook_state(|state| {
+                                            let _ = state
+                                                .actions
+                                                .send(HookAction::StartAutomatic(epoch));
+                                        });
+                                    }
+                                }
+                            }
                             for (id, shortcut, ready, waited, epoch) in task_release.poll(
                                 std::time::Instant::now(),
                                 key_is_down,
                                 |registration, id, shortcut| {
                                     !recording
-                                        && task_keys.resolve(registration) == Some((id, shortcut))
+                                        && task_keys.resolve(registration)
+                                            == Some((
+                                                crate::workflow::shortcut::Owner::Task(id),
+                                                shortcut,
+                                            ))
                                 },
                             ) {
                                 crate::alt_diagnostics::task_shortcut(
@@ -472,7 +509,38 @@ impl GlobalHooks {
                                             LPARAM((shortcut.modifiers as isize) << 24),
                                         )
                                     };
-                                } else {
+                                } else if let crate::workflow::shortcut::Owner::Control(action) = id
+                                {
+                                    with_hook_state(|state| {
+                                        state.input.cancel_alt();
+                                        if action != crate::control_keys::Action::Automatic {
+                                            let _ = state.actions.send(HookAction::control(action));
+                                        }
+                                    });
+                                    if action == crate::control_keys::Action::Automatic
+                                        && automatic_running.load(Ordering::Acquire)
+                                    {
+                                        control_release = None;
+                                        with_hook_state(|state| {
+                                            let _ = state.actions.send(HookAction::StopAutomatic);
+                                        });
+                                    } else if action == crate::control_keys::Action::Automatic
+                                        && control_release.is_none()
+                                    {
+                                        if task_release_timer == 0 {
+                                            task_release_timer =
+                                                unsafe { SetTimer(None, 0, 10, None) };
+                                        }
+                                        if task_release_timer != 0 {
+                                            control_release =
+                                                Some(crate::control_keys::StartRelease::new(
+                                                    message.wParam.0 as i32,
+                                                    shortcut,
+                                                    std::time::Instant::now(),
+                                                ));
+                                        }
+                                    }
+                                } else if let crate::workflow::shortcut::Owner::Task(id) = id {
                                     with_hook_state(|state| {
                                         state.input.cancel_alt();
                                     });
@@ -536,7 +604,10 @@ impl GlobalHooks {
                                 DispatchMessageW(&message);
                             }
                         }
-                        if task_release.is_empty() && task_release_timer != 0 {
+                        if task_release.is_empty()
+                            && control_release.is_none()
+                            && task_release_timer != 0
+                        {
                             let _ = unsafe { KillTimer(None, task_release_timer) };
                             task_release_timer = 0;
                         }
@@ -739,7 +810,7 @@ impl HookState {
         if recording_in(foreground) {
             // Windows consumes registered chords before the editor sees them.
             // Give the editor the keys it would have received with only a hook.
-            if chord.action != ChordAction::NextProfile {
+            {
                 let _ = unsafe {
                     PostMessageW(
                         HWND(foreground as *mut _),
@@ -763,8 +834,6 @@ impl HookState {
 
     fn dispatch_chord(&self, chord: ChordAction, point: Option<POINT>) -> bool {
         let action = match chord {
-            ChordAction::NextProfile => HookAction::NextProfile,
-            ChordAction::ToggleRepeat => HookAction::ToggleRepeat,
             ChordAction::BindWindow => HookAction::Bind(point.map(window_at_point)),
         };
         self.actions.send(action).is_ok()
@@ -776,8 +845,10 @@ impl HookState {
                 crate::alt_diagnostics::record(AltSkip::Recording.trace())
             }
             Ok(()) => {
-                if self.actions.send(HookAction::Toggle).is_err() {
-                    crate::alt_diagnostics::record("release=queue_unavailable");
+                if let Some(action) = crate::control_keys::left_alt_action() {
+                    if self.actions.send(HookAction::control(action)).is_err() {
+                        crate::alt_diagnostics::record("release=queue_unavailable");
+                    }
                 }
             }
             Err(reason) => crate::alt_diagnostics::record(reason.trace()),
@@ -831,7 +902,7 @@ impl HookState {
             }
         }
 
-        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_Z | VK_SPACE);
+        let needs_foreground = matches!(key, VK_LEFT_ALT | VK_SPACE);
         let foreground = if needs_foreground {
             foreground_window()
         } else {

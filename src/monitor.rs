@@ -1,3 +1,5 @@
+pub mod background;
+pub mod counts;
 pub mod ui;
 use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
 
@@ -11,7 +13,6 @@ use anyhow::{ensure, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -21,6 +22,34 @@ use std::{
 };
 
 pub const MAX_TARGETS: usize = 32;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSound {
+    #[default]
+    Standard,
+    Low,
+    High,
+}
+impl AlertSound {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Low, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Low => "低音",
+            Self::High => "高音",
+        }
+    }
+
+    fn frequency_hz(self) -> u32 {
+        match self {
+            Self::Standard => screen_watch_detector::audio::DEFAULT_BEEP_FREQUENCY_HZ,
+            Self::Low => 600,
+            Self::High => 1800,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub id: u64,
@@ -35,6 +64,7 @@ pub struct Settings {
     pub threshold: u16,
     pub cooldown_ms: u32,
     pub sound: bool,
+    pub sound_kind: AlertSound,
     pub volume: u8,
     pub sound_ms: u32,
 }
@@ -46,6 +76,7 @@ impl Default for Settings {
             threshold: 900,
             cooldown_ms: 1000,
             sound: true,
+            sound_kind: AlertSound::default(),
             volume: 100,
             sound_ms: 600,
         }
@@ -116,7 +147,6 @@ pub struct Status {
     pub profile: String,
     pub active: bool,
     pub message: String,
-    pub hits: BTreeMap<u64, u64>,
     pub elapsed_ms: u64,
     pub cached: bool,
 }
@@ -306,9 +336,11 @@ pub struct Session {
     worker: Option<JoinHandle<()>>,
 }
 impl Session {
+    pub(super) fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn start(
-        initial: Settings,
         profile: String,
         config: Arc<RwLock<Config>>,
         preferences: Arc<RwLock<crate::config::AppPreferences>>,
@@ -317,7 +349,6 @@ impl Session {
         snapshot: BindingSnapshot,
     ) -> Result<Self> {
         Self::start_with_capture(
-            initial,
             profile,
             config,
             preferences,
@@ -330,7 +361,6 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     fn start_with_capture(
-        initial: Settings,
         profile: String,
         config: Arc<RwLock<Config>>,
         preferences: Arc<RwLock<crate::config::AppPreferences>>,
@@ -359,17 +389,15 @@ impl Session {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Leave key dispatch and the foreground application at normal priority.
                     screen_watch_detector::detect::enter_background_work_mode();
-                    let mut settings = initial;
                     let mut prepared_settings = None;
                     let mut detector = None;
                     let mut last_scan_log = Instant::now()-Duration::from_secs(10);
                     while worker_stop.check().is_ok() && binding.is_current(&snapshot) {
-                        {
+                        let mut settings = {
                             let _edit = edit_gate.lock();
-                            if preferences.read().selected_config == profile {
-                                settings = config.read().image_monitor.clone();
-                            }
-                        }
+                            if preferences.read().selected_config != profile { break; }
+                            config.read().image_monitor.clone()
+                        };
                         settings.sanitize();
                         if prepared_settings.as_ref().is_none_or(|old: &Settings| {
                             old.targets != settings.targets || old.threshold != settings.threshold
@@ -383,10 +411,6 @@ impl Session {
                             };
                             prepared_settings = Some(settings.clone());
                             crate::logging::log_event("image_monitor_config", &format!("threshold={} interval_ms={} templates={:?}", settings.threshold, settings.interval_ms, settings.targets.iter().filter(|t| t.enabled).map(|t| (t.id, t.picture.decode_monitor().map(|im| im.dimensions()).ok())).collect::<Vec<_>>()));
-                            STATUS
-                                .write()
-                                .hits
-                                .retain(|id, _| settings.targets.iter().any(|t| t.id == *id));
                         }
                         if !settings.has_targets() || detector.is_none() {
                             if !settings.has_targets() {
@@ -435,17 +459,15 @@ impl Session {
                                     format!("命中 {} 张图片", hits.len())
                                 };
                                 if let Some(round) = &round {
-                                    for id in &round.hits {
-                                        *status.hits.entry(*id).or_default() += 1;
-                                    }
+                                    counts::record(&profile, &round.hits);
                                 }
                                 drop(status);
                                 if let Some(round) = round {
                                     crate::logging::log_event(
                                         "image_monitor",
                                         &format!(
-                                            "event=round templates={} cached={cached} sound_ms={} gap_ms={} matches={}",
-                                            round.hits.len(), settings.sound_ms, settings.cooldown_ms, detector.as_ref().unwrap().hit_details
+                                            "event=round templates={} cached={cached} sound_kind={:?} sound_ms={} gap_ms={} matches={}",
+                                            round.hits.len(), settings.sound_kind, settings.sound_ms, settings.cooldown_ms, detector.as_ref().unwrap().hit_details
                                         ),
                                     );
                                     let round_check = || {
@@ -455,7 +477,7 @@ impl Session {
                                     };
                                     STATUS.write().message = format!("命中 {} 张 · 提示中", round.hits.len());
                                     if settings.sound && settings.volume > 0 {
-                                        play_alert(settings.volume, round.sound_until, &worker_stop, round_check);
+                                        play_alert(settings.sound_kind, settings.volume, round.sound_until, &worker_stop, round_check);
                                     }
                                     let _ = worker_stop.wait_until(round.sound_until, round_check);
                                     STATUS.write().message = "提示间隔中".into();
@@ -522,11 +544,17 @@ fn scan_delay(interval_ms: u32, elapsed: Duration, failed: bool) -> Duration {
             .max(Duration::from_millis(80))
     }
 }
-fn play_alert(volume: u8, until: Instant, stop: &Stop, mut check: impl FnMut() -> Result<()>) {
+fn play_alert(
+    kind: AlertSound,
+    volume: u8,
+    until: Instant,
+    stop: &Stop,
+    mut check: impl FnMut() -> Result<()>,
+) {
     if cfg!(test) || crate::background_smoke() || volume == 0 {
         return;
     }
-    let wave = beep_wave(volume, 180);
+    let wave = beep_wave(kind, volume, 180);
     while check().is_ok() {
         let remaining = until.saturating_duration_since(Instant::now());
         let ms = remaining.as_millis().min(180) as u32;
@@ -539,7 +567,7 @@ fn play_alert(volume: u8, until: Instant, stop: &Stop, mut check: impl FnMut() -
         let chunk = if ms == 180 {
             &wave
         } else {
-            tail = beep_wave(volume, ms);
+            tail = beep_wave(kind, volume, ms);
             &tail
         };
         let ok = unsafe { PlaySoundW(chunk.as_ptr(), std::ptr::null_mut(), 0x0004 | 0x0002) };
@@ -554,16 +582,15 @@ fn play_alert(volume: u8, until: Instant, stop: &Stop, mut check: impl FnMut() -
 extern "system" {
     fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
 }
-// Same short PCM alert as Screen Watch: 1200 Hz, 180 ms, mono 16-bit.
-fn beep_wave(volume: u8, ms: u32) -> Vec<u8> {
+// Reuse the shared PCM generator; the selected pitch does not affect round timing.
+fn beep_wave(kind: AlertSound, volume: u8, ms: u32) -> Vec<u8> {
     use screen_watch_detector::audio::{
-        beep_wave_with_params, DEFAULT_BEEP_FREQUENCY_HZ, DEFAULT_BEEP_MILLISECONDS,
-        DEFAULT_BEEP_SAMPLE_RATE,
+        beep_wave_with_params, DEFAULT_BEEP_MILLISECONDS, DEFAULT_BEEP_SAMPLE_RATE,
     };
     beep_wave_with_params(
         volume.into(),
         ms.min(DEFAULT_BEEP_MILLISECONDS),
-        DEFAULT_BEEP_FREQUENCY_HZ,
+        kind.frequency_hz(),
         DEFAULT_BEEP_SAMPLE_RATE,
     )
 }

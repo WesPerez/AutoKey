@@ -305,6 +305,7 @@ fn run_with_executor(
                 AppCommand::ToggleTask(_) => unreachable!(),
                 AppCommand::BindingChanged
                 | AppCommand::StartTaskShortcut(..)
+                | AppCommand::StartAutomaticShortcut(_)
                 | AppCommand::Start
                 | AppCommand::StopAutomatic
                 | AppCommand::ToggleRunning => {}

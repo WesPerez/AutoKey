@@ -663,6 +663,7 @@ impl TrayExitWatcher {
         tray_window: Option<isize>,
         autostart_menu: Option<(isize, u32)>,
         overlay_menu: Option<(isize, u32)>,
+        monitor_menu: Option<(isize, u32)>,
         is_running: Arc<AtomicBool>,
         workflow_running: Arc<AtomicBool>,
         active_profile: Arc<RwLock<Option<String>>>,
@@ -685,9 +686,13 @@ impl TrayExitWatcher {
                 let mut last_repeat_enabled = crate::resident::master_enabled();
                 let mut last_autostart_state = None;
                 let mut last_overlay_state = None;
+                let mut last_monitor_state = None;
                 let mut autostart_job: Option<JoinHandle<()>> = None;
                 while !worker_stop.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(50));
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if autostart_job.as_ref().is_some_and(|job| job.is_finished()) {
                         let _ = autostart_job.take().unwrap().join();
                         last_autostart_state = None;
@@ -729,9 +734,17 @@ impl TrayExitWatcher {
                     if let Some((menu, command)) = overlay_menu {
                         let shown = crate::overlay::visible();
                         if last_overlay_state != Some(shown)
-                            && crate::tray::sync_overlay_check((menu, command), shown)
+                            && crate::tray::sync_check((menu, command), shown)
                         {
                             last_overlay_state = Some(shown);
+                        }
+                    }
+                    if let Some(menu) = monitor_menu {
+                        let enabled = crate::monitor::background::enabled();
+                        if last_monitor_state != Some(enabled)
+                            && crate::tray::sync_check(menu, enabled)
+                        {
+                            last_monitor_state = Some(enabled);
                         }
                     }
 
@@ -768,6 +781,9 @@ impl TrayExitWatcher {
                         } else if id_str == "overlay" {
                             last_overlay_state = None;
                             crate::overlay::toggle();
+                        } else if id_str == "image-monitor" {
+                            last_monitor_state = None;
+                            crate::monitor::background::toggle();
                         } else if id_str == "autostart" && autostart_job.is_none() {
                             last_autostart_state = None;
                             let status = status.clone();
@@ -828,6 +844,7 @@ pub struct AutoKeyApp {
     workflow_tab: bool,
     workflow_editor: crate::workflow::ui::Editor,
     monitor_editor: crate::monitor::ui::Editor,
+    control_editor: Option<crate::control_keys::ui::Editor>,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
     command_tx: Sender<AppCommand>,
@@ -862,6 +879,8 @@ pub struct AutoKeyApp {
 
 impl Drop for AutoKeyApp {
     fn drop(&mut self) {
+        crate::logging::log_event("shutdown_stage", "gui_workers begin");
+        crate::window::clear_own_main_window();
         self.key_capture.cancel();
         // Stop background users of the HWND/menu before their owning tray is dropped.
         self._activation_wake.stop.store(true, Ordering::Release);
@@ -872,6 +891,7 @@ impl Drop for AutoKeyApp {
         if let Some(worker) = self._tray_exit_watcher.worker.take() {
             let _ = worker.join();
         }
+        crate::logging::log_event("shutdown_stage", "gui_workers complete");
     }
 }
 
@@ -923,6 +943,7 @@ impl AutoKeyApp {
             tray_window,
             tray.as_ref().map(TrayController::autostart_menu),
             tray.as_ref().map(TrayController::overlay_menu),
+            tray.as_ref().map(TrayController::monitor_menu),
             is_running.clone(),
             workflow_running.clone(),
             active_profile.clone(),
@@ -942,6 +963,7 @@ impl AutoKeyApp {
             workflow_tab: false,
             workflow_editor: Default::default(),
             monitor_editor: Default::default(),
+            control_editor: None,
             preferences,
             command_tx,
             is_running,
@@ -1057,7 +1079,7 @@ impl AutoKeyApp {
                         egui::Stroke::new(1.3, CARD_BG),
                     );
                     for (tab, label, running, shortcut) in [
-                        (false, "自动按键", self.is_running.load(Ordering::Acquire), "左 Alt"),
+                        (false, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
                         (true, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
                     ] {
                         let selected = self.workflow_tab == tab;
@@ -1084,7 +1106,7 @@ impl AutoKeyApp {
                             })
                             .inner
                             .on_hover_text(
-                                "仅启停当前模块。自动按键：左 Alt；任务编排：各任务独立快捷键。两个模块可同时运行。",
+                                "仅启停当前模块；自动按键和任务编排可同时运行。快捷键可在设置中修改。",
                             )
                             .clicked()
                         {
@@ -1096,9 +1118,32 @@ impl AutoKeyApp {
                                 AppCommand::Start
                             });
                         }
+                        if ui.add(subtle_button("设置")).on_hover_text("设置控制快捷键").clicked() {
+                            self.control_editor = Some(crate::control_keys::ui::Editor::new(&self.preferences.read(), &self.key_capture));
+                        }
                     });
                 });
             });
+    }
+
+    fn control_label(&self, action: crate::control_keys::Action) -> String {
+        action
+            .key(&self.preferences.read())
+            .map_or("未设置".into(), |key| key.label())
+    }
+    fn control_hint(&self) -> String {
+        format!(
+            "{} 切换，{} 启停",
+            self.control_label(crate::control_keys::Action::Profile),
+            self.control_label(crate::control_keys::Action::Automatic)
+        )
+    }
+    fn render_control_settings(&mut self, ctx: &egui::Context) {
+        if let Some(editor) = &mut self.control_editor {
+            if editor.show(ctx, &self.preferences, &self.tasks.read(), &self.profiles) {
+                self.control_editor = None;
+            }
+        }
     }
 
     fn settings_strip(&mut self, ui: &mut egui::Ui, short: bool) {
@@ -1154,7 +1199,7 @@ impl AutoKeyApp {
         settings_trigger(ui, SettingsPane::Profile);
         self.profile_selector(ui, if short { 114.0 } else { 134.0 });
         ui.label(
-            egui::RichText::new("Ctrl+Z 切换，左 Alt 启停")
+            egui::RichText::new(self.control_hint())
                 .size(11.0)
                 .color(TEXT_SECONDARY),
         );
@@ -1183,7 +1228,7 @@ impl AutoKeyApp {
                                     pane.name(),
                                     accent,
                                     (pane == SettingsPane::Profile)
-                                        .then_some("Ctrl+Z 切换，左 Alt 启停"),
+                                        .then_some(self.control_hint().as_str()),
                                 );
                                 match pane {
                                     SettingsPane::Run => self.render_run_settings(ui),
@@ -1618,11 +1663,14 @@ impl AutoKeyApp {
     }
 
     fn render_key_table(&mut self, ctx: &egui::Context) {
+        let monitor_profile = self.preferences.read().selected_config.clone();
         self.monitor_editor.show(
             ctx,
             &self.config,
-            &self.preferences.read().selected_config,
-            self.key_capture.active_slot().is_some() || self.combo_edit.is_some(),
+            &monitor_profile,
+            self.key_capture.active_slot().is_some()
+                || self.combo_edit.is_some()
+                || self.control_editor.is_some(),
         );
         egui::CentralPanel::default()
             .frame(
@@ -1680,13 +1728,13 @@ impl AutoKeyApp {
                         };
                         if ui
                             .add(subtle_button(label).selected(master))
-                            .on_hover_text("Ctrl+Shift+Z 切换连发和组合，自动调度独立启停")
+                            .on_hover_text("控制连发和组合；快捷键可在设置中修改")
                             .clicked()
                         {
                             crate::resident::toggle_master();
                         }
                         ui.label(
-                            egui::RichText::new("Ctrl+Shift+Z")
+                            egui::RichText::new(self.control_label(crate::control_keys::Action::Repeat))
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                         );
@@ -1883,7 +1931,7 @@ impl AutoKeyApp {
                                     ACCENT_BLUE,
                                     ACCENT_BLUE_SOFT,
                                 )
-                                .on_hover_text("让这一行参与自动调度，由启动按钮或左 Alt 控制。");
+                                .on_hover_text("让这一行参与自动调度，由启动按钮或启动／停止快捷键控制。");
                                 if base_delay != key.base_delay
                                     || random_range != key.random_range
                                     || enabled != key.enabled
@@ -1955,10 +2003,25 @@ impl AutoKeyApp {
             )
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let errors = crate::workflow::shortcut::ERRORS.read();
+                    let controls: Vec<_> = errors
+                        .iter()
+                        .filter_map(|(owner, error)| match owner {
+                            crate::workflow::shortcut::Owner::Control(action) => {
+                                Some(format!("{}：{error}", action.label()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !controls.is_empty() {
+                        ui.colored_label(WARNING_ORANGE, "快捷键不可用 · 请打开设置")
+                            .on_hover_text(controls.join("\n"));
+                    }
+                    drop(errors);
                     if !GlobalHooks::keyboard_available() {
                         status_chip(
                             ui,
-                            "左 Alt、连发不可用",
+                            "全局按键钩子不可用",
                             WARNING_ORANGE,
                             egui::Color32::from_rgb(255, 244, 232),
                         );
@@ -2088,6 +2151,7 @@ impl eframe::App for AutoKeyApp {
                         crate::window::hide_own_main_window();
                     }
                     Ok(()) => {
+                        crate::logging::log_event("close_save", "saved; exiting");
                         self.close_confirmed = true;
                         if !ctx.input(|input| input.viewport().close_requested())
                             && !crate::window::request_own_main_window_close()
@@ -2120,6 +2184,14 @@ impl eframe::App for AutoKeyApp {
                     let _ = self.command_tx.send(AppCommand::Stop);
                 }
                 self.close_save = Some((hide, self.profiles.flush()));
+                crate::logging::log_event(
+                    "close_save",
+                    if hide {
+                        "begin; hide to tray"
+                    } else {
+                        "begin; exit"
+                    },
+                );
             }
         }
 
@@ -2143,6 +2215,7 @@ impl eframe::App for AutoKeyApp {
                 self.render_key_table(ctx);
             }
         }
+        self.render_control_settings(ctx);
         let repaint_after = if self.close_save.is_some() {
             Duration::from_millis(25)
         } else if self.is_running.load(Ordering::Acquire)
@@ -2220,6 +2293,9 @@ pub fn run_gui(
             builder.with_msg_hook(move |message| {
                 // Winit supplies a live Win32 MSG before translating or dispatching it.
                 let message = unsafe { &*message.cast::<MSG>() };
+                if crate::window::handle_own_window_message(message) {
+                    return true;
+                }
                 crate::workflow::ui::native_message(message);
                 crate::monitor::ui::native_message(message);
                 releases.message(message);
@@ -2237,6 +2313,7 @@ pub fn run_gui(
             let RawWindowHandle::Win32(native) = window_handle.as_raw() else {
                 return Err(std::io::Error::other("未获得调度器的 Windows 窗口句柄").into());
             };
+            crate::window::register_own_main_window(native.hwnd.get());
             key_capture.attach(native.hwnd.get(), cc.egui_ctx.clone());
             if let Err(error) = crate::raw_release::enable_background_keyboard() {
                 crate::logging::log_error("raw_release", &error);

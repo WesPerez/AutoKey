@@ -171,13 +171,16 @@ impl Shortcut {
         ensure!(
             !matches!(
                 (self.key, self.modifiers),
-                (0x5A, 2 | 6) | (0x20, 3) | (0x73, 1) | (0x09, 1) | (0x20, 1)
+                (0x20, 3) | (0x73, 1) | (0x09, 1) | (0x20, 1)
             ),
             "此快捷键已由系统或自动按键使用"
         );
         Ok(())
     }
     pub fn label(self) -> String {
+        if self == crate::control_keys::LEFT_ALT {
+            return "左 Alt".into();
+        }
         let mut parts = Vec::new();
         if self.modifiers & 2 != 0 {
             parts.push("Ctrl".to_owned());
@@ -197,13 +200,16 @@ impl Shortcut {
     }
 }
 pub fn validate(book: &super::TaskBook) -> Result<()> {
-    let mut used = Vec::new();
+    let mut used: Vec<_> = crate::control_keys::snapshot()
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
     for task in &book.tasks {
         if let Some(key) = task.shortcut {
             key.validate()?;
             ensure!(
                 !used.contains(&key),
-                "快捷键 {} 已被其他任务使用",
+                "快捷键 {} 已被其他任务或控制功能使用",
                 key.label()
             );
             used.push(key);
@@ -214,9 +220,26 @@ pub fn validate(book: &super::TaskBook) -> Result<()> {
 
 static DESIRED: once_cell::sync::Lazy<parking_lot::RwLock<Vec<(u64, Shortcut)>>> =
     once_cell::sync::Lazy::new(Default::default);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Owner {
+    Task(u64),
+    Control(crate::control_keys::Action),
+}
 pub static ERRORS: once_cell::sync::Lazy<
-    parking_lot::RwLock<std::collections::BTreeMap<u64, String>>,
+    parking_lot::RwLock<std::collections::BTreeMap<Owner, String>>,
 > = once_cell::sync::Lazy::new(Default::default);
+fn desired_keys() -> Vec<(Owner, Shortcut)> {
+    crate::control_keys::snapshot()
+        .into_iter()
+        .map(|(action, key)| (Owner::Control(action), key))
+        .chain(
+            DESIRED
+                .read()
+                .iter()
+                .map(|&(id, key)| (Owner::Task(id), key)),
+        )
+        .collect()
+}
 pub fn publish(book: &super::TaskBook) {
     let desired: Vec<_> = book
         .tasks
@@ -237,12 +260,12 @@ pub fn publish(book: &super::TaskBook) {
 }
 #[derive(Default)]
 pub struct Registry {
-    entries: Vec<(i32, u64, Shortcut)>,
+    entries: Vec<(i32, Owner, Shortcut)>,
 }
 impl Registry {
     pub fn refresh(&mut self) -> Vec<i32> {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
-        let desired = DESIRED.read().clone();
+        let desired = desired_keys();
         let retired = self.retire_changed(&desired);
         for &id in &retired {
             let _ = unsafe { UnregisterHotKey(None, id) };
@@ -252,7 +275,13 @@ impl Registry {
         drain_retired_hotkeys(&retired);
         let mut errors = ERRORS.write();
         errors.clear();
+        let mut used = Vec::new();
         for &(task, shortcut) in &desired {
+            if used.contains(&shortcut) {
+                errors.insert(task, "快捷键已被其他任务或控制功能使用".into());
+                continue;
+            }
+            used.push(shortcut);
             if self
                 .entries
                 .iter()
@@ -260,8 +289,16 @@ impl Registry {
             {
                 continue;
             }
-            if let Err(e) = shortcut.validate() {
+            let validation = match task {
+                Owner::Task(_) => shortcut.validate(),
+                Owner::Control(_) => crate::control_keys::validate_key(shortcut),
+            };
+            if let Err(e) = validation {
                 errors.insert(task, e.to_string());
+                continue;
+            }
+            // Solo Left Alt is handled on release by the existing gesture hook.
+            if shortcut == crate::control_keys::LEFT_ALT {
                 continue;
             }
             let Some(id) = self.free_id() else {
@@ -276,7 +313,16 @@ impl Registry {
                     u32::from(shortcut.key),
                 )
             } {
-                Ok(()) => self.entries.push((id, task, shortcut)),
+                Ok(()) => {
+                    self.entries.push((id, task, shortcut));
+                    crate::logging::log_event(
+                        "global_hooks",
+                        &format!(
+                            "{} registered with MOD_NOREPEAT owner={task:?}",
+                            shortcut.label()
+                        ),
+                    );
+                }
                 Err(e) => {
                     errors.insert(
                         task,
@@ -287,7 +333,7 @@ impl Registry {
         }
         retired
     }
-    fn retire_changed(&mut self, desired: &[(u64, Shortcut)]) -> Vec<i32> {
+    fn retire_changed(&mut self, desired: &[(Owner, Shortcut)]) -> Vec<i32> {
         let mut retired = Vec::new();
         self.entries.retain(|&(id, task, key)| {
             if desired.contains(&(task, key)) {
@@ -305,12 +351,18 @@ impl Registry {
     pub fn contains(&self, id: i32) -> bool {
         self.entries.iter().any(|e| e.0 == id)
     }
-    pub fn resolve(&self, id: i32) -> Option<(u64, Shortcut)> {
+    pub fn resolve(&self, id: i32) -> Option<(Owner, Shortcut)> {
         self.entries
             .iter()
             .find(|e| e.0 == id)
             .and_then(|&(_, task, key)| {
-                DESIRED.read().contains(&(task, key)).then_some((task, key))
+                (match task {
+                    Owner::Control(action) => {
+                        crate::control_keys::snapshot().contains(&(action, key))
+                    }
+                    Owner::Task(id) => DESIRED.read().contains(&(id, key)),
+                })
+                .then_some((task, key))
             })
     }
 }
@@ -347,15 +399,38 @@ impl Drop for Registry {
 }
 
 pub fn matches(key: u16, modifiers: u32) -> bool {
-    DESIRED
-        .read()
-        .iter()
-        .any(|(_, s)| s.key == key && s.modifiers == modifiers)
+    crate::control_keys::uses(Shortcut { key, modifiers })
+        || DESIRED
+            .read()
+            .iter()
+            .any(|(_, s)| s.key == key && s.modifiers == modifiers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_control_key_retires_old_registration_without_touching_tasks() {
+        let old = Shortcut {
+            key: 0x5A,
+            modifiers: 2,
+        };
+        let new = Shortcut {
+            key: 0x70,
+            modifiers: 2,
+        };
+        let owner = Owner::Control(crate::control_keys::Action::Profile);
+        let mut registry = Registry {
+            entries: vec![(1001, owner, old), (1002, Owner::Task(0), new)],
+        };
+        assert_eq!(
+            registry.retire_changed(&[(owner, new), (Owner::Task(0), new)]),
+            vec![1001]
+        );
+        assert_eq!(registry.entries, vec![(1002, Owner::Task(0), new)]);
+        registry.entries.clear();
+    }
+
     #[test]
     fn stopping_one_task_preserves_other_pending_shortcuts() {
         use crate::AppCommand;
@@ -386,16 +461,16 @@ mod tests {
             modifiers: 2,
         };
         let mut registry = Registry {
-            entries: vec![(1001, 1, key), (1002, 2, key)],
+            entries: vec![(1001, Owner::Task(1), key), (1002, Owner::Task(2), key)],
         };
         for task in 3..60000 {
             assert_eq!(
-                registry.retire_changed(&[(1, key), (task, key)]),
+                registry.retire_changed(&[(Owner::Task(1), key), (Owner::Task(task), key)]),
                 vec![1002]
             );
             assert_eq!(registry.free_id(), Some(1002));
-            registry.entries.push((1002, task, key));
-            assert_eq!(registry.entries[0], (1001, 1, key));
+            registry.entries.push((1002, Owner::Task(task), key));
+            assert_eq!(registry.entries[0], (1001, Owner::Task(1), key));
         }
         // Synthetic entries are pure data, never native hotkey registrations.
         registry.entries.clear();
@@ -563,14 +638,6 @@ mod tests {
     #[test]
     fn duplicate_reserved_and_plain_keys_are_rejected_and_old_global_is_free() {
         for s in [
-            Shortcut {
-                key: 0x5a,
-                modifiers: 2,
-            },
-            Shortcut {
-                key: 0x5a,
-                modifiers: 6,
-            },
             Shortcut {
                 key: 0x20,
                 modifiers: 3,

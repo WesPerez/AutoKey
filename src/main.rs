@@ -4,6 +4,7 @@ mod alt_diagnostics;
 mod autostart;
 mod combo;
 mod config;
+mod control_keys;
 mod engine;
 mod gui;
 mod hook;
@@ -51,6 +52,7 @@ pub enum AppCommand {
     StartWorkflow,
     StartTask(u64),
     StartTaskShortcut(u64, u64),
+    StartAutomaticShortcut(u64),
     StopTask(u64),
     RunTaskOnce(u64),
     RunWorkflowStep(u64, usize),
@@ -109,6 +111,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     logging::log_event("renderer", "requested=glow");
     configure_taskbar_identity();
     config::initialize_store()?;
+    let count_error = monitor::counts::initialize().err().map(|error| {
+        logging::log_error("image_monitor_counts_load", &error);
+        format!("识图次数加载失败，原文件未修改：{error:#}")
+    });
     let session_log = logging::SessionLog::start();
     let alt_diagnostics = alt_diagnostics::Session::start();
     let mut preferences = config::load_preferences();
@@ -143,6 +149,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let tasks = Arc::new(RwLock::new(workflow::store::load()?));
     workflow::shortcut::publish(&tasks.read());
     initial_config.workflow = Default::default();
+    let initial_status = match count_error {
+        Some(error) => format!("{initial_status}；{error}"),
+        None => initial_status,
+    };
     let state = Arc::new(AppState::new(initial_config, preferences, initial_status));
     let release_recovery = release_recovery::Session::start()?;
     let (command_tx, command_rx) = std::sync::mpsc::channel::<AppCommand>();
@@ -151,6 +161,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         tasks.clone(),
         state.preferences.clone(),
         state.status.clone(),
+    )?;
+    control_keys::publish(&state.preferences.read());
+    let image_monitor = monitor::background::Controller::start(
+        state.config.clone(),
+        state.preferences.clone(),
+        profile_switcher.handle(),
+        state.bound_window.clone(),
     )?;
 
     humanizer::init();
@@ -177,6 +194,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             profile_switcher.handle(),
             state.bound_window.clone(),
             state.status.clone(),
+            state.is_running.clone(),
         ) {
             Ok(hooks) => Some(hooks),
             Err(error) => {
@@ -198,7 +216,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         test_cards: None,
         running: state.is_running.clone(),
-        active_profile: engine.active_profile(),
         preferences: state.preferences.clone(),
         profiles: profile_switcher.handle(),
     })?;
@@ -229,18 +246,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let _ = command_tx.send(AppCommand::Exit);
-    drop(overlay);
-    drop(resident);
-    drop(hooks);
-    drop(profile_switcher);
-    engine.join();
-    drop(release_recovery);
-    drop(alt_diagnostics);
+    shutdown_stage("overlay", || drop(overlay));
+    shutdown_stage("resident", || drop(resident));
+    shutdown_stage("hooks", || drop(hooks));
+    shutdown_stage("image_monitor", || drop(image_monitor));
+    shutdown_stage("profiles", || drop(profile_switcher));
+    shutdown_stage("engine", || engine.join());
+    // The engine owns the monitor. Save after it has stopped so the last round
+    // cannot arrive after the final counter snapshot.
+    monitor::counts::flush(true)?;
+    shutdown_stage("release_recovery", || drop(release_recovery));
+    shutdown_stage("diagnostics", || drop(alt_diagnostics));
 
     gui_result?;
     logging::log_event("shutdown", "clean shutdown complete");
     session_log.finish();
     Ok(())
+}
+
+fn shutdown_stage(name: &str, finish: impl FnOnce()) {
+    let started = std::time::Instant::now();
+    logging::log_event("shutdown_stage", &format!("{name} begin"));
+    finish();
+    logging::log_event(
+        "shutdown_stage",
+        &format!(
+            "{name} complete elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+    );
 }
 
 fn configure_taskbar_identity() {

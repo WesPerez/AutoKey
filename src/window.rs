@@ -3,7 +3,7 @@ use parking_lot::{Mutex, RwLock};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicIsize, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Instant;
@@ -317,6 +317,13 @@ impl WindowBinding {
             }),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn bind_hidden_for_test(&self, hwnd: HWND) {
+        let target = BoundWindow::capture_for_test(hwnd).unwrap();
+        let mut state = self.state.write();
+        state.generation = state.generation.wrapping_add(1);
+        state.target = Some(target);
+    }
 
     pub fn bind_candidate(&self, hwnd: isize) -> Result<BindingSnapshot> {
         let target = capture_bound_window(hwnd)?;
@@ -471,27 +478,138 @@ fn bindable_root_hwnd(hwnd: isize) -> Option<isize> {
     None
 }
 
-pub fn find_own_hwnd() -> Option<isize> {
-    let mut found = 0isize;
-    unsafe {
-        let _ = EnumWindows(
-            Some(find_own_main_window),
-            LPARAM((&mut found as *mut isize) as isize),
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+const RESTORE_MAIN_WINDOW: u32 = WM_APP + 92;
+const RESTORE_CAPTURE_PREVIEW: u32 = WM_APP + 93;
+static PREVIEW_SERIAL: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_PREVIEW: AtomicU64 = AtomicU64::new(0);
+
+/// Only the editor is hidden. No target activation or input is performed.
+/// Dropping on a worker merely posts a message; all window changes stay on UI.
+pub struct CapturePreview {
+    hwnd: isize,
+    token: u64,
+}
+impl CapturePreview {
+    pub fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            find_own_hwnd() == Some(self.hwnd)
+                && CAPTURE_PREVIEW.load(Ordering::Acquire) == self.token,
+            "验证已取消：窗口状态已改变"
         );
+        Ok(())
     }
-    if found == 0 {
-        None
-    } else {
-        Some(found)
+}
+impl Drop for CapturePreview {
+    fn drop(&mut self) {
+        if self.check().is_ok() {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd as *mut _),
+                    RESTORE_CAPTURE_PREVIEW,
+                    WPARAM(self.token as usize),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 
+/// Called from the editor's UI thread before starting a read-only verification.
+pub fn begin_capture_preview() -> Result<CapturePreview> {
+    let raw = find_own_hwnd().context("验证窗口已关闭")?;
+    let hwnd = HWND(raw as *mut _);
+    anyhow::ensure!(
+        unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() },
+        "请在编辑窗口内启动验证"
+    );
+    let token = PREVIEW_SERIAL.fetch_add(1, Ordering::AcqRel) + 1;
+    CAPTURE_PREVIEW.store(token, Ordering::Release);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    Ok(CapturePreview { hwnd: raw, token })
+}
+
+// Register the HWND supplied by winit rather than searching by window title.
+// GetWindowText for another thread in this process sends WM_GETTEXT, which
+// deadlocks if the UI is joining the thread that is doing the lookup.
+pub fn register_own_main_window(hwnd: isize) {
+    MAIN_WINDOW.store(hwnd, Ordering::Release);
+}
+
+pub fn clear_own_main_window() {
+    CAPTURE_PREVIEW.store(0, Ordering::Release);
+    MAIN_WINDOW.store(0, Ordering::Release);
+}
+
+pub fn find_own_hwnd() -> Option<isize> {
+    let hwnd = MAIN_WINDOW.load(Ordering::Acquire);
+    is_own_process_window(hwnd).then_some(hwnd)
+}
+
 pub fn restore_own_main_window() -> bool {
+    // An explicit show cancels an in-flight preview, including a queued restore.
+    CAPTURE_PREVIEW.store(0, Ordering::Release);
     let Some(hwnd) = find_own_hwnd() else {
         return false;
     };
+    // Placement and activation can synchronously call the owner's window proc.
+    // Queue the whole restore on the UI thread so a shutdown join never waits
+    // for a worker that is itself waiting on that same UI thread.
     unsafe {
-        let hwnd = HWND(hwnd as *mut _);
+        PostMessageW(
+            HWND(hwnd as *mut _),
+            RESTORE_MAIN_WINDOW,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+pub fn handle_own_window_message(message: &MSG) -> bool {
+    if !matches!(
+        message.message,
+        WM_CLOSE | RESTORE_MAIN_WINDOW | RESTORE_CAPTURE_PREVIEW
+    ) || find_own_hwnd() != Some(message.hwnd.0 as isize)
+    {
+        return false;
+    }
+    if message.message == WM_CLOSE {
+        CAPTURE_PREVIEW.store(0, Ordering::Release);
+    }
+    if message.message == RESTORE_CAPTURE_PREVIEW {
+        if message.wParam.0 != 0
+            && CAPTURE_PREVIEW
+                .compare_exchange(
+                    message.wParam.0 as u64,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            unsafe {
+                let _ = SetWindowPos(
+                    message.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(message.hwnd, None, true);
+            }
+        }
+        return true;
+    }
+    if message.message != RESTORE_MAIN_WINDOW {
+        return false;
+    }
+    unsafe {
+        let hwnd = message.hwnd;
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         keep_title_bar_on_screen(hwnd);
         let _ = ShowWindowAsync(hwnd, SW_SHOW);
@@ -566,6 +684,7 @@ pub fn wake_own_main_window() {
 }
 
 pub fn hide_own_main_window() -> bool {
+    CAPTURE_PREVIEW.store(0, Ordering::Release);
     let Some(hwnd) = find_own_hwnd() else {
         return false;
     };
@@ -573,6 +692,7 @@ pub fn hide_own_main_window() -> bool {
 }
 
 pub fn request_own_main_window_close() -> bool {
+    CAPTURE_PREVIEW.store(0, Ordering::Release);
     let Some(hwnd) = find_own_hwnd() else {
         return false;
     };
@@ -648,32 +768,134 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
     TRUE
 }
 
-unsafe extern "system" fn find_own_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if lparam.0 == 0 {
-        return FALSE;
-    }
-
-    let mut process_id = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-    if process_id != GetCurrentProcessId() {
-        return TRUE;
-    }
-
-    let title = get_window_title(hwnd.0 as isize);
-    // Cache the marker to avoid repeated obfstr! decoding in the EnumWindows callback
-    use once_cell::sync::Lazy;
-    static MARKER: Lazy<String> = Lazy::new(|| crate::obfstr!("调度器"));
-    if !title.starts_with(MARKER.as_str()) {
-        return TRUE;
-    }
-
-    *(lparam.0 as *mut isize) = hwnd.0 as isize;
-    FALSE
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated main-window registry; hidden windows, no desktop input"]
+    fn background_window_requests_do_not_wait_for_ui_message_pump() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let root = crate::input::tests::HiddenWindow::create(HWND::default());
+        unsafe {
+            SetWindowTextW(root.0, windows::core::w!("调度器 - 退出回归")).unwrap();
+        }
+        let raw = root.0 .0 as isize;
+        register_own_main_window(raw);
+
+        // The old title lookup really waits for the owning thread. Recover by
+        // pumping only sent messages so even a failed regression exits cleanly.
+        let (tx, rx) = mpsc::channel();
+        let legacy = thread::spawn(move || tx.send(get_window_title(raw)).unwrap());
+        let blocked = rx.recv_timeout(Duration::from_millis(150)).is_err();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !legacy.is_finished() && Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, WM_NULL, WM_NULL, PM_NOREMOVE);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(legacy.is_finished(), "legacy probe did not recover");
+        legacy.join().unwrap();
+        assert!(
+            blocked,
+            "same-process title lookup must demonstrate the old wait"
+        );
+
+        // A preview's worker-side cleanup also returns without a UI pump.
+        // Closing/hiding invalidates the token, so a late restore cannot reopen
+        // the app. Do not dispatch a valid restore or show a test window.
+        CAPTURE_PREVIEW.store(71, Ordering::Release);
+        let preview = CapturePreview {
+            hwnd: raw,
+            token: 71,
+        };
+        preview.check().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            drop(preview);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_millis(500)).unwrap();
+        cleanup.join().unwrap();
+        let close = MSG {
+            hwnd: root.0,
+            message: WM_CLOSE,
+            ..Default::default()
+        };
+        assert!(!handle_own_window_message(&close));
+        let mut restore = MSG::default();
+        assert!(unsafe {
+            PeekMessageW(
+                &mut restore,
+                root.0,
+                RESTORE_CAPTURE_PREVIEW,
+                RESTORE_CAPTURE_PREVIEW,
+                PM_REMOVE,
+            )
+            .as_bool()
+        });
+        assert!(handle_own_window_message(&restore));
+        assert!(!unsafe { IsWindowVisible(root.0).as_bool() });
+
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = (
+                find_own_hwnd(),
+                request_own_main_window_close(),
+                restore_own_main_window(),
+            );
+            wake_own_main_window();
+            tx.send(result).unwrap();
+        });
+        let received = rx.recv_timeout(Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.is_finished() && Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, WM_NULL, WM_NULL, PM_NOREMOVE);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worker.is_finished(), "background requests did not recover");
+        worker.join().unwrap();
+        clear_own_main_window();
+        assert_eq!(received.unwrap(), (Some(raw), true, true));
+        assert_eq!(find_own_hwnd(), None);
+        assert!(!request_own_main_window_close());
+        assert!(!restore_own_main_window());
+        // Read queued commands without dispatching a restore or changing focus.
+        for command in [WM_CLOSE, RESTORE_MAIN_WINDOW, WM_PAINT] {
+            let mut msg = MSG::default();
+            assert!(unsafe {
+                PeekMessageW(&mut msg, root.0, command, command, PM_REMOVE).as_bool()
+            });
+        }
+        assert!(!unsafe { IsWindowVisible(root.0).as_bool() });
+
+        // Exercise an accepted restoration on a child of an invisible parent:
+        // its own WS_VISIBLE changes, but no desktop surface can be exposed.
+        let child = crate::input::tests::HiddenWindow::create(root.0);
+        let foreground = unsafe { GetForegroundWindow() };
+        register_own_main_window(child.0 .0 as isize);
+        CAPTURE_PREVIEW.store(72, Ordering::Release);
+        let restore = MSG {
+            hwnd: child.0,
+            message: RESTORE_CAPTURE_PREVIEW,
+            wParam: WPARAM(72),
+            ..Default::default()
+        };
+        assert!(handle_own_window_message(&restore));
+        assert_eq!(CAPTURE_PREVIEW.load(Ordering::Acquire), 0);
+        assert_ne!(
+            unsafe { GetWindowLongW(child.0, GWL_STYLE) } as u32 & WS_VISIBLE.0,
+            0
+        );
+        assert!(!unsafe { IsWindowVisible(child.0).as_bool() });
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        clear_own_main_window();
+    }
 
     #[test]
     fn minimum_interval_uses_last_physical_or_successful_generated_down() {

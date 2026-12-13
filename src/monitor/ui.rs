@@ -1,5 +1,6 @@
 use super::*;
 use egui::{Color32, Context, TextureHandle};
+use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicU64, mpsc};
 
 static PASTE_ALLOWED: AtomicBool = AtomicBool::new(false);
@@ -186,11 +187,7 @@ impl Editor {
         let mut settings = config.read().image_monitor.clone();
         self.poll(&mut settings, profile);
         let status = STATUS.read().clone();
-        let hits = if status.profile == profile {
-            status.hits.clone()
-        } else {
-            BTreeMap::new()
-        };
+        let hits = counts::snapshot(profile);
         let mut action = None;
         let mut paste = false;
         let mut imported_paths = Vec::new();
@@ -213,17 +210,7 @@ impl Editor {
                     .inner_margin(6.0),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("图片监控");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(self.pending.is_none(), egui::Button::new("粘贴图片"))
-                            .clicked()
-                        {
-                            paste = true;
-                        }
-                    });
-                });
+                ui.heading("图片监控");
                 if self.pending.is_some() {
                     ui.small("正在读取图片…");
                 } else if !self.message.is_empty() {
@@ -236,7 +223,7 @@ impl Editor {
                         .wrap(),
                     );
                 }
-                ui.small("随自动按键启动 · 命中任意图片提示音");
+                ui.small("托盘开启识图后台运行 · 命中任意图片提示音");
                 ui.horizontal(|ui| {
                     if ui.small_button("全部启用").clicked() {
                         for t in &mut settings.targets {
@@ -567,7 +554,7 @@ impl Editor {
                                                     .on_hover_text("重置这张图片的命中次数")
                                                     .clicked()
                                                 {
-                                                    STATUS.write().hits.remove(&target.id);
+                                                    counts::reset(profile, target.id);
                                                 }
                                             },
                                         );
@@ -602,6 +589,16 @@ impl Editor {
                         ),
                     );
                     ui.checkbox(&mut settings.sound, "声音");
+                    egui::ComboBox::from_id_salt("monitor_sound_kind")
+                        .width(62.0)
+                        .selected_text(settings.sound_kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in AlertSound::ALL {
+                                ui.selectable_value(&mut settings.sound_kind, kind, kind.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("选择识图命中时的提示音");
                 });
                 ui.horizontal(|ui| {
                     ui.label("音量");
@@ -648,7 +645,11 @@ impl Editor {
                     ui.add(egui::Label::new(&status.message).truncate())
                         .on_hover_text(&status.message);
                 } else {
-                    ui.weak("等待右上角启动");
+                    ui.weak(if background::enabled() {
+                        "后台识图已开启 · 等待绑定应用"
+                    } else {
+                        "后台识图已关闭"
+                    });
                 }
             });
         if allow_shortcut {

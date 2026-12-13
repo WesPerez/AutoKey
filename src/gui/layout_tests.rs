@@ -22,6 +22,7 @@ fn fixture() -> AutoKeyApp {
         workflow_tab: false,
         workflow_editor: Default::default(),
         monitor_editor: Default::default(),
+        control_editor: None,
         config: Arc::new(RwLock::new(config)),
         preferences: Arc::new(RwLock::new(AppPreferences {
             selected_config: PROFILE.to_owned(),
@@ -158,6 +159,7 @@ impl Layout {
             } else {
                 self.app.render_key_table(ctx);
             }
+            self.app.render_control_settings(ctx);
         });
         if self.validate_accesskit {
             let update = output.platform_output.accesskit_update.clone().unwrap();
@@ -368,6 +370,9 @@ fn check_layout(size: egui::Vec2, scale: f32) -> bool {
     let target_title = find("发送目标");
     let profile_title = find("配置档");
     let action = find("启动");
+    let control_settings = find("设置");
+    assert!(control_settings.rect.right() < action.rect.left());
+    assert_visible(control_settings, settings, size);
     let repeat_hotkey = find("Ctrl+Shift+Z");
     assert!(
         run_title.rect.right() < target_title.rect.left()
@@ -1278,6 +1283,15 @@ fn monitor_gallery_pastes_reorders_previews_and_deletes_without_desktop() {
     let first = layout.app.config.read().image_monitor.targets[0].id;
     let second = layout.app.config.read().image_monitor.targets[1].id;
     save_layout_png(&layout, output, "monitor-gallery-1260.png");
+    crate::monitor::counts::record(PROFILE, &[first, second]);
+    crate::monitor::counts::record(PROFILE, &[first]);
+    let output = layout.stable_frame();
+    assert!(painted_text(&output)
+        .iter()
+        .any(|text| text.contents == "2 次"));
+    workflow_click(&mut layout, "○");
+    assert!(!crate::monitor::counts::snapshot(PROFILE).contains_key(&first));
+    assert_eq!(crate::monitor::counts::snapshot(PROFILE)[&second], 1);
     workflow_click(&mut layout, "#1");
     layout.frame(vec![egui::Event::Text("2x".into())]);
     layout.frame(vec![egui::Event::Key {
@@ -1327,14 +1341,8 @@ fn monitor_gallery_pastes_reorders_previews_and_deletes_without_desktop() {
         layout.size = vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
         layout.scale = scale;
         let output = layout.stable_frame();
-        for label in [
-            "图片监控",
-            "粘贴图片",
-            "检测间隔",
-            "声音",
-            "音量",
-            "更多设置",
-        ] {
+        for label in ["图片监控", "检测间隔", "声音", "标准", "音量", "更多设置"]
+        {
             let texts = painted_text(&output);
             let text = texts.iter().find(|t| t.contents == label).unwrap();
             assert_visible(
@@ -1364,12 +1372,83 @@ fn monitor_gallery_pastes_reorders_previews_and_deletes_without_desktop() {
 }
 
 #[test]
-fn monitor_paste_errors_are_visible_next_to_button_at_minimum_size() {
+fn monitor_sound_choice_updates_config_without_playing_audio() {
+    let mut layout = Layout::new(vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), 1.5);
+    workflow_click(&mut layout, "标准");
+    workflow_click(&mut layout, "低音");
+    assert_eq!(
+        layout.app.config.read().image_monitor.sound_kind,
+        crate::monitor::AlertSound::Low
+    );
+    workflow_click(&mut layout, "低音");
+    workflow_click(&mut layout, "高音");
+    assert_eq!(
+        layout.app.config.read().image_monitor.sound_kind,
+        crate::monitor::AlertSound::High
+    );
+}
+
+#[test]
+fn control_shortcuts_record_save_and_cancel_without_desktop_input() {
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
+    workflow_click(&mut layout, "设置");
+    let output = layout.stable_frame();
+    let texts = painted_text(&output);
+    let mut previous = 0.0;
+    for action in crate::control_keys::Action::ALL {
+        let row = texts.iter().find(|t| t.contents == action.label()).unwrap();
+        assert!(row.rect.top() > previous);
+        previous = row.rect.top();
+    }
+    layout
+        .app
+        .control_editor
+        .as_mut()
+        .unwrap()
+        .inject_key(crate::control_keys::Action::Monitor, 0x86);
+    let output = layout.stable_frame();
+    assert!(painted_text(&output).iter().any(|t| t.contents == "F23"));
+    assert!(layout
+        .app
+        .preferences
+        .read()
+        .image_monitor_shortcut
+        .is_none());
+    save_layout_png(&layout, output, "control-settings.png");
+    workflow_click(&mut layout, "取消");
+    assert!(layout
+        .app
+        .preferences
+        .read()
+        .image_monitor_shortcut
+        .is_none());
+    workflow_click(&mut layout, "设置");
+    layout
+        .app
+        .control_editor
+        .as_mut()
+        .unwrap()
+        .inject_key(crate::control_keys::Action::Monitor, 0x86);
+    layout.stable_frame();
+    workflow_click(&mut layout, "保存设置");
+    assert_eq!(
+        layout.app.preferences.read().image_monitor_shortcut,
+        Some(crate::workflow::shortcut::Shortcut {
+            key: 0x86,
+            modifiers: 0
+        })
+    );
+    // Restore global registration data so other fixtures retain their defaults.
+    crate::control_keys::publish(&AppPreferences::default());
+}
+
+#[test]
+fn monitor_paste_errors_are_visible_after_ctrl_v_at_minimum_size() {
     let mut layout = Layout::new(vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), 1.5);
     layout.stable_frame();
     let error = "剪贴板没有图片，请先用截图工具复制图片";
     layout.app.monitor_editor.fixture = Some(Err(error.into()));
-    workflow_click(&mut layout, "粘贴图片");
+    layout.frame(vec![egui::Event::Paste(String::new())]);
     let output = layout.stable_frame();
     let texts = painted_text(&output);
     let message = texts.iter().find(|t| t.contents == error).unwrap();
@@ -1516,7 +1595,7 @@ fn monitor_grid_has_fixed_four_columns_editable_order_and_unshifted_icon() {
     let texts = painted_text(&output);
     assert!(texts.iter().any(|t| t.contents == "删除这张图片"));
     assert!(!texts.iter().any(|t| t.contents.contains("双击预览")));
-    assert_eq!(texts.iter().filter(|t| t.contents == "粘贴图片").count(), 1);
+    assert_eq!(texts.iter().filter(|t| t.contents == "粘贴图片").count(), 0);
 
     // Validate focus through cancel, deleting the edited card and tab changes.
     workflow_click(&mut layout, "#2");

@@ -11,6 +11,66 @@ fn picture(seed: u8) -> Picture {
     )
     .unwrap()
 }
+
+#[test]
+fn monitor_start_stop_and_restart_keep_accumulated_counts() {
+    use crate::input::tests::HiddenWindow;
+    use windows::Win32::Foundation::HWND;
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let profile = format!("count-lifecycle-{}", fastrand::u64(..));
+    let template = picture(17);
+    let mut frame = RgbaImage::from_pixel(80, 60, Rgba([255; 4]));
+    image::imageops::replace(&mut frame, &template.decode().unwrap(), 27, 17);
+    let mut settings = Settings {
+        sound: false,
+        sound_ms: 100,
+        cooldown_ms: 250,
+        ..Default::default()
+    };
+    let id = settings.add(template).unwrap();
+    let config = Arc::new(RwLock::new(Config {
+        image_monitor: settings.clone(),
+        ..Default::default()
+    }));
+    let preferences = Arc::new(RwLock::new(crate::config::AppPreferences {
+        selected_config: profile.clone(),
+        ..Default::default()
+    }));
+    counts::record(&profile, &[id]);
+    for expected in [2, 3] {
+        let image = frame.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut captured = false;
+        let session = Session::start_with_capture(
+            profile.clone(),
+            config.clone(),
+            preferences.clone(),
+            Arc::new(Mutex::new(())),
+            binding.clone(),
+            binding.snapshot().unwrap(),
+            move |_, _, check| {
+                if !captured {
+                    captured = true;
+                    return Ok(image.clone());
+                }
+                let _ = tx.try_send(());
+                loop {
+                    check()?;
+                    thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(counts::snapshot(&profile)[&id], expected);
+        drop(session);
+        assert_eq!(counts::snapshot(&profile)[&id], expected);
+    }
+    counts::reset(&profile, id);
+    assert!(counts::snapshot(&profile).is_empty());
+    assert!(root.key_message().is_none());
+}
 #[test]
 fn faint_pasted_image_survives_reload_and_matches_in_both_features() {
     let image = RgbaImage::from_fn(31, 23, |x, y| {
@@ -109,7 +169,8 @@ fn template_settings_roundtrip_reorder_deduplicate_and_validate_without_keys() {
             .collect::<Vec<_>>(),
         [second, first]
     );
-    assert!(config.validation_error().is_none());
+    assert!(config.validation_error().is_some());
+    assert!(config.image_monitor.has_targets());
     let saved = serde_json::to_vec(&config).unwrap();
     assert_eq!(config, serde_json::from_slice(&saved).unwrap());
     for target in &mut config.image_monitor.targets {
@@ -136,7 +197,6 @@ fn monitor_stop_cancels_inflight_work_and_does_not_leave_a_polling_thread() {
     }));
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let session = Session::start_with_capture(
-        settings,
         "默认".into(),
         config,
         Arc::new(RwLock::new(Default::default())),
@@ -159,14 +219,54 @@ fn monitor_stop_cancels_inflight_work_and_does_not_leave_a_polling_thread() {
     assert!(root.key_message().is_none());
 }
 #[test]
+fn alert_sounds_keep_legacy_default_and_persist_distinct_pitches() {
+    let legacy: Settings = serde_json::from_str(r#"{"volume":42,"sound_ms":3000}"#).unwrap();
+    assert_eq!(legacy.sound_kind, AlertSound::Standard);
+    assert_eq!(legacy.volume, 42);
+    assert_eq!(legacy.sound_ms, 3000);
+    let mut measured = Vec::new();
+    for kind in AlertSound::ALL {
+        let config = Config {
+            image_monitor: Settings {
+                sound_kind: kind,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let restored: Config =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let wave = beep_wave(restored.image_monitor.sound_kind, 80, 180);
+        let samples: Vec<_> = wave[44..]
+            .chunks_exact(2)
+            .map(|v| i16::from_le_bytes([v[0], v[1]]))
+            .collect();
+        let cycles = samples.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count();
+        measured.push(cycles as f64 / 0.18);
+        assert_eq!(wave.len(), 44 + 22050 * 180 / 1000 * 2);
+        assert!(beep_wave(kind, 0, 180)[44..].iter().all(|b| *b == 0));
+        assert_eq!(beep_wave(kind, 80, 30).len(), 44 + 22050 * 30 / 1000 * 2);
+    }
+    for (actual, expected) in measured.into_iter().zip([1200.0, 600.0, 1800.0]) {
+        assert!((actual - expected).abs() < 6.0);
+    }
+    assert_eq!(
+        beep_wave(AlertSound::Standard, 42, 180),
+        screen_watch_detector::audio::beep_wave(42)
+    );
+}
+
+#[test]
 fn alarm_wave_and_adaptive_wait_are_bounded_without_playing_audio() {
-    let silent = beep_wave(0, 180);
-    let audible = beep_wave(80, 180);
+    let silent = beep_wave(AlertSound::Standard, 0, 180);
+    let audible = beep_wave(AlertSound::Standard, 80, 180);
     assert_eq!(&silent[..4], b"RIFF");
     assert_eq!(silent.len(), 44 + 22050 * 180 / 1000 * 2);
     assert!(silent[44..].iter().all(|b| *b == 0));
     assert!(audible[44..].iter().any(|b| *b != 0));
-    assert_eq!(beep_wave(80, 30).len(), 44 + 22050 * 30 / 1000 * 2);
+    assert_eq!(
+        beep_wave(AlertSound::Standard, 80, 30).len(),
+        44 + 22050 * 30 / 1000 * 2
+    );
     assert_eq!(
         scan_delay(500, Duration::from_millis(100), false),
         Duration::from_millis(400)
@@ -238,7 +338,6 @@ fn alert_round_suspends_capture_even_when_muted_and_stops_during_gap() {
     }));
     let (tx, rx) = std::sync::mpsc::channel();
     let session = Session::start_with_capture(
-        settings,
         "默认".into(),
         config,
         Arc::new(RwLock::new(Default::default())),
@@ -618,7 +717,6 @@ fn three_second_alert_one_second_gap_resumes_near_four_seconds_on_changing_frame
     let (tx, rx) = std::sync::mpsc::channel();
     let mut tick = 0;
     let session = Session::start_with_capture(
-        settings,
         "默认".into(),
         config,
         Arc::new(RwLock::new(Default::default())),

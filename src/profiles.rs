@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 enum ProfileCommand {
     Next,
@@ -121,10 +121,25 @@ impl ProfileSwitcher {
                     config,
                     preferences,
                 };
-                while let Ok(command) = receiver.recv() {
+                loop {
+                    // A hidden viewport may never ask for autosave. Flush just
+                    // the small count file on this existing worker, without
+                    // saving PNGs or spawning another background thread.
+                    if let Err(error) = crate::monitor::counts::flush(false) {
+                        crate::logging::log_error("image_monitor_counts", &error);
+                        *status.write() = format!("识图次数保存失败：{error:#}");
+                    }
+                    let command = match receiver.recv_timeout(Duration::from_secs(5)) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     let started = Instant::now();
                     let (operation, result) = match command {
                         ProfileCommand::Shutdown => {
+                            if let Err(error) = crate::monitor::counts::flush(true) {
+                                crate::logging::log_error("image_monitor_counts", &error);
+                            }
                             if let Err(error) = store.flush(&shared) {
                                 crate::logging::log_error("profile_shutdown_save", &error);
                             }
@@ -141,8 +156,13 @@ impl ProfileSwitcher {
                             ("保存配置", result.map(|_| None))
                         }
                         ProfileCommand::Flush(reply) => {
-                            let _ = reply
-                                .send(store.flush(&shared).map_err(|error| format!("{error:#}")));
+                            let counts = crate::monitor::counts::flush(true);
+                            let _ = reply.send(
+                                store
+                                    .flush(&shared)
+                                    .and(counts)
+                                    .map_err(|error| format!("{error:#}")),
+                            );
                             crate::window::wake_own_main_window();
                             if let Some(context) = shared.context.get() {
                                 context.request_repaint();
@@ -465,6 +485,13 @@ mod tests {
         let before = config.read().clone();
         std::fs::write(config::config_directory().join("a.json"), "invalid JSON").unwrap();
         assert!(handle.request_next());
+        // Drain the failed switch before corrupting its source. Otherwise its
+        // pending save can race with the fixture and overwrite the corruption.
+        handle
+            .flush()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
         // Even a failed automatic-profile save must not suppress task persistence.
         config.write().keys[0].base_delay = 888;
         std::fs::write(

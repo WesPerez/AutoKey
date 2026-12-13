@@ -155,6 +155,11 @@ impl Default for Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
+    pub automatic_shortcut: Option<crate::workflow::shortcut::Shortcut>,
+    pub repeat_shortcut: Option<crate::workflow::shortcut::Shortcut>,
+    pub profile_shortcut: Option<crate::workflow::shortcut::Shortcut>,
+    pub image_monitor_background: bool,
+    pub image_monitor_shortcut: Option<crate::workflow::shortcut::Shortcut>,
     pub overlay_visible: bool,
     /// Physical desktop coordinates of the independent status window.
     pub overlay_position: Option<[i32; 2]>,
@@ -180,6 +185,11 @@ impl PartialEq for AppPreferences {
     fn eq(&self, other: &Self) -> bool {
         let same_position = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
         self.selected_config == other.selected_config
+            && self.automatic_shortcut == other.automatic_shortcut
+            && self.repeat_shortcut == other.repeat_shortcut
+            && self.profile_shortcut == other.profile_shortcut
+            && self.image_monitor_background == other.image_monitor_background
+            && self.image_monitor_shortcut == other.image_monitor_shortcut
             && self.overlay_visible == other.overlay_visible
             && self.overlay_position == other.overlay_position
             && same_position(self.window_x, other.window_x)
@@ -193,6 +203,17 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             selected_config: DEFAULT_CONFIG_NAME.to_owned(),
+            automatic_shortcut: Some(crate::control_keys::LEFT_ALT),
+            repeat_shortcut: Some(crate::workflow::shortcut::Shortcut {
+                key: 0x5A,
+                modifiers: 6,
+            }),
+            profile_shortcut: Some(crate::workflow::shortcut::Shortcut {
+                key: 0x5A,
+                modifiers: 2,
+            }),
+            image_monitor_background: false,
+            image_monitor_shortcut: None,
             overlay_visible: false,
             overlay_position: None,
             window_x: f32::NAN,
@@ -206,6 +227,14 @@ impl Default for AppPreferences {
 impl AppPreferences {
     pub fn sanitize(&mut self) {
         self.selected_config = sanitize_config_name(&self.selected_config);
+        for action in crate::control_keys::Action::ALL {
+            if action
+                .key(self)
+                .is_some_and(|key| crate::control_keys::validate_key(key).is_err())
+            {
+                action.set(self, None);
+            }
+        }
         if !self.window_x.is_finite() {
             self.window_x = f32::NAN;
         }
@@ -282,9 +311,8 @@ impl Config {
             .keys
             .iter()
             .any(|key| key.enabled && (1..=254).contains(&key.vk_code))
-            && !self.image_monitor.has_targets()
         {
-            return Some("请设置并启用按键或监控图片".to_owned());
+            return Some("请设置并启用自动按键；识图请使用托盘的后台运行开关".to_owned());
         }
 
         None
@@ -721,6 +749,27 @@ mod tests {
     }
 
     #[test]
+    fn monitor_preferences_default_off_and_round_trip_both_states() {
+        let old: AppPreferences = serde_json::from_str("{}").unwrap();
+        assert!(!old.image_monitor_background);
+        assert_eq!(old.image_monitor_shortcut, None);
+        for enabled in [true, false] {
+            let value = AppPreferences {
+                image_monitor_background: enabled,
+                image_monitor_shortcut: Some(crate::workflow::shortcut::Shortcut {
+                    key: 0x51,
+                    modifiers: 6,
+                }),
+                ..old.clone()
+            };
+            let restored: AppPreferences =
+                serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
+            assert_eq!(value, restored);
+            assert_ne!(old, value);
+        }
+    }
+
+    #[test]
     fn overlay_preferences_round_trip_independently_of_main_window_and_profile() {
         let old: AppPreferences = serde_json::from_str(r#"{"selected_config":"second"}"#).unwrap();
         assert!(!old.overlay_visible);
@@ -890,6 +939,8 @@ mod tests {
     #[test]
     fn sanitizes_preferences() {
         let mut preferences = AppPreferences {
+            image_monitor_background: true,
+            image_monitor_shortcut: None,
             overlay_visible: false,
             overlay_position: None,
             selected_config: " demo? ".to_owned(),
@@ -897,6 +948,7 @@ mod tests {
             window_y: f32::NAN,
             window_width: f32::NAN,
             window_height: 10.0,
+            ..AppPreferences::default()
         };
         preferences.sanitize();
         assert_eq!(preferences.selected_config, "demo_");

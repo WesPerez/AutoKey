@@ -11,11 +11,11 @@ use std::{
     time::Instant,
 };
 use windows::{
-    core::w,
+    core::{w, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
     },
 };
 
@@ -23,10 +23,15 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 const SHOW: u32 = WM_APP + 90;
 const TOGGLE: u32 = WM_APP + 91;
-const WIDTH: i32 = 240;
-const HEADER_HEIGHT: i32 = 62;
+const MIN_WIDTH: i32 = 216;
+const TEXT_INSET: i32 = 12;
+const STATUS_GAP: i32 = 8;
+const HEADER_HEIGHT: i32 = 44;
 const VISIBLE_CARDS: usize = 3;
 const CARD_HEIGHT: i32 = 44;
+// TOOLINFO_V2_SIZE works with both classic and themed common controls. The
+// reserved v3 field makes classic controls reject registration entirely.
+const TOOL_INFO_SIZE: u32 = std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32;
 pub fn visible() -> bool {
     VISIBLE.load(Ordering::Acquire)
 }
@@ -53,7 +58,6 @@ pub fn set_visible(show: bool) {
 pub struct Source {
     pub binding: Arc<crate::window::WindowBinding>,
     pub running: Arc<AtomicBool>,
-    pub active_profile: Arc<RwLock<Option<String>>>,
     pub preferences: Arc<RwLock<AppPreferences>>,
     pub profiles: ProfileHandle,
     #[cfg(test)]
@@ -103,16 +107,7 @@ impl Source {
             .map_or_else(|| "未绑定应用".into(), |s| s.target().title())
     }
     fn header(&self) -> (String, String) {
-        let selected = self
-            .active_profile
-            .read()
-            .clone()
-            .unwrap_or_else(|| self.preferences.read().selected_config.clone());
-        let names = self.profiles.names();
-        let index = names
-            .iter()
-            .position(|n| n == &selected)
-            .map_or(1, |i| i + 1);
+        let selected = self.preferences.read().selected_config.clone();
         (
             format!(
                 "按键 {}",
@@ -122,7 +117,7 @@ impl Source {
                     "已停止"
                 }
             ),
-            format!("配置 {index}/{} · {selected}", names.len().max(1)),
+            format!("配置：{selected}"),
         )
     }
 }
@@ -135,10 +130,13 @@ struct WindowState {
     cards: Vec<Card>,
     header: (String, String),
     master: bool,
+    background: bool,
     bound_title: String,
     scroll: usize,
     dpi: u32,
     moving: bool,
+    tooltip: HWND,
+    tooltip_text: Vec<u16>,
 }
 impl Overlay {
     pub fn start(source: Source) -> anyhow::Result<Self> {
@@ -163,15 +161,19 @@ impl Overlay {
                         .read()
                         .overlay_position
                         .unwrap_or([40, 80]);
+                    let background = source.preferences.read().image_monitor_background;
                     let state = Box::new(WindowState {
                         cards: source.cards(),
                         header: source.header(),
                         master: crate::resident::master_enabled(),
+                        background,
                         bound_title: source.bound_title(),
                         scroll: 0,
                         source,
                         dpi: 96,
                         moving: false,
+                        tooltip: HWND::default(),
+                        tooltip_text: Vec::new(),
                     });
                     let ptr = Box::into_raw(state);
                     let hwnd = CreateWindowExW(
@@ -181,7 +183,7 @@ impl Overlay {
                         WS_POPUP,
                         position[0],
                         position[1],
-                        WIDTH,
+                        logical_width(96),
                         logical_height(0),
                         None,
                         None,
@@ -194,6 +196,7 @@ impl Overlay {
                         return;
                     };
                     (*ptr).dpi = GetDpiForWindow(hwnd).max(96);
+                    (*ptr).tooltip = create_tooltip(hwnd);
                     layout(hwnd, ptr, Some(position));
                     WINDOW.store(hwnd.0 as isize, Ordering::Release);
                     let restore_visible = (*ptr).source.preferences.read().overlay_visible;
@@ -244,6 +247,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            dismiss_tooltip(ptr);
             (*ptr).dpi = (wp.0 as u32 & 0xffff).max(96);
             let proposed = (lp.0 != 0).then(|| {
                 let rect = &*(lp.0 as *const RECT);
@@ -254,6 +258,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
+            dismiss_tooltip(ptr);
             (*ptr).moving = true;
             LRESULT(0)
         }
@@ -271,6 +276,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh(hwnd, ptr);
             LRESULT(0)
         }
+        WM_NOTIFY if lp.0 != 0 => {
+            let header = *(lp.0 as *const NMHDR);
+            if header.hwndFrom == (*ptr).tooltip && header.code == TTN_GETDISPINFOW {
+                let info = &mut *(lp.0 as *mut NMTTDISPINFOW);
+                // Keep the complete UTF-16 text alive after returning to the native
+                // control. Its inline szText buffer only holds 80 characters.
+                (*ptr).tooltip_text = task_tooltip_text(&*ptr, header.idFrom)
+                    .replace('\0', " ")
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                info.lpszText = PWSTR((*ptr).tooltip_text.as_mut_ptr());
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             let mut point = POINT {
@@ -285,6 +306,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } as isize)
         }
         WM_MOUSEWHEEL => {
+            dismiss_tooltip(ptr);
             let delta = ((wp.0 >> 16) as u16 as i16) as i32;
             let state = &mut *ptr;
             let maximum = state.cards.len().saturating_sub(VISIBLE_CARDS);
@@ -297,6 +319,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_NCRBUTTONUP | WM_RBUTTONUP => {
+            dismiss_tooltip(ptr);
             if let Ok(menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(menu, MF_STRING, 1, w!("隐藏悬浮窗"));
                 let mut p = POINT::default();
@@ -334,6 +357,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, 1);
+            let tooltip = std::mem::take(&mut (*ptr).tooltip);
+            if !tooltip.is_invalid() {
+                let _ = DestroyWindow(tooltip);
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -361,6 +388,7 @@ unsafe fn apply_visibility(hwnd: HWND, ptr: *mut WindowState, show: bool, persis
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 250, None);
     } else {
+        dismiss_tooltip(ptr);
         remember_position(hwnd, ptr);
         let _ = KillTimer(hwnd, 1);
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -388,7 +416,7 @@ fn clamp_position(position: [i32; 2], width: i32, height: i32, work: RECT) -> [i
 
 unsafe fn layout(hwnd: HWND, ptr: *mut WindowState, position: Option<[i32; 2]>) {
     let dpi = (*ptr).dpi;
-    let width = scaled(WIDTH, dpi);
+    let width = scaled(logical_width(dpi), dpi);
     let height = scaled(logical_height((*ptr).cards.len()), dpi);
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -435,6 +463,7 @@ unsafe fn layout(hwnd: HWND, ptr: *mut WindowState, position: Option<[i32; 2]>) 
     if SetWindowRgn(hwnd, region, true) == 0 {
         let _ = DeleteObject(region);
     }
+    layout_tooltip(hwnd, ptr);
 }
 
 unsafe fn remember_position(hwnd: HWND, ptr: *mut WindowState) {
@@ -459,15 +488,18 @@ unsafe fn refresh(hwnd: HWND, ptr: *mut WindowState) {
         let cards = state.source.cards();
         let header = state.source.header();
         let master = crate::resident::master_enabled();
+        let background = state.source.preferences.read().image_monitor_background;
         let bound_title = state.source.bound_title();
         let changed = cards != state.cards
             || header != state.header
             || master != state.master
+            || background != state.background
             || bound_title != state.bound_title;
         let resized = logical_height(cards.len()) != logical_height(state.cards.len());
         state.cards = cards;
         state.header = header;
         state.master = master;
+        state.background = background;
         state.bound_title = bound_title;
         state.scroll = state
             .scroll
@@ -478,7 +510,127 @@ unsafe fn refresh(hwnd: HWND, ptr: *mut WindowState) {
         layout(hwnd, ptr, None);
     }
     if changed {
+        if !resized && !(*ptr).tooltip.is_invalid() {
+            SendMessageW((*ptr).tooltip, TTM_UPDATE, WPARAM(0), LPARAM(0));
+        }
         let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn task_tooltip_text(state: &WindowState, tool: usize) -> String {
+    tool.checked_sub(1)
+        .filter(|index| *index < VISIBLE_CARDS)
+        .and_then(|index| state.cards.get(state.scroll + index))
+        .map(|card| format!("{}\n{}\n{}", card.title, card.progress, card.detail))
+        .unwrap_or_default()
+}
+
+unsafe fn create_tooltip(owner: HWND) -> HWND {
+    let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_WIN95_CLASSES,
+    });
+    let Ok(tooltip) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        TOOLTIPS_CLASSW,
+        None,
+        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+        0,
+        0,
+        0,
+        0,
+        owner,
+        None,
+        None,
+        None,
+    ) else {
+        crate::logging::log_error("overlay_tooltip", &"无法创建任务悬停提示");
+        return HWND::default();
+    };
+    // Subclass only the overlay: no global mouse hook, polling or focus changes.
+    for id in 1..=VISIBLE_CARDS {
+        let info = TTTOOLINFOW {
+            cbSize: TOOL_INFO_SIZE,
+            uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+            hwnd: owner,
+            uId: id,
+            lpszText: PWSTR(-1isize as *mut u16), // LPSTR_TEXTCALLBACKW
+            ..Default::default()
+        };
+        if SendMessageW(
+            tooltip,
+            TTM_ADDTOOLW,
+            WPARAM(0),
+            LPARAM(&info as *const _ as isize),
+        )
+        .0 == 0
+        {
+            crate::logging::log_error("overlay_tooltip", &"无法注册任务悬停区域");
+            let _ = DestroyWindow(tooltip);
+            return HWND::default();
+        }
+    }
+    SendMessageW(
+        tooltip,
+        TTM_SETDELAYTIME,
+        WPARAM(TTDT_INITIAL as usize),
+        LPARAM(400),
+    );
+    SendMessageW(
+        tooltip,
+        TTM_SETDELAYTIME,
+        WPARAM(TTDT_AUTOPOP as usize),
+        LPARAM(30000),
+    );
+    if cfg!(test) || crate::background_smoke() {
+        SendMessageW(tooltip, TTM_ACTIVATE, WPARAM(0), LPARAM(0));
+    }
+    tooltip
+}
+
+unsafe fn dismiss_tooltip(ptr: *mut WindowState) {
+    if !(*ptr).tooltip.is_invalid() {
+        SendMessageW((*ptr).tooltip, TTM_POP, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn layout_tooltip(owner: HWND, ptr: *mut WindowState) {
+    let tooltip = (*ptr).tooltip;
+    let dpi = (*ptr).dpi;
+    let count = (*ptr).cards.len().min(VISIBLE_CARDS);
+    if tooltip.is_invalid() {
+        return;
+    }
+    SendMessageW(
+        tooltip,
+        TTM_SETMAXTIPWIDTH,
+        WPARAM(0),
+        LPARAM(scaled(420, dpi) as isize),
+    );
+    for index in 0..VISIBLE_CARDS {
+        let top = HEADER_HEIGHT + index as i32 * CARD_HEIGHT;
+        let info = TTTOOLINFOW {
+            cbSize: TOOL_INFO_SIZE,
+            hwnd: owner,
+            uId: index + 1,
+            rect: if index < count {
+                RECT {
+                    left: scaled(8, dpi),
+                    top: scaled(top, dpi),
+                    right: scaled(logical_width(dpi) - 8, dpi),
+                    bottom: scaled(top + CARD_HEIGHT - 3, dpi),
+                }
+            } else {
+                RECT::default()
+            },
+            ..Default::default()
+        };
+        SendMessageW(
+            tooltip,
+            TTM_NEWTOOLRECTW,
+            WPARAM(0),
+            LPARAM(&info as *const _ as isize),
+        );
     }
 }
 
@@ -496,22 +648,21 @@ unsafe fn text(
     bold: bool,
     ink: COLORREF,
 ) {
-    let font = CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        if bold { 600 } else { 400 },
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        OUT_DEFAULT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
+    text_aligned(dc, x, y, width, value, size, bold, ink, DT_LEFT);
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn text_aligned(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    width: i32,
+    value: &str,
+    size: i32,
+    bold: bool,
+    ink: COLORREF,
+    align: DRAW_TEXT_FORMAT,
+) {
+    let font = text_font(size, bold);
     let old = SelectObject(dc, font);
     SetTextColor(dc, ink);
     SetBkMode(dc, TRANSPARENT);
@@ -526,10 +677,65 @@ unsafe fn text(
         dc,
         &mut chars,
         &mut rect,
-        DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | align,
     );
     SelectObject(dc, old);
     let _ = DeleteObject(font);
+}
+unsafe fn text_font(size: i32, bold: bool) -> HFONT {
+    CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        if bold { 600 } else { 400 },
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Microsoft YaHei UI"),
+    )
+}
+// Measure with the exact font and DPI transform used to draw the status row.
+// Return logical widths so the same spacing remains consistent at every DPI.
+unsafe fn status_widths(dc: HDC, labels: [&str; 3]) -> [i32; 3] {
+    let font = text_font(10, true);
+    let old = SelectObject(dc, font);
+    let widths = labels.map(|label| {
+        let mut chars: Vec<u16> = label.encode_utf16().collect();
+        let mut rect = RECT::default();
+        DrawTextW(
+            dc,
+            &mut chars,
+            &mut rect,
+            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+        rect.right - rect.left
+    });
+    SelectObject(dc, old);
+    let _ = DeleteObject(font);
+    widths
+}
+fn logical_width(dpi: u32) -> i32 {
+    // Cache one measurement per DPI. Keep room for both states to avoid resizing
+    // when an engine starts/stops, but do not reserve unused fixed columns.
+    static WIDTHS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::BTreeMap<u32, i32>>> =
+        once_cell::sync::Lazy::new(Default::default);
+    *WIDTHS.lock().entry(dpi).or_insert_with(|| unsafe {
+        let dc = CreateCompatibleDC(None);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        let _ = SetWindowExtEx(dc, 96, 96, None);
+        let _ = SetViewportExtEx(dc, dpi as i32, dpi as i32, None);
+        let on = status_widths(dc, ["按键 运行中", "组合/连发 开", "后台识图 开启"]);
+        let off = status_widths(dc, ["按键 已停止", "组合/连发 关", "后台识图 关闭"]);
+        let _ = DeleteDC(dc);
+        let text_width: i32 = on.into_iter().zip(off).map(|(a, b)| a.max(b)).sum();
+        (2 * TEXT_INSET + 2 * STATUS_GAP + text_width).max(MIN_WIDTH)
+    })
 }
 unsafe fn fill(dc: HDC, rect: RECT, ink: COLORREF) {
     let brush = CreateSolidBrush(ink);
@@ -538,7 +744,8 @@ unsafe fn fill(dc: HDC, rect: RECT, ink: COLORREF) {
 }
 unsafe fn paint(dc: HDC, state: &WindowState) {
     let height = logical_height(state.cards.len());
-    let pixel_width = scaled(WIDTH, state.dpi);
+    let width = logical_width(state.dpi);
+    let pixel_width = scaled(width, state.dpi);
     let pixel_height = scaled(height, state.dpi);
     let mem = CreateCompatibleDC(dc);
     let bitmap = CreateCompatibleBitmap(dc, pixel_width, pixel_height);
@@ -552,7 +759,7 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
         RECT {
             left: 0,
             top: 0,
-            right: WIDTH,
+            right: width,
             bottom: height,
         },
         color(245, 248, 253),
@@ -571,60 +778,65 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
         mem,
         12,
         5,
-        216,
+        width - 2 * TEXT_INSET - 84 - STATUS_GAP,
         &state.bound_title,
-        12,
+        11,
         true,
         color(48, 62, 83),
     );
-    text(
+    text_aligned(
         mem,
-        12,
-        23,
-        90,
-        &state.header.0,
+        width - TEXT_INSET - 84,
+        5,
+        84,
+        &state.header.1,
         11,
-        true,
-        if state.source.running.load(Ordering::Acquire) {
-            color(41, 109, 198)
-        } else {
-            color(89, 99, 117)
-        },
+        false,
+        color(105, 117, 137),
+        DT_RIGHT,
     );
-    text(
-        mem,
-        108,
-        23,
-        120,
+    let labels = [
+        state.header.0.as_str(),
         if state.master {
             "组合/连发 开"
         } else {
             "组合/连发 关"
         },
-        11,
-        true,
+        if state.background {
+            "后台识图 开启"
+        } else {
+            "后台识图 关闭"
+        },
+    ];
+    let inks = [
+        if state.source.running.load(Ordering::Acquire) {
+            color(41, 109, 198)
+        } else {
+            color(89, 99, 117)
+        },
         if state.master {
             color(31, 144, 115)
         } else {
             color(180, 85, 85)
         },
-    );
-    text(
-        mem,
-        12,
-        41,
-        216,
-        &state.header.1,
-        11,
-        false,
-        color(105, 117, 137),
-    );
+        if state.background {
+            color(31, 144, 115)
+        } else {
+            color(130, 142, 160)
+        },
+    ];
+    let widths = status_widths(mem, labels);
+    let mut x = TEXT_INSET;
+    for ((label, ink), width) in labels.into_iter().zip(inks).zip(widths) {
+        text(mem, x, 24, width, label, 10, true, ink);
+        x += width + STATUS_GAP;
+    }
     if state.cards.is_empty() {
         text(
             mem,
             12,
             HEADER_HEIGHT + 3,
-            216,
+            width - 2 * TEXT_INSET,
             "暂无任务运行",
             12,
             false,
@@ -644,7 +856,7 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
             RECT {
                 left: 8,
                 top: y,
-                right: WIDTH - 8,
+                right: width - 8,
                 bottom: y + CARD_HEIGHT - 3,
             },
             color(255, 255, 255),
@@ -653,7 +865,7 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
             mem,
             12,
             y + 2,
-            104,
+            92,
             &card.title,
             12,
             true,
@@ -665,9 +877,9 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
         );
         text(
             mem,
-            120,
-            y + 3,
             108,
+            y + 3,
+            width - TEXT_INSET - 108,
             &card.progress,
             11,
             false,
@@ -677,7 +889,7 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
             mem,
             12,
             y + 21,
-            216,
+            width - 2 * TEXT_INSET,
             &card.detail,
             12,
             false,
@@ -692,9 +904,9 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
         fill(
             mem,
             RECT {
-                left: WIDTH - 5,
+                left: width - 5,
                 top: y,
-                right: WIDTH - 2,
+                right: width - 2,
                 bottom: y + thumb,
             },
             color(144, 164, 196),
@@ -714,7 +926,7 @@ mod tests {
     fn status_card_renders_offscreen_without_creating_a_window() {
         unsafe {
             for dpi in [96, 120, 144, 168, 192] {
-                let width = scaled(WIDTH, dpi);
+                let width = scaled(logical_width(dpi), dpi);
                 let height = scaled(logical_height(2), dpi);
                 let dc = CreateCompatibleDC(None);
                 let mut bits = std::ptr::null_mut();
@@ -737,18 +949,20 @@ mod tests {
                     binding: Arc::new(crate::window::WindowBinding::default()),
                     test_cards: None,
                     running: Arc::new(AtomicBool::new(true)),
-                    active_profile: Arc::new(RwLock::new(None)),
                     preferences: Arc::new(RwLock::new(AppPreferences::default())),
                     profiles: ProfileHandle::for_layout_test("日常"),
                 };
                 let state = WindowState {
                     dpi,
                     moving: false,
+                    tooltip: HWND::default(),
+                    tooltip_text: Vec::new(),
                     source,
                     master: true,
+                    background: true,
                     bound_title: "示例应用 · 多个任务".into(),
                     scroll: 0,
-                    header: ("按键 运行中".into(), "配置 2/4  ·  日常".into()),
+                    header: ("按键 运行中".into(), "配置：日常".into()),
                     cards: vec![
                         Card {
                             title: "领取奖励".into(),
@@ -790,7 +1004,7 @@ mod tests {
                 assert_eq!(
                     image
                         .get_pixel(
-                            scaled(WIDTH - 10, dpi) as u32,
+                            scaled(logical_width(dpi) - 10, dpi) as u32,
                             scaled(HEADER_HEIGHT + CARD_HEIGHT + 36, dpi) as u32
                         )
                         .0,
@@ -825,14 +1039,16 @@ mod tests {
                 (0..6)
                     .map(|i| Card {
                         title: format!("任务{i}"),
-                        detail: "等待执行".into(),
+                        detail: format!(
+                            "步骤 {i} · {}",
+                            "这是一段超过八十字符的任务状态，需要在鼠标悬停时完整展示。".repeat(6)
+                        ),
                         progress: "完成0/3轮".into(),
                         active: true,
                     })
                     .collect(),
             ),
             running: Arc::new(AtomicBool::new(false)),
-            active_profile: Arc::new(RwLock::new(None)),
             preferences: Arc::new(RwLock::new(AppPreferences::default())),
             profiles: ProfileHandle::for_layout_test("默认"),
         };
@@ -843,6 +1059,18 @@ mod tests {
         unsafe {
             let old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hwnd = HWND(raw as *mut _);
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+            let tooltip = (*state).tooltip;
+            assert!(IsWindow(tooltip).as_bool());
+            assert!(!IsWindowVisible(tooltip).as_bool());
+            assert_ne!(
+                GetWindowLongW(tooltip, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                0
+            );
+            assert_eq!(
+                SendMessageW(tooltip, TTM_GETTOOLCOUNT, WPARAM(0), LPARAM(0)).0,
+                VISIBLE_CARDS as isize
+            );
             assert!(!IsWindowVisible(hwnd).as_bool());
             assert_ne!(
                 GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
@@ -865,8 +1093,30 @@ mod tests {
                 );
                 let mut before = RECT::default();
                 GetClientRect(hwnd, &mut before).unwrap();
-                assert_eq!(before.right, scaled(WIDTH, dpi));
+                assert_eq!(before.right, scaled(logical_width(dpi), dpi));
                 assert_eq!(before.bottom, scaled(logical_height(6), dpi));
+                let mut tool = TTTOOLINFOW {
+                    cbSize: TOOL_INFO_SIZE,
+                    hwnd,
+                    uId: 1,
+                    ..Default::default()
+                };
+                assert_ne!(
+                    SendMessageW(
+                        tooltip,
+                        TTM_GETTOOLINFOW,
+                        WPARAM(0),
+                        LPARAM(&mut tool as *mut _ as isize)
+                    )
+                    .0,
+                    0
+                );
+                assert_eq!(tool.rect.top, scaled(HEADER_HEIGHT, dpi));
+                assert_eq!(
+                    tool.rect.bottom,
+                    scaled(HEADER_HEIGHT + CARD_HEIGHT - 3, dpi)
+                );
+                assert!(tool.uFlags.contains(TTF_SUBCLASS));
                 SendMessageW(hwnd, WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0));
                 SendMessageW(hwnd, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
                 SendMessageW(hwnd, WM_TIMER, WPARAM(1), LPARAM(0));
@@ -895,6 +1145,47 @@ mod tests {
             assert_eq!((*state).scroll, 3);
             SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(120usize << 16), LPARAM(0));
             assert_eq!((*state).scroll, 2);
+            // Request the real notification without moving a pointer or showing
+            // the tooltip; long text must come from stable storage, not szText.
+            for id in 1..=VISIBLE_CARDS {
+                let mut info = NMTTDISPINFOW {
+                    hdr: NMHDR {
+                        hwndFrom: tooltip,
+                        idFrom: id,
+                        code: TTN_GETDISPINFOW,
+                    },
+                    ..Default::default()
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_NOTIFY,
+                    WPARAM(id),
+                    LPARAM(&mut info as *mut _ as isize),
+                );
+                let text = info.lpszText.to_string().unwrap();
+                let card = &(&(*state).cards)[(*state).scroll + id - 1];
+                assert_eq!(
+                    text,
+                    format!("{}\n{}\n{}", card.title, card.progress, card.detail)
+                );
+                assert!(text.chars().count() > 80);
+                let mut buffer = vec![0u16; text.encode_utf16().count() + 1];
+                let mut tool = TTTOOLINFOW {
+                    cbSize: TOOL_INFO_SIZE,
+                    hwnd,
+                    uId: id,
+                    lpszText: PWSTR(buffer.as_mut_ptr()),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    tooltip,
+                    TTM_GETTEXTW,
+                    WPARAM(buffer.len()),
+                    LPARAM(&mut tool as *mut _ as isize),
+                );
+                assert_eq!(tool.lpszText.to_string().unwrap(), text);
+            }
+            assert!(!IsWindowVisible(tooltip).as_bool());
             assert_eq!(preferences.read().overlay_position, Some([80, 100]));
             SetThreadDpiAwarenessContext(old_dpi);
         }

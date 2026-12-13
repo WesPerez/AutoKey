@@ -6,6 +6,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 pub mod ui;
+mod verify;
 pub mod vision;
 
 use crate::{
@@ -673,6 +674,7 @@ impl Control<'_> {
                 Ok(
                     AppCommand::Start
                     | AppCommand::StartTaskShortcut(..)
+                    | AppCommand::StartAutomaticShortcut(_)
                     | AppCommand::StopAutomatic
                     | AppCommand::ToggleRunning,
                 ) => {}
