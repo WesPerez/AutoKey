@@ -51,7 +51,9 @@ public static class AutoKeyWindowProbe {
         previousForeground = GetForegroundWindow();
         POINT cursor;
         if (!GetCursorPos(out cursor)) throw new Exception("Cannot read the pointer position");
-        probe = CreateWindowEx(0, "STATIC", "AutoKey isolated keyboard verification", 0x10CF0000, cursor.x - 170, cursor.y - 50, 340, 100, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        // WindowFromPoint skips static text. Use a hit-testable window so the
+        // binding guard and AutoKey see the same isolated target.
+        probe = CreateWindowEx(0, "BUTTON", "AutoKey isolated keyboard verification", 0x10CF0000, cursor.x - 170, cursor.y - 50, 340, 100, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (probe == IntPtr.Zero || !SetForegroundWindow(probe) || GetForegroundWindow() != probe)
             throw new Exception("Cannot focus the isolated keyboard target");
     }

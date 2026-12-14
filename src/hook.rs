@@ -177,8 +177,16 @@ struct KeyboardState {
     // modifiers must reach Windows unchanged.
     suppressed: Vec<SuppressedKey>,
     pressed: Vec<u16>,
-    combo_held: Vec<(u16, u64)>,
+    source_breaks: Vec<SourceBreak>,
     alt: Option<AltPress>,
+}
+
+struct SourceBreak {
+    key: u16,
+    press: u32,
+    revision: u64,
+    time: u32,
+    at: std::time::Instant,
 }
 
 struct AltPress {
@@ -240,9 +248,17 @@ struct SuppressedKey {
 }
 
 impl KeyboardState {
-    fn combo_release(&mut self, key: u16) -> Option<u64> {
-        let pos = self.combo_held.iter().position(|(held, _)| *held == key)?;
-        Some(self.combo_held.swap_remove(pos).1)
+    fn take_break(&mut self, key: u16, time: u32) -> Option<u32> {
+        let index = self
+            .source_breaks
+            .iter()
+            .position(|entry| entry.key == key)?;
+        let entry = self.source_breaks.swap_remove(index);
+        let limit = crate::rapid_fire::SOURCE_GAP_MS;
+        (time.wrapping_sub(entry.time) < limit
+            && entry.at.elapsed() < std::time::Duration::from_millis(limit.into())
+            && entry.revision == crate::resident::settings_revision())
+        .then_some(entry.press)
     }
 
     fn cancel_alt(&mut self) {
@@ -859,6 +875,7 @@ impl HookState {
         let key = physical_vk(event);
         let is_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
         let injected = event.flags.0 & LLKHF_INJECTED.0 != 0;
+        let continuation = self.input.take_break(key, event.time);
 
         if !is_down {
             let swallowed = self.input.release(key, injected);
@@ -867,16 +884,31 @@ impl HookState {
                 let decision = self.input.alt_up(injected, Foreground::at(foreground));
                 self.finish_alt(decision, foreground);
             }
-            if let Some(capture) = self.input.combo_release(key) {
-                let active = crate::rapid_fire::combo_capture_current(key, capture);
+            if let Some(capture) = crate::rapid_fire::held_combo(key) {
+                // An unrelated injected Down can pass through during a captured
+                // hold. Windows must get its Up even if the combo also ends.
+                let passed = crate::release_recovery::passed_input_is_held(key);
+                if !passed
+                    && injected
+                    && crate::rapid_fire::defer_combo_up(key, capture, event.time)
+                {
+                    return true;
+                }
                 crate::rapid_fire::capture_combo_up(key, capture);
                 crate::rapid_fire::observe_combo_release(key);
-                // An injected release may end an existing physical capture,
-                // but injected Down still cannot create one.
-                return (active && !injected) || swallowed;
+                return !passed || swallowed;
             }
             crate::rapid_fire::observe_combo_release(key);
             if injected {
+                if let Some(press) = crate::rapid_fire::confirmed_press(key) {
+                    self.input.source_breaks.push(SourceBreak {
+                        key,
+                        press,
+                        time: event.time,
+                        revision: crate::resident::settings_revision(),
+                        at: std::time::Instant::now(),
+                    });
+                }
                 return swallowed;
             }
             crate::rapid_fire::observe(key, false);
@@ -884,7 +916,7 @@ impl HookState {
         }
 
         if injected {
-            crate::rapid_fire::injected_down(key);
+            crate::rapid_fire::injected_down(key, continuation);
         }
         if !self.input.pressed.contains(&key) {
             self.input.pressed.push(key);
@@ -892,11 +924,16 @@ impl HookState {
         if key != VK_LEFT_ALT {
             self.input.cancel_alt();
         }
-        if !injected {
-            self.input
-                .combo_held
-                .retain(|&(vk, epoch)| crate::rapid_fire::combo_capture_current(vk, epoch));
-            if self.input.combo_held.iter().any(|(held, _)| *held == key) {
+        if let Some(capture) = crate::rapid_fire::held_combo(key) {
+            let resumed = injected
+                && crate::rapid_fire::resume_combo(key, capture, event.time, foreground_window);
+            if !resumed {
+                crate::rapid_fire::finish_pending_up(key, capture);
+            }
+            if crate::rapid_fire::held_combo(key) == Some(capture) {
+                if injected && !resumed {
+                    return false;
+                }
                 crate::rapid_fire::stamp_combo_down(key, event.time);
                 return true;
             }
@@ -923,7 +960,11 @@ impl HookState {
                     } else {
                         "press=received"
                     });
-                    let other_input = self.input.other_input_down(key, key_is_down);
+                    // Combo triggers never reached Windows, so their async
+                    // key state alone cannot distinguish S+Alt from solo Alt.
+                    let other_input = self.input.other_input_down(key, |other| {
+                        key_is_down(other) || crate::rapid_fire::held_combo(other).is_some()
+                    });
                     self.input
                         .alt_down(injected, other_input, Foreground::at(foreground));
                 }
@@ -960,21 +1001,21 @@ impl HookState {
             }
         }
 
-        if crate::workflow::shortcut::matches(key, shortcut_modifiers(event).0) {
+        let modifiers = shortcut_modifiers(event).0;
+        if crate::workflow::shortcut::matches(key, modifiers) {
             // Registered task shortcuts must reach Windows, without arming rapid fire.
             return false;
         }
-        // Remote input can invoke commands but cannot arm physical-key repeat.
-        if injected {
+        // Injection and repeats from a cancelled combo cannot start a new hold.
+        if injected || crate::rapid_fire::waiting_for_combo_release(key) {
             return false;
         }
         if crate::resident::master_enabled() && !crate::output_gate::workflow_active() {
             let capture = crate::rapid_fire::capture_combo_down(key, foreground_window, || {
-                !key_is_down(key) && shortcut_modifiers(event).0 == 0
+                !key_is_down(key) && modifiers == 0
             });
-            if let Some(capture) = capture {
+            if capture.is_some() {
                 crate::rapid_fire::stamp_combo_down(key, event.time);
-                self.input.combo_held.push((key, capture));
                 return true;
             }
         }
@@ -997,7 +1038,11 @@ impl HookState {
     }
 }
 
-fn foreground_window() -> isize {
+pub(crate) fn foreground_window() -> isize {
+    #[cfg(test)]
+    if let Some(hwnd) = replay::foreground() {
+        return hwnd;
+    }
     #[cfg(test)]
     if let Some(hwnd) = DIAGNOSTIC_INPUT.with(|input| input.borrow().map(|input| input.0)) {
         return hwnd;
@@ -1009,7 +1054,11 @@ fn window_at_point(point: POINT) -> isize {
     unsafe { WindowFromPoint(point).0 as isize }
 }
 
-fn key_is_down(key: u16) -> bool {
+pub(crate) fn key_is_down(key: u16) -> bool {
+    #[cfg(test)]
+    if let Some(down) = replay::key_state(key) {
+        return down;
+    }
     #[cfg(test)]
     if let Some(down) =
         DIAGNOSTIC_INPUT.with(|input| input.borrow().map(|input| input.1 == Some(key)))
@@ -1109,6 +1158,9 @@ fn is_binding_drag(start: POINT, end: POINT) -> bool {
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1125,31 +1177,33 @@ mod tests {
         let hwnd = window.0 .0 as isize;
         DIAGNOSTIC_INPUT.with(|i| *i.borrow_mut() = Some((hwnd, None)));
         let (_, master) = crate::resident::master_state();
+        // Use a private VK so parallel resident tests can hold S independently.
+        const KEY: u16 = 0x87;
         let mut watch = crate::rapid_fire::ComboWatch::start(
-            83,
+            KEY,
             hwnd,
             crate::resident::settings_revision(),
             master,
         );
         let mut event = KBDLLHOOKSTRUCT {
-            vkCode: 83,
-            scanCode: 0x1f,
+            vkCode: KEY.into(),
             time: 100,
             ..Default::default()
         };
         assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
         assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
         event.flags = LLKHF_INJECTED | LLKHF_UP;
-        hook.handle_keyboard(&event, WM_KEYUP);
+        assert!(hook.handle_keyboard(&event, WM_KEYUP));
+        watch.expire_deferred_release_for_test();
+        assert!(!watch.awaiting_release());
         assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Up));
-        assert!(hook.input.combo_held.is_empty());
         event.flags = KBDLLHOOKSTRUCT_FLAGS(0);
         event.time = 200;
         assert!(hook.handle_keyboard(&event, WM_KEYDOWN));
         assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Down));
-        crate::rapid_fire::raw_combo_up(83, 150); // stale release cannot end the new hold
+        crate::rapid_fire::raw_combo_up(KEY, 150); // stale release cannot end the new hold
         assert!(watch.pop().is_none());
-        crate::rapid_fire::raw_combo_up(83, 210); // missing hook Up, independent release
+        crate::rapid_fire::raw_combo_up(KEY, 210); // missing hook Up, independent release
         assert_eq!(watch.pop(), Some(crate::rapid_fire::ComboEdge::Up));
         event.time = 220;
         assert!(hook.handle_keyboard(&event, WM_KEYDOWN));

@@ -11,6 +11,7 @@ pub(crate) struct Chord {
     pressed: Vec<u16>,
     reserved: Vec<u16>,
     borrowed: Vec<u16>,
+    manual: bool,
     active: bool,
 }
 
@@ -81,6 +82,7 @@ impl Chord {
             pressed: Vec::new(),
             reserved,
             borrowed,
+            manual,
             active: true,
         })
     }
@@ -118,7 +120,7 @@ impl Chord {
     }
 
     pub fn pulse(&mut self, vk: u16, send: impl FnOnce(u16) -> Result<bool>) -> Result<bool> {
-        if !self.gate.reserve_chord(&[vk], false) {
+        if !self.gate.reserve_chord(&[vk], self.manual) {
             return Ok(false);
         }
         self.reserved.push(vk);

@@ -41,7 +41,7 @@ fn monitor_start_stop_and_restart_keep_accumulated_counts() {
     for expected in [2, 3] {
         let image = frame.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut captured = false;
+        let monitored_profile = profile.clone();
         let session = Session::start_with_capture(
             profile.clone(),
             config.clone(),
@@ -50,8 +50,10 @@ fn monitor_start_stop_and_restart_keep_accumulated_counts() {
             binding.clone(),
             binding.snapshot().unwrap(),
             move |_, _, check| {
-                if !captured {
-                    captured = true;
+                // Another test's workflow may preempt a scan after capture.
+                // Keep the same frame available until a round actually commits.
+                check()?;
+                if counts::snapshot(&monitored_profile)[&id] < expected {
                     return Ok(image.clone());
                 }
                 let _ = tx.try_send(());

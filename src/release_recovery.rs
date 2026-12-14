@@ -23,8 +23,10 @@ pub(crate) fn passed_input(vk: u16, down: bool) {
         });
     }
 }
-fn physical_stamp(vk: u16) -> u64 {
-    PASSED_INPUT[usize::from(vk)].load(Ordering::Acquire)
+pub(crate) fn passed_input_is_held(vk: u16) -> bool {
+    PASSED_INPUT
+        .get(usize::from(vk))
+        .is_some_and(|stamp| stamp.load(Ordering::Acquire) & 1 != 0)
 }
 
 struct Pending {
@@ -54,7 +56,7 @@ impl Pending {
     fn passed_input_is_held(&self) -> bool {
         // The physical Down may precede the failed old Up, so a generation
         // sampled at failure cannot establish which press owns this hold.
-        physical_stamp(self.vk) & 1 != 0
+        passed_input_is_held(self.vk)
     }
 }
 

@@ -16,6 +16,10 @@ echo Checking isolated background shutdown requests...
 cargo test --locked -p AutoKeyRust window::tests::background_window_requests_do_not_wait_for_ui_message_pump -- --ignored --exact
 if errorlevel 1 exit /b 1
 
+echo Checking held keys through the keyboard handler and hidden receiver...
+cargo test --locked -p AutoKeyRust hook::replay::held_keys_through_handler_and_resident -- --ignored --exact
+if errorlevel 1 exit /b 1
+
 echo Building release executable...
 cargo build --locked --release
 if errorlevel 1 exit /b 1

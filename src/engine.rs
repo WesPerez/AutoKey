@@ -609,6 +609,16 @@ impl PressTarget for RunBinding {
     }
 
     fn combo_up(&self, vk: u16) -> Result<()> {
+        // A passed-through physical Down already owns the next Up in this
+        // control. Posting an automatic Up here would break that hold. Combo
+        // triggers are swallowed and never have a confirmed single-key watch.
+        if crate::rapid_fire::confirmed_press(vk).is_some()
+            && crate::hook::key_is_down(vk)
+            && self.binding.is_current(&self.snapshot)
+            && self.receiver.is_manual_recipient(self.snapshot.target())
+        {
+            return Ok(());
+        }
         self.receiver.up(self.snapshot.target(), vk)
     }
 

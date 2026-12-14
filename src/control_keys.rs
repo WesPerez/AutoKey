@@ -68,9 +68,6 @@ pub fn left_alt_action() -> Option<Action> {
         .find(|(_, key)| *key == LEFT_ALT)
         .map(|(a, _)| *a)
 }
-pub fn uses(key: Shortcut) -> bool {
-    KEYS.read().iter().any(|(_, used)| *used == key)
-}
 pub fn validate_key(key: Shortcut) -> Result<()> {
     if key == LEFT_ALT {
         return Ok(());

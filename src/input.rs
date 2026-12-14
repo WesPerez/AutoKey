@@ -185,6 +185,12 @@ impl AutomaticReceiver {
         }
     }
 
+    pub(crate) fn is_manual_recipient(&self, bound: &BoundWindow) -> bool {
+        manual_receiver(bound).is_some_and(|r| {
+            r.recipient.hwnd.0 as isize == self.hwnd && r.recipient.thread_id == self.thread_id
+        })
+    }
+
     pub(crate) fn down(&self, bound: &BoundWindow, vk: u16, _held: bool) -> Result<()> {
         let flags = keyboard_flags(self.thread_id, vk);
         self.post(bound, vk, WM_KEYDOWN, flags as isize)

@@ -1,7 +1,7 @@
+use crate::hook::key_is_down as os_down;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 // Only the checked rapid-fire keys of the currently bound profile are observed. The hook
 // supplies physical edges; our window messages and injected input cannot arm it.
@@ -20,8 +20,20 @@ const COMBO_HEAD_DOWN: u64 = 1 << 8;
 const COMBO_HELD: u64 = 1 << 9;
 const COMBO_ARMED: u64 = 1 << 10;
 const COMBO_BLOCKED: u64 = 1 << 11;
+const COMBO_PENDING_UP: u64 = 1 << 12;
+// A source switch can report a synthetic break/make pair inside a physical
+// hold. Pause repeats during the gap. Never start a hold from injected input.
+pub(crate) const SOURCE_GAP_MS: u32 = 32;
+fn elapsed_ms() -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
 const COMBO_EPOCH: u64 = 1 << 32;
 const COMBO_EPOCH_MASK: u64 = !(COMBO_EPOCH - 1);
+
+fn block_after_reset(state: u64) -> bool {
+    state & COMBO_BLOCKED != 0 || state & (COMBO_HELD | COMBO_PENDING_UP) == COMBO_HELD
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComboEdge {
@@ -35,6 +47,8 @@ struct ComboMailbox {
     master_epoch: AtomicU64,
     state: AtomicU64,
     last_down_time: AtomicU32,
+    pending_since: AtomicU32,
+    pending_event_time: AtomicU32,
 }
 
 impl ComboMailbox {
@@ -45,6 +59,8 @@ impl ComboMailbox {
             master_epoch: AtomicU64::new(0),
             state: AtomicU64::new(0),
             last_down_time: AtomicU32::new(0),
+            pending_since: AtomicU32::new(0),
+            pending_event_time: AtomicU32::new(0),
         }
     }
 
@@ -55,7 +71,7 @@ impl ComboMailbox {
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 let epoch = (state & COMBO_EPOCH_MASK).wrapping_add(COMBO_EPOCH);
-                let blocked = state & (COMBO_HELD | COMBO_BLOCKED) != 0;
+                let blocked = block_after_reset(state);
                 Some(epoch | if blocked { COMBO_BLOCKED } else { 0 })
             })
             .unwrap();
@@ -74,7 +90,7 @@ impl ComboMailbox {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state & COMBO_EPOCH_MASK == epoch).then_some(
                     epoch
-                        | if state & (COMBO_HELD | COMBO_BLOCKED) != 0 {
+                        | if block_after_reset(state) {
                             COMBO_BLOCKED
                         } else {
                             0
@@ -130,18 +146,78 @@ impl ComboMailbox {
     }
 
     fn capture_up(&self, epoch: u64) -> bool {
+        self.finish_up(epoch, |_| true)
+    }
+
+    fn finish_up(&self, epoch: u64, eligible: impl Fn(u64) -> bool) -> bool {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if !eligible(state) {
+                    return None;
+                }
                 if state & (COMBO_EPOCH_MASK | COMBO_ARMED | COMBO_HELD)
                     != epoch | COMBO_ARMED | COMBO_HELD
                 {
                     return None;
                 }
-                let mut next = (state + 1) & !COMBO_HELD;
+                let mut next = (state + 1) & !(COMBO_HELD | COMBO_PENDING_UP);
                 if state & COMBO_COUNT == 0 {
                     next &= !COMBO_HEAD_DOWN;
                 }
                 Some(next)
+            })
+            .is_ok()
+    }
+
+    fn held_epoch(&self) -> Option<u64> {
+        let state = self.state.load(Ordering::Acquire);
+        (state & (COMBO_ARMED | COMBO_HELD) == COMBO_ARMED | COMBO_HELD)
+            .then_some(state & COMBO_EPOCH_MASK)
+    }
+
+    fn defer_up(&self, epoch: u64, now: u32, event_time: u32) -> bool {
+        if self.held_epoch() != Some(epoch)
+            || self.state.load(Ordering::Acquire) & COMBO_PENDING_UP != 0
+        {
+            return false;
+        }
+        self.pending_since.store(now, Ordering::Relaxed);
+        self.pending_event_time.store(event_time, Ordering::Relaxed);
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & (COMBO_EPOCH_MASK | COMBO_ARMED | COMBO_HELD)
+                    == epoch | COMBO_ARMED | COMBO_HELD)
+                    .then_some(state | COMBO_PENDING_UP)
+            })
+            .is_ok()
+    }
+
+    fn awaiting_release(&self, epoch: u64, now: u32) -> bool {
+        let pending =
+            |state| state & (COMBO_EPOCH_MASK | COMBO_PENDING_UP) == epoch | COMBO_PENDING_UP;
+        if !pending(self.state.load(Ordering::Acquire)) {
+            return false;
+        }
+        // A second break can replace the first while we're polling. Recheck
+        // the deadline on every CAS retry, including across a clock wrap.
+        self.finish_up(epoch, |state| {
+            pending(state)
+                && now.wrapping_sub(self.pending_since.load(Ordering::Acquire)) as i32
+                    >= SOURCE_GAP_MS as i32
+        });
+        pending(self.state.load(Ordering::Acquire))
+    }
+
+    fn resume(&self, epoch: u64, now: u32, event_time: u32) -> bool {
+        // Queued events can reach the hook back-to-back despite a long gap
+        // at the source. Require both clocks to agree on a short pair.
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & (COMBO_EPOCH_MASK | COMBO_PENDING_UP) == epoch | COMBO_PENDING_UP
+                    && event_time.wrapping_sub(self.pending_event_time.load(Ordering::Relaxed))
+                        < SOURCE_GAP_MS
+                    && now.wrapping_sub(self.pending_since.load(Ordering::Relaxed)) < SOURCE_GAP_MS)
+                    .then_some(state & !COMBO_PENDING_UP)
             })
             .is_ok()
     }
@@ -163,6 +239,17 @@ impl ComboMailbox {
 }
 
 static COMBOS: [ComboMailbox; 256] = [const { ComboMailbox::new() }; 256];
+
+#[cfg(test)]
+pub(crate) fn watch_ready(vk: u16, combo: bool) -> bool {
+    let i = usize::from(vk);
+    if combo {
+        COMBOS[i].state.load(Ordering::Acquire) & COMBO_ARMED != 0
+            && COMBOS[i].revision.load(Ordering::Acquire) == crate::resident::settings_revision()
+    } else {
+        KEYS[i].load(Ordering::Acquire) & (WATCH | BLOCKED | DOWN) == WATCH
+    }
+}
 
 pub struct ComboWatch {
     mailbox: &'static ComboMailbox,
@@ -207,6 +294,19 @@ impl ComboWatch {
         state & COMBO_EPOCH_MASK == self.epoch && state & COMBO_COUNT != 0
     }
 
+    pub fn awaiting_release(&self) -> bool {
+        self.mailbox.awaiting_release(self.epoch, elapsed_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_deferred_release_for_test(&self) {
+        let start = self.mailbox.pending_since.load(Ordering::Acquire);
+        assert!(self.mailbox.awaiting_release(self.epoch, start));
+        assert!(!self
+            .mailbox
+            .awaiting_release(self.epoch, start.wrapping_add(SOURCE_GAP_MS)));
+    }
+
     pub fn cancel_capture(&mut self) {
         self.epoch = self.mailbox.arm(
             self.mailbox.hwnd.load(Ordering::Acquire),
@@ -249,14 +349,53 @@ pub fn observe_combo_release(vk: u16) {
     }
 }
 
-pub fn combo_capture_current(vk: u16, epoch: u64) -> bool {
+// Existing releases belong to the captured epoch, even while the resident
+// worker is refreshing unchanged rules. Only a new Down needs a current revision.
+pub fn held_combo(vk: u16) -> Option<u64> {
+    COMBOS.get(usize::from(vk))?.held_epoch()
+}
+
+// A captured Down is invisible to GetAsyncKeyState. Even if the profile now
+// selects single-key repeat, its next typematic Down is still part of the
+// cancelled combo until the hook or Raw Input observes the release.
+pub fn waiting_for_combo_release(vk: u16) -> bool {
+    COMBOS
+        .get(usize::from(vk))
+        .is_some_and(|mailbox| mailbox.state.load(Ordering::Acquire) & COMBO_BLOCKED != 0)
+}
+
+pub fn defer_combo_up(vk: u16, epoch: u64, event_time: u32) -> bool {
+    let deferred = COMBOS[usize::from(vk)].defer_up(epoch, elapsed_ms(), event_time);
+    if deferred {
+        crate::resident::wake();
+    }
+    deferred
+}
+
+pub fn resume_combo(
+    vk: u16,
+    epoch: u64,
+    event_time: u32,
+    foreground: impl FnOnce() -> isize,
+) -> bool {
     let mailbox = &COMBOS[usize::from(vk)];
     let (enabled, master) = crate::resident::master_state();
-    enabled
-        && mailbox.state.load(Ordering::Acquire) & (COMBO_EPOCH_MASK | COMBO_ARMED | COMBO_HELD)
-            == epoch | COMBO_ARMED | COMBO_HELD
+    let resumed = enabled
         && mailbox.revision.load(Ordering::Acquire) == crate::resident::settings_revision()
         && mailbox.master_epoch.load(Ordering::Acquire) == master
+        && mailbox.state.load(Ordering::Acquire) & COMBO_PENDING_UP != 0
+        && mailbox.hwnd.load(Ordering::Relaxed) == foreground()
+        && mailbox.resume(epoch, elapsed_ms(), event_time);
+    if resumed {
+        crate::resident::wake();
+    }
+    resumed
+}
+
+pub fn finish_pending_up(vk: u16, epoch: u64) {
+    if COMBOS[usize::from(vk)].finish_up(epoch, |state| state & COMBO_PENDING_UP != 0) {
+        crate::resident::wake();
+    }
 }
 
 pub fn stamp_combo_down(vk: u16, time: u32) {
@@ -275,9 +414,7 @@ pub fn raw_combo_up(vk: u16, time: u32) {
     let epoch = state & COMBO_EPOCH_MASK;
     let elapsed = time.wrapping_sub(mailbox.last_down_time.load(Ordering::Acquire)) as i32;
     if elapsed > 0 {
-        if combo_capture_current(vk, epoch) {
-            capture_combo_up(vk, epoch);
-        }
+        capture_combo_up(vk, epoch);
         observe_combo_release(vk);
     }
 }
@@ -323,11 +460,19 @@ pub fn observe(vk: u16, down: bool) {
     }
 }
 
-pub fn injected_down(vk: u16) {
+pub fn confirmed_press(vk: u16) -> Option<u32> {
+    let state = KEYS.get(usize::from(vk))?.load(Ordering::Acquire);
+    (state & (WATCH | DOWN | CONFIRMED) == WATCH | DOWN | CONFIRMED).then_some(state)
+}
+
+pub fn injected_down(vk: u16, continuation: Option<u32>) {
     if let Some(state) = KEYS.get(usize::from(vk)) {
         // The low-level hook runs before the incoming event changes the OS
         // state. Never let an injected down inherit a missed physical up.
         let old = state.load(Ordering::Acquire);
+        if continuation == Some(old) {
+            return;
+        }
         if old & DOWN != 0
             && !os_down(vk)
             && state
@@ -430,10 +575,6 @@ impl Drop for KeyWatch<'_> {
     }
 }
 
-fn os_down(vk: u16) -> bool {
-    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
-}
-
 #[derive(Default)]
 struct PressProbe {
     reported_up: Cell<Option<(u32, Instant)>>,
@@ -490,6 +631,36 @@ impl PressProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_pair_can_only_continue_a_live_capture_before_its_deadline() {
+        let mailbox = ComboMailbox::new();
+        let start = u32::MAX - 10;
+        let epoch = mailbox.arm(42, 1, 0);
+        let press = || mailbox.capture_down(|| 42, || true, || Some((1, 0)));
+        assert_eq!(press(), Some(epoch));
+        assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Down));
+        assert!(mailbox.defer_up(epoch, start, start));
+        assert!(mailbox.awaiting_release(epoch, 5));
+        assert!(mailbox.resume(epoch, 6, 7));
+        assert!(!mailbox.awaiting_release(epoch, 100));
+        assert_eq!(mailbox.pop(epoch), None);
+        assert!(mailbox.defer_up(epoch, 101, 500));
+        assert!(!mailbox.resume(epoch, 102, 500 + SOURCE_GAP_MS));
+        assert!(!mailbox.resume(epoch, 101 + SOURCE_GAP_MS, 501));
+        assert!(!mailbox.awaiting_release(epoch, 101 + SOURCE_GAP_MS));
+        assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Up));
+        assert!(!mailbox.resume(epoch, 102, 502));
+        assert_eq!(press(), Some(epoch));
+        assert!(mailbox.defer_up(epoch, 201, 601));
+        assert!(mailbox.capture_up(epoch));
+        assert!(!mailbox.resume(epoch, 202, 602));
+        assert_eq!(press(), Some(epoch));
+        assert!(mailbox.defer_up(epoch, 301, 701));
+        let next = mailbox.arm(42, 1, 0);
+        assert!(!mailbox.resume(epoch, 302, 702));
+        assert_eq!(press(), Some(next));
+    }
 
     #[test]
     fn quick_taps_are_delivered_in_order_even_when_the_worker_wakes_after_release() {

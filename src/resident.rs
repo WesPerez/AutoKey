@@ -266,6 +266,7 @@ impl ManualChord {
             self.finish();
             self.watch.cancel_capture();
         }
+        let awaiting_release = self.watch.awaiting_release();
         // Bound each pass so queued taps cannot starve other keys or shutdown.
         for _ in 0..32 {
             if !current() {
@@ -284,6 +285,11 @@ impl ManualChord {
                         self.pressed = true;
                         self.hold_intent(true);
                         self.send_batch(now, interval, &current, binding)?;
+                    } else {
+                        // Focus was lost between the hook and the resident.
+                        // No receiver exists to check on a subsequent tick.
+                        self.watch.cancel_capture();
+                        break;
                     }
                 }
                 rapid_fire::ComboEdge::Up => {
@@ -291,7 +297,9 @@ impl ManualChord {
                 }
             }
         }
-        if self.pressed && self.due.is_some_and(|at| at <= now) {
+        if self.pressed && awaiting_release {
+            self.due = self.due.map(|due| due.max(now + Duration::from_millis(8)));
+        } else if self.pressed && self.due.is_some_and(|at| at <= now) {
             self.send_batch(now, interval, &current, binding)?;
         }
         Ok(())
@@ -557,9 +565,7 @@ fn run(
             if REVISION.load(Ordering::Acquire) != revision {
                 break;
             }
-            let front = *foreground.get_or_insert_with(|| unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
-            });
+            let front = *foreground.get_or_insert_with(crate::hook::foreground_window);
             if let Err(e) = live.tick(now, front, revision, interval, binding) {
                 crate::logging::log_error("rapid_fire", &e);
                 *status.write() = format!("第 {} 行连发失败：{e}", live.key.row + 1);
@@ -763,6 +769,31 @@ mod tests {
         gaps.sort_unstable();
         println!("2s ADGS: {} full batches, first S observed at {:.2} ms; S gap median {:.2} ms, p95 {:.2} ms",
             s_ticks.len(), s_ticks[0].2.as_secs_f64()*1000.0, gaps[gaps.len()/2] as f64/1000.0, gaps[gaps.len()*95/100] as f64/1000.0);
+    }
+
+    #[test]
+    fn queued_task_preserves_manual_pulses_but_exclusive_output_blocks_them() {
+        let gate = Arc::new(OutputGate::default());
+        let mut chord =
+            crate::combo::Chord::try_start_manual(gate.clone(), &[49], 83, |vk| vk == 49).unwrap();
+        let mut request = gate.request_workflow();
+        assert!(request.try_begin().is_none());
+        let mut sent = Vec::new();
+        while !chord.complete() {
+            chord
+                .advance(|vk| {
+                    sent.push(vk);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent, [49, 83]);
+        chord.release_pulses(|vk| vk == 49, |_| Ok(())).unwrap();
+        assert!(chord.pulse(49, |_| Ok(true)).unwrap());
+        assert!(!gate.reserve_chord(&[65], false));
+        chord.release(|_| Ok(())).unwrap();
+        let _lease = request.try_begin().unwrap();
+        assert!(!gate.reserve_chord(&[49], true));
     }
 
     #[test]

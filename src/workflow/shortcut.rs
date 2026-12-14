@@ -331,7 +331,17 @@ impl Registry {
                 }
             }
         }
+        // The registry and LL keyboard hook share a thread. Only successful
+        // registrations own a gesture. Keep the callback off the editor locks.
+        REGISTERED.with(|keys| *keys.borrow_mut() = self.registered_keys());
         retired
+    }
+    fn registered_keys(&self) -> [u8; 256] {
+        let mut keys = [0u8; 256];
+        for &(_, _, key) in &self.entries {
+            keys[usize::from(key.key)] |= 1 << key.modifiers;
+        }
+        keys
     }
     fn retire_changed(&mut self, desired: &[(Owner, Shortcut)]) -> Vec<i32> {
         let mut retired = Vec::new();
@@ -391,6 +401,7 @@ fn drain_retired_hotkeys(retired: &[i32]) {
 }
 impl Drop for Registry {
     fn drop(&mut self) {
+        REGISTERED.with(|keys| keys.borrow_mut().fill(0));
         for (id, _, _) in self.entries.drain(..) {
             let _ =
                 unsafe { windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(None, id) };
@@ -398,17 +409,59 @@ impl Drop for Registry {
     }
 }
 
+thread_local! {
+    static REGISTERED: std::cell::RefCell<[u8; 256]> = const { std::cell::RefCell::new([0; 256]) };
+}
+
 pub fn matches(key: u16, modifiers: u32) -> bool {
-    crate::control_keys::uses(Shortcut { key, modifiers })
-        || DESIRED
-            .read()
-            .iter()
-            .any(|(_, s)| s.key == key && s.modifiers == modifiers)
+    modifiers < 8
+        && REGISTERED.with(|keys| {
+            keys.borrow()
+                .get(usize::from(key))
+                .is_some_and(|bits| bits & (1 << modifiers) != 0)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_installed_hotkeys_bypass_manual_input() {
+        let key = Shortcut {
+            key: 0x70,
+            modifiers: 0,
+        };
+        let mut registry = Registry::default();
+        let publish = |registry: &Registry| {
+            REGISTERED.with(|keys| *keys.borrow_mut() = registry.registered_keys());
+        };
+        // A desired shortcut without a corresponding RegisterHotKey success.
+        let desired = crate::config::AppPreferences::default()
+            .profile_shortcut
+            .unwrap();
+        assert!(!matches(desired.key, desired.modifiers));
+        registry.entries.push((1001, Owner::Task(1), key));
+        publish(&registry);
+        assert!(matches(key.key, 0));
+        registry.entries.push((
+            1002,
+            Owner::Task(2),
+            Shortcut {
+                modifiers: 7,
+                ..key
+            },
+        ));
+        publish(&registry);
+        assert!(matches(key.key, 0));
+        assert!(matches(key.key, 7));
+        assert!(!matches(key.key, 2));
+        assert!(!matches(key.key, 8));
+        assert!(!matches(256, 0));
+        registry.retire_changed(&[]);
+        publish(&registry);
+        assert!(!matches(key.key, 0));
+        assert!(!matches(key.key, 7));
+    }
     #[test]
     fn changing_control_key_retires_old_registration_without_touching_tasks() {
         let old = Shortcut {
