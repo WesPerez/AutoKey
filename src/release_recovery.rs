@@ -268,6 +268,14 @@ mod tests {
         (window, bound, target)
     }
 
+    // Draining a full Win32 queue under load may itself take longer than
+    // the retry lifetime. Drive these manual retries from the broker's own
+    // scheduled time and keep expiration covered by the separate bound test.
+    fn retry_when_due(broker: &Broker) {
+        let due = broker.state.lock().pending[0].next;
+        assert!(broker.retry(due).is_empty());
+    }
+
     #[test]
     fn full_queue_recovers_original_release_and_orders_next_down() {
         let (window, bound, target) = fixture();
@@ -366,13 +374,13 @@ mod tests {
                 broker.post(&bound, target, 88, WM_KEYDOWN, 0).unwrap();
                 assert_eq!(window.key_message().unwrap().message, WM_KEYDOWN);
             } else {
-                broker.retry(Instant::now() + Duration::from_secs(1));
+                retry_when_due(&broker);
                 assert_eq!(broker.state.lock().pending.len(), 1);
                 assert!(window.key_message().is_none());
                 // This input could have gone to a different application. Its
                 // release must not erase our original target's pending Up.
                 passed_input(88, false);
-                broker.retry(Instant::now() + Duration::from_secs(2));
+                retry_when_due(&broker);
                 assert_eq!(window.key_message().unwrap().message, WM_KEYUP);
             }
             assert!(window.key_message().is_none());
@@ -407,11 +415,11 @@ mod tests {
         fill(window.0);
         assert!(broker.post(&bound, target, 90, WM_KEYUP, 0).is_err());
         drain(window.0);
-        broker.retry(Instant::now() + Duration::from_secs(1));
+        retry_when_due(&broker);
         assert!(window.key_message().is_none());
         assert_eq!(broker.state.lock().pending.len(), 1);
         passed_input(90, false);
-        broker.retry(Instant::now() + Duration::from_secs(2));
+        retry_when_due(&broker);
         assert_eq!(window.key_message().unwrap().message, WM_KEYUP);
         assert!(broker.state.lock().pending.is_empty());
     }
