@@ -20,6 +20,10 @@ echo Checking held keys through the keyboard handler and hidden receiver...
 cargo test --locked -p AutoKeyRust hook::replay::held_keys_through_handler_and_resident -- --ignored --exact
 if errorlevel 1 exit /b 1
 
+echo Checking monitor counts across restarts without competing workflows...
+cargo test --locked -p AutoKeyRust monitor::tests::monitor_start_stop_and_restart_keep_accumulated_counts -- --ignored --exact
+if errorlevel 1 exit /b 1
+
 echo Building release executable...
 cargo build --locked --release
 if errorlevel 1 exit /b 1
