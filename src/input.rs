@@ -12,6 +12,7 @@ pub struct ManualReceiver<'a> {
 
 #[derive(Clone)]
 pub(crate) struct ChordReceiver {
+    owner: u64,
     bound: BoundWindow,
     recipient: KeyboardTarget,
 }
@@ -20,6 +21,7 @@ impl ChordReceiver {
     pub(crate) fn focused(bound: &BoundWindow) -> Option<Self> {
         let receiver = manual_receiver(bound)?;
         Some(Self {
+            owner: crate::direction::owner(),
             bound: bound.clone(),
             recipient: receiver.recipient,
         })
@@ -44,10 +46,16 @@ impl ChordReceiver {
         focus: impl FnOnce() -> Option<KeyboardFocus>,
     ) -> Result<()> {
         anyhow::ensure!(self.current_with_focus(focus), "组合接收窗口已切换");
+        if crate::direction::chord_down(self.owner, &self.bound, vk, self.recipient)? {
+            return Ok(());
+        }
         self.post(vk, false)
     }
 
     pub(crate) fn up(&self, vk: u16) -> Result<()> {
+        if crate::direction::arrow(vk) && crate::direction::up(self.owner, vk)? {
+            return Ok(());
+        }
         // Release in the original control even after focus has moved elsewhere.
         anyhow::ensure!(
             self.bound.owns_keyboard_target(self.recipient),
@@ -65,6 +73,9 @@ impl ChordReceiver {
         vk: u16,
         focus: impl FnOnce() -> Option<KeyboardFocus>,
     ) -> Result<bool> {
+        if crate::direction::repeat(self.owner, vk)? {
+            return Ok(true);
+        }
         ManualReceiver {
             bound: &self.bound,
             recipient: self.recipient,
@@ -87,7 +98,7 @@ impl ChordReceiver {
     }
 }
 
-fn keyboard_flags(thread_id: u32, vk: u16) -> u32 {
+pub(crate) fn keyboard_flags(thread_id: u32, vk: u16) -> u32 {
     let scan = unsafe {
         MapVirtualKeyExW(
             u32::from(vk),
@@ -146,6 +157,7 @@ impl ManualReceiver<'_> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct AutomaticReceiver {
+    owner: u64,
     hwnd: isize,
     thread_id: u32,
 }
@@ -157,6 +169,7 @@ impl AutomaticReceiver {
             "输入接收控件不属于绑定窗口"
         );
         Ok(Self {
+            owner: crate::direction::owner(),
             hwnd: recipient.hwnd.0 as isize,
             thread_id: recipient.thread_id,
         })
@@ -180,9 +193,17 @@ impl AutomaticReceiver {
     pub(crate) fn for_run(target: &BoundWindow) -> Self {
         let recipient = target.automatic_keyboard_target();
         Self {
+            owner: crate::direction::owner(),
             hwnd: recipient.hwnd.0 as isize,
             thread_id: recipient.thread_id,
         }
+    }
+
+    pub(crate) fn system_up(&self, vk: u16) -> Result<bool> {
+        if !crate::direction::arrow(vk) {
+            return Ok(false);
+        }
+        crate::direction::up(self.owner, vk)
     }
 
     pub(crate) fn is_manual_recipient(&self, bound: &BoundWindow) -> bool {
@@ -192,11 +213,17 @@ impl AutomaticReceiver {
     }
 
     pub(crate) fn down(&self, bound: &BoundWindow, vk: u16, _held: bool) -> Result<()> {
+        if crate::direction::down(self.owner, bound, vk, false)? {
+            return Ok(());
+        }
         let flags = keyboard_flags(self.thread_id, vk);
         self.post(bound, vk, WM_KEYDOWN, flags as isize)
     }
 
     pub(crate) fn repeat(&self, bound: &BoundWindow, vk: u16) -> Result<()> {
+        if crate::direction::repeat(self.owner, vk)? {
+            return Ok(());
+        }
         self.post(
             bound,
             vk,
@@ -206,6 +233,9 @@ impl AutomaticReceiver {
     }
 
     pub(crate) fn up(&self, bound: &BoundWindow, vk: u16) -> Result<()> {
+        if self.system_up(vk)? {
+            return Ok(());
+        }
         self.post(
             bound,
             vk,
@@ -458,6 +488,7 @@ pub(crate) mod tests {
             focused,
         };
         let receiver = ChordReceiver {
+            owner: crate::direction::owner(),
             recipient: bound.keyboard_target(focus_at(root.0, child.0)).unwrap(),
             bound,
         };
@@ -524,6 +555,41 @@ pub(crate) mod tests {
             (D, WM_KEYUP, 3 << 30),
             (A, WM_KEYUP, 3 << 30),
         ]);
+    }
+
+    #[test]
+    fn chord_arrow_rechecks_the_original_control_before_sending() {
+        use crate::{direction, window::WindowBinding};
+        let root = HiddenWindow::create(HWND::default());
+        let original = HiddenWindow::create(root.0);
+        let sibling = HiddenWindow::create(root.0);
+        let first_focus = || {
+            Some(KeyboardFocus {
+                foreground: root.0,
+                active: root.0,
+                focused: original.0,
+            })
+        };
+        // The first chord check sees the old control. The final routing check
+        // sees either another control of this window or no foreground target.
+        let moved = WindowBinding::for_hidden_window(root.0, sibling.0);
+        let lost = BoundWindow::capture_for_test(root.0).unwrap();
+        direction::OBSERVER
+            .with_borrow_mut(|o| *o = Some(|_, _, _| panic!("chord followed a changed focus")));
+        for bound in [moved.snapshot().unwrap().target().clone(), lost] {
+            let receiver = ChordReceiver {
+                owner: direction::owner(),
+                recipient: bound.keyboard_target(first_focus().unwrap()).unwrap(),
+                bound,
+            };
+            assert!(receiver
+                .down_with_focus(direction::LEFT, first_focus)
+                .is_err());
+            assert!(original.key_message().is_none());
+            assert!(sibling.key_message().is_none());
+            assert!(root.key_message().is_none());
+        }
+        direction::OBSERVER.with_borrow_mut(|o| *o = None);
     }
 
     #[test]

@@ -27,6 +27,16 @@ impl Drop for Clipboard {
 
 #[cfg_attr(test, allow(dead_code))]
 pub fn read_many() -> Result<Vec<super::Picture>> {
+    let paths = image_paths()?;
+    if !paths.is_empty() {
+        return paths.iter().map(|path| read_file(path)).collect();
+    }
+    Ok(vec![super::Picture::for_monitor(
+        "粘贴图片".into(),
+        &read_with_limit(4096)?,
+    )?])
+}
+pub(crate) fn image_paths() -> Result<Vec<std::path::PathBuf>> {
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     let guard = open()?;
     // Explorer copies image files as CF_HDROP. Release the clipboard before I/O.
@@ -51,16 +61,58 @@ pub fn read_many() -> Result<Vec<super::Picture>> {
             paths.len() <= crate::monitor::MAX_TARGETS,
             "一次最多粘贴 32 张图片"
         );
-        if !paths.is_empty() {
-            drop(guard);
-            return paths.iter().map(|path| read_file(path)).collect();
+        drop(guard);
+        return Ok(paths);
+    }
+    Ok(Vec::new())
+}
+
+pub(crate) fn read_sample() -> Result<RgbaImage> {
+    read_clipboard(4096, Import::Sample)
+}
+
+// Sample replay may receive a whole 3840 x 2160 client. Keep legacy picture
+// imports and monitor validation unchanged, including their smaller budgets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Import {
+    Picture,
+    Sample,
+}
+impl Import {
+    fn mib(self) -> usize {
+        match self {
+            Self::Picture => 8,
+            Self::Sample => 36,
         }
     }
-    drop(guard);
-    Ok(vec![super::Picture::for_monitor(
-        "粘贴图片".into(),
-        &read_with_limit(4096)?,
-    )?])
+    fn alloc(self) -> u64 {
+        match self {
+            Self::Picture => 16 * 1024 * 1024,
+            Self::Sample => 96 * 1024 * 1024,
+        }
+    }
+    fn decode(
+        self,
+        mut reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+        side: u32,
+    ) -> Result<RgbaImage> {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(side);
+        limits.max_image_height = Some(side);
+        limits.max_alloc = Some(self.alloc());
+        reader.limits(limits);
+        if self == Self::Picture {
+            return Ok(reader.decode()?.into_rgba8());
+        }
+        let decoder = reader.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        ensure!(
+            u64::from(w) * u64::from(h) <= 8_500_000,
+            "样图总像素最多 850 万"
+        );
+        ensure!(decoder.total_bytes() <= self.alloc(), "样图解码后过大");
+        Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8())
+    }
 }
 
 fn is_image_path(path: &std::path::Path) -> bool {
@@ -72,18 +124,19 @@ fn is_image_path(path: &std::path::Path) -> bool {
     })
 }
 
-pub fn read_file(path: &std::path::Path) -> Result<super::Picture> {
+pub(crate) fn read_sample_file(path: &std::path::Path) -> Result<RgbaImage> {
+    decode_file(path, Import::Sample)
+}
+fn decode_file(path: &std::path::Path, import: Import) -> Result<RgbaImage> {
     ensure!(
-        std::fs::metadata(path)?.len() <= 8 * 1024 * 1024,
-        "图片文件超过 8 MiB"
+        std::fs::metadata(path)?.len() <= import.mib() as u64 * 1024 * 1024,
+        "图片文件超过 {} MiB",
+        import.mib()
     );
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    let frame = reader.decode()?.to_rgba8();
+    import.decode(image::ImageReader::open(path)?.with_guessed_format()?, 4096)
+}
+pub fn read_file(path: &std::path::Path) -> Result<super::Picture> {
+    let frame = decode_file(path, Import::Picture)?;
     super::Picture::for_monitor(
         path.file_stem()
             .unwrap_or_default()
@@ -98,6 +151,9 @@ pub fn read() -> Result<RgbaImage> {
     read_with_limit(512)
 }
 fn read_with_limit(side: u32) -> Result<RgbaImage> {
+    read_clipboard(side, Import::Picture)
+}
+fn read_clipboard(side: u32, import: Import) -> Result<RgbaImage> {
     let guard = open()?;
     // Screenshot/browser producers may offer both a lossless PNG and a DIB.
     // Prefer the original PNG; retain DIB fallbacks for native screenshot tools.
@@ -115,7 +171,7 @@ fn read_with_limit(side: u32) -> Result<RgbaImage> {
         };
         let global = HGLOBAL(handle.0);
         let size = unsafe { GlobalSize(global) };
-        if size == 0 || size > 8 * 1024 * 1024 {
+        if size == 0 || size > import.mib() * 1024 * 1024 {
             continue;
         }
         let pointer = unsafe { GlobalLock(global) };
@@ -135,32 +191,32 @@ fn read_with_limit(side: u32) -> Result<RgbaImage> {
         );
     }
     drop(guard);
-    let frame = decode_candidates(candidates, png, side)?;
+    let frame = decode_candidates(candidates, png, side, import)?;
     crate::logging::log_event(
         "image_paste",
         &format!("decoded={}x{}", frame.width(), frame.height()),
     );
     Ok(frame)
 }
-fn decode_candidates(candidates: Vec<(u32, Vec<u8>)>, png: u32, side: u32) -> Result<RgbaImage> {
-    let mut error = anyhow::anyhow!("剪贴板没有可用图片，请先用截图工具复制图片（最多 8 MiB）");
+fn decode_candidates(
+    candidates: Vec<(u32, Vec<u8>)>,
+    png: u32,
+    side: u32,
+    import: Import,
+) -> Result<RgbaImage> {
+    let mut error = anyhow::anyhow!(
+        "剪贴板没有可用图片，请先用截图工具复制图片（最多 {} MiB）",
+        import.mib()
+    );
     for (format, bytes) in candidates {
         let result = if format == png {
-            let mut reader = image::ImageReader::with_format(
+            let reader = image::ImageReader::with_format(
                 std::io::Cursor::new(bytes),
                 image::ImageFormat::Png,
             );
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(side);
-            limits.max_image_height = Some(side);
-            limits.max_alloc = Some(16 * 1024 * 1024);
-            reader.limits(limits);
-            reader
-                .decode()
-                .map(|im| im.to_rgba8())
-                .map_err(anyhow::Error::from)
+            import.decode(reader, side)
         } else {
-            decode_dib_with_limit(&bytes, side)
+            decode_dib_with_limit(&bytes, side, import)
         };
         match result {
             Ok(frame) => return Ok(frame),
@@ -202,9 +258,9 @@ fn native_paste_with(
 }
 #[cfg(test)]
 fn decode_dib(bytes: &[u8]) -> Result<RgbaImage> {
-    decode_dib_with_limit(bytes, 512)
+    decode_dib_with_limit(bytes, 512, Import::Picture)
 }
-fn decode_dib_with_limit(bytes: &[u8], side: u32) -> Result<RgbaImage> {
+fn decode_dib_with_limit(bytes: &[u8], side: u32, import: Import) -> Result<RgbaImage> {
     ensure!(bytes.len() >= 40, "剪贴板 DIB 头不完整");
     let u32_at = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
     let header = u32_at(0) as usize;
@@ -240,18 +296,65 @@ fn decode_dib_with_limit(bytes: &[u8], side: u32) -> Result<RgbaImage> {
     bmp.extend_from_slice(bytes);
     let mut decoder = image::codecs::bmp::BmpDecoder::new(std::io::Cursor::new(bmp))?;
     let (w, h) = decoder.dimensions();
+    let pixels = if import == Import::Sample {
+        8_500_000
+    } else {
+        2_000_000
+    };
     ensure!(
-        (1..=side).contains(&w) && (1..=side).contains(&h) && w as u64 * h as u64 <= 2_000_000,
-        "图片每边最多 {side} 像素，总像素最多 200 万，请截取较小区域"
+        (1..=side).contains(&w) && (1..=side).contains(&h) && w as u64 * h as u64 <= pixels,
+        "图片每边最多 {side} 像素，总像素最多 {} 万，请截取较小区域",
+        pixels / 10_000
     );
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits.max_alloc = Some(import.alloc());
     decoder.set_limits(limits)?;
-    Ok(image::DynamicImage::from_decoder(decoder)?.to_rgba8())
+    Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sample_replay_accepts_hd_without_relaxing_existing_dib_budget() {
+        let mut im = RgbaImage::from_pixel(1920, 1080, image::Rgba([50, 82, 34, 255]));
+        im[(1919, 1079)] = image::Rgba([255, 1, 2, 255]);
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        im.write_to(&mut encoded, image::ImageFormat::Bmp).unwrap();
+        let dib = &encoded.get_ref()[14..];
+        assert!(decode_dib_with_limit(dib, 4096, Import::Picture).is_err());
+        assert_eq!(
+            decode_dib_with_limit(dib, 4096, Import::Sample).unwrap(),
+            im
+        );
+        let mut png = std::io::Cursor::new(Vec::new());
+        im.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(
+            decode_candidates(vec![(910, png.into_inner())], 910, 4096, Import::Sample).unwrap(),
+            im
+        );
+    }
+
+    #[test]
+    #[ignore = "allocate and decode full-sized synthetic 4K PNG and DIB in isolation"]
+    fn sample_4k_limits() {
+        for (width, height, allowed) in [(3840, 2160, true), (4096, 2160, false)] {
+            let im = RgbaImage::from_pixel(width, height, image::Rgba([120, 122, 164, 255]));
+            let mut png = std::io::Cursor::new(Vec::new());
+            im.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let got = decode_candidates(vec![(910, png.into_inner())], 910, 4096, Import::Sample);
+            assert_eq!(got.is_ok(), allowed, "PNG {:?}", got.as_ref().err());
+            if let Ok(got) = got {
+                assert_eq!(got.dimensions(), (width, height));
+            }
+            let mut bmp = std::io::Cursor::new(Vec::new());
+            im.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+            let got = decode_dib_with_limit(&bmp.get_ref()[14..], 4096, Import::Sample);
+            assert_eq!(got.is_ok(), allowed, "DIB {:?}", got.as_ref().err());
+            if let Ok(got) = got {
+                assert_eq!(got.dimensions(), (width, height));
+            }
+        }
+    }
     #[test]
     fn pasted_icon_keeps_every_pixel_for_png_dib_v4_v5_and_padded_rows() {
         let png = include_bytes!("../../tests/fixtures/paste-icon.png");
@@ -284,11 +387,23 @@ mod tests {
             assert_eq!(decode_dib(dib).unwrap(), expected);
         }
         assert_eq!(
-            decode_candidates(vec![(900, png.to_vec()), (17, v5.clone())], 900, 512).unwrap(),
+            decode_candidates(
+                vec![(900, png.to_vec()), (17, v5.clone())],
+                900,
+                512,
+                Import::Picture
+            )
+            .unwrap(),
             expected
         );
         assert_eq!(
-            decode_candidates(vec![(900, vec![0; 20]), (17, v5)], 900, 512).unwrap(),
+            decode_candidates(
+                vec![(900, vec![0; 20]), (17, v5)],
+                900,
+                512,
+                Import::Picture
+            )
+            .unwrap(),
             expected
         );
         // Odd 24bpp widths carry row padding. Neither padding nor orientation

@@ -170,6 +170,52 @@ pub fn capture(
     }
 }
 
+/// Navigation never blocks in PrintWindow. Capture only a visible client ROI.
+#[cfg(not(test))]
+pub(crate) fn navigation_frame(
+    target: &BoundWindow,
+    region: Option<[u32; 4]>,
+) -> Result<RgbaImage> {
+    let _dpi = Dpi::enter();
+    let hwnd = HWND(target.hwnd() as *mut _);
+    let started = Instant::now();
+    let _busy = acquire_capture(&CAPTURE_BUSY, || {
+        ensure!(
+            started.elapsed() < Duration::from_millis(75),
+            "截图资源忙，请稍后重试"
+        );
+        Ok(())
+    })?;
+    let size = client_size(target)?;
+    let [x, y, w, h] = region.unwrap_or([0, 0, size.0.min(800), size.1.min(480)]);
+    ensure!(
+        x + w <= size.0 && y + h <= size.1 && w > 0 && h > 0,
+        "小地图范围已变化"
+    );
+    let origin = || -> Result<POINT> {
+        let mut pt = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        ensure!(
+            unsafe { ClientToScreen(hwnd, &mut pt).as_bool() },
+            "窗口坐标读取失败"
+        );
+        Ok(pt)
+    };
+    let pt = origin()?;
+    let covered = client_coverage(hwnd, pt, (w, h))?.context("请让目标左上角可见")?;
+    let mut image = read_client(hwnd, (w, h), Some(pt))?;
+    ensure!(
+        origin()? == pt
+            && client_size(target)? == size
+            && client_coverage(hwnd, pt, (w, h))?.as_ref() == Some(&covered),
+        "截图期间窗口或遮挡已改变"
+    );
+    mask_covered(&mut image, pt, &covered);
+    Ok(image)
+}
+
 fn capture_native(
     target: &BoundWindow,
     check: &mut impl FnMut() -> Result<()>,
@@ -509,12 +555,8 @@ fn read_client_pixels(
             ) == height as i32,
             "GetDIBits 失败"
         );
-        let black = pixels
-            .chunks_exact(4)
-            .filter(|p| p[..3].iter().all(|v| *v == 0))
-            .count();
         ensure!(
-            screen || black < width as usize * height as usize,
+            screen || pixels.chunks_exact(4).any(|p| p[..3] != [0; 3]),
             "后台截图返回黑屏，请保持目标窗口可见"
         );
         for p in pixels.chunks_exact_mut(4) {
@@ -523,6 +565,60 @@ fn read_client_pixels(
         }
         RgbaImage::from_raw(width, height, pixels).context("截图格式无效")
     }
+}
+
+/// Replay supplied pixels through the same bitmap, readback, channel conversion
+/// and coverage mask. Neither the screen nor an application is a frame source.
+#[cfg(test)]
+pub(crate) fn replay_client_pixels(
+    hwnd: HWND,
+    image: &RgbaImage,
+    hidden: &[RECT],
+) -> Result<RgbaImage> {
+    let _dpi = Dpi::enter();
+    ensure!(
+        !unsafe { IsWindowVisible(hwnd).as_bool() },
+        "需要隐藏测试窗口"
+    );
+    let (w, h) = image.dimensions();
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = image.clone().into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let mut frame = read_client_pixels(hwnd, (w, h), false, |dest, _| {
+        let copied = unsafe {
+            SetDIBitsToDevice(
+                dest,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                0,
+                h,
+                bgra.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            )
+        };
+        ensure!(copied == h as i32, "临时位图未完整绘制");
+        Ok(())
+    })?;
+    mask_covered(&mut frame, POINT::default(), hidden);
+    Ok(frame)
 }
 
 pub fn cursor_client(target: &BoundWindow) -> Result<(i32, i32)> {

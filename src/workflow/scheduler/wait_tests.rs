@@ -47,6 +47,96 @@ fn assert_keys(root: &HiddenWindow, keys: &[u8]) {
 }
 
 #[test]
+fn navigation_follow_wait_resumes_once_and_cancellation_discards_parked_output() {
+    let _guard = TEST_LOCK.lock();
+    for case in ["success", "cancel", "stop_task", "cancel_at_hit"] {
+        let root = HiddenWindow::create(HWND::default());
+        let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+        let output = Arc::new(OutputGate::default());
+        let task = Task {
+            steps: vec![tap(65), wait_step(250), tap(66)],
+            repeat_count: 0,
+            ..Default::default()
+        };
+        let id = task.id;
+        let (command, result) =
+            crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &output);
+        let (tx, rx) = mpsc::channel();
+        let mut captures = 0;
+        let status = RwLock::new(String::new());
+        assert!(!run_with_executor(
+            command,
+            &rx,
+            &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
+            &Arc::new(RwLock::new(AppPreferences::default())),
+            &Arc::new(Mutex::new(())),
+            &binding,
+            &output,
+            &status,
+            |workflow, round, commands, binding, snapshot, gate, status, current| {
+                assert_eq!(current, id);
+                assert!(round.follow.is_some());
+                assert!(result.try_recv().is_err());
+                let outcome = execute_slice(
+                    workflow,
+                    round,
+                    commands,
+                    binding,
+                    snapshot,
+                    gate,
+                    status,
+                    current,
+                    |_, check| {
+                        check()?;
+                        assert!(!gate.automatic_paused());
+                        captures += 1;
+                        match captures {
+                            1 => Ok(blank()),
+                            2 => {
+                                if case == "cancel_at_hit" {
+                                    gate.cancel_navigation();
+                                }
+                                Ok(target())
+                            }
+                            _ => panic!("one-shot task ran twice"),
+                        }
+                    },
+                );
+                if captures == 1 {
+                    assert!(matches!(outcome.result, Ok(Progress::Waiting(_))));
+                    match case {
+                        "cancel" => gate.cancel_navigation(),
+                        "stop_task" => tx.send(AppCommand::StopTask(id)).unwrap(),
+                        _ => {}
+                    }
+                }
+                outcome
+            }
+        ));
+        let success = case == "success";
+        assert_eq!(result.try_recv().unwrap().is_ok(), success);
+        assert!(matches!(
+            result.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(!output.automatic_paused() && output.continuation.lock().is_none());
+        let view = RUNTIME.write().remove(&id).unwrap();
+        assert!(!view.active && view.next_due.is_none());
+        assert_eq!(view.total_runs, Some(1));
+        assert_eq!(view.finished_rounds(), u64::from(success));
+        assert_eq!(
+            captures,
+            if success || case == "cancel_at_hit" {
+                2
+            } else {
+                1
+            }
+        );
+        assert_keys(&root, if success { b"AB" } else { b"A" });
+    }
+}
+
+#[test]
 fn mid_round_wait_yields_to_siblings_and_resumes_after_identical_misses() {
     let _guard = TEST_LOCK.lock();
     let root = HiddenWindow::create(HWND::default());

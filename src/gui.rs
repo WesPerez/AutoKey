@@ -839,9 +839,17 @@ impl Drop for TrayExitWatcher {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Automatic,
+    Workflow,
+    Navigation,
+}
+
 pub struct AutoKeyApp {
     tasks: Arc<RwLock<crate::workflow::TaskBook>>,
-    workflow_tab: bool,
+    page: Page,
+    navigation: crate::navigation::Panel,
     workflow_editor: crate::workflow::ui::Editor,
     monitor_editor: crate::monitor::ui::Editor,
     control_editor: Option<crate::control_keys::ui::Editor>,
@@ -879,6 +887,7 @@ pub struct AutoKeyApp {
 
 impl Drop for AutoKeyApp {
     fn drop(&mut self) {
+        self.navigation.stop();
         crate::logging::log_event("shutdown_stage", "gui_workers begin");
         crate::window::clear_own_main_window();
         self.key_capture.cancel();
@@ -898,6 +907,7 @@ impl Drop for AutoKeyApp {
 impl AutoKeyApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        output: Arc<crate::output_gate::OutputGate>,
         tasks: Arc<RwLock<crate::workflow::TaskBook>>,
         config: Arc<RwLock<Config>>,
         preferences: Arc<RwLock<AppPreferences>>,
@@ -959,8 +969,15 @@ impl AutoKeyApp {
             .then(|| Instant::now() + Duration::from_millis(750));
         Self {
             config,
+            navigation: crate::navigation::Panel::new(
+                output,
+                bound_window.clone(),
+                tasks.clone(),
+                command_tx.clone(),
+                key_capture.clone(),
+            ),
             tasks,
-            workflow_tab: false,
+            page: Page::Automatic,
             workflow_editor: Default::default(),
             monitor_editor: Default::default(),
             control_editor: None,
@@ -1079,18 +1096,19 @@ impl AutoKeyApp {
                         egui::Stroke::new(1.3, CARD_BG),
                     );
                     for (tab, label, running, shortcut) in [
-                        (false, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
-                        (true, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
+                        (Page::Automatic, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
+                        (Page::Navigation, "识图寻路", self.navigation.running(), "当前页按钮"),
+                        (Page::Workflow, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
                     ] {
-                        let selected = self.workflow_tab == tab;
+                        let selected = self.page == tab;
                         let button = egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
                             .fill(if running { ACCENT_BLUE_SOFT } else { egui::Color32::WHITE })
                             .stroke(egui::Stroke::new(if selected { 1.5 } else { 1.0 },
                                 if selected { ACCENT_BLUE } else { BORDER }));
                         if ui.add(button).on_hover_text(format!("{shortcut} 启停；{}", if running { "正在运行" } else { "未运行" })).clicked() {
-                            if !tab { self.workflow_editor.suspend(); }
+                            if tab != Page::Workflow { self.workflow_editor.suspend(); }
                             self.cancel_capture();
-                            self.workflow_tab = tab;
+                            self.page = tab;
                         }
                     }
                     if short {
@@ -1098,10 +1116,10 @@ impl AutoKeyApp {
                         self.settings_strip(ui, true);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let running = if self.workflow_tab { self.workflow_running.load(Ordering::Acquire) }
+                        let running = if self.page == Page::Navigation { self.navigation.running() } else if self.page == Page::Workflow { self.workflow_running.load(Ordering::Acquire) }
                             else { self.is_running.load(Ordering::Acquire) };
                         if ui
-                            .add_enabled_ui(running || !self.workflow_tab || !self.workflow_editor.busy(), |ui| {
+                            .add_enabled_ui(running || self.page != Page::Workflow || !self.workflow_editor.busy(), |ui| {
                                 action_button(ui, running)
                             })
                             .inner
@@ -1110,13 +1128,16 @@ impl AutoKeyApp {
                             )
                             .clicked()
                         {
-                            let _ = self.command_tx.send(if running {
-                                if self.workflow_tab { AppCommand::StopWorkflow } else { AppCommand::StopAutomatic }
-                            } else if self.workflow_tab {
-                                AppCommand::StartWorkflow
+                            if self.page == Page::Navigation {
+                                self.navigation.toggle();
                             } else {
-                                AppCommand::Start
-                            });
+                                let _ = self.command_tx.send(match (self.page, running) {
+                                    (Page::Workflow, true) => AppCommand::StopWorkflow,
+                                    (Page::Workflow, false) => AppCommand::StartWorkflow,
+                                    (_, true) => AppCommand::StopAutomatic,
+                                    (_, false) => AppCommand::Start,
+                                });
+                            }
                         }
                         if ui.add(subtle_button("设置")).on_hover_text("设置控制快捷键").clicked() {
                             self.control_editor = Some(crate::control_keys::ui::Editor::new(&self.preferences.read(), &self.key_capture));
@@ -1147,7 +1168,12 @@ impl AutoKeyApp {
     }
 
     fn settings_strip(&mut self, ui: &mut egui::Ui, short: bool) {
-        if self.workflow_tab {
+        if self.page == Page::Navigation {
+            settings_trigger(ui, SettingsPane::Target);
+            ui.label("共用绑定窗口 · Esc 停止寻路");
+            return;
+        }
+        if self.page == Page::Workflow {
             settings_trigger(ui, SettingsPane::Target);
             ui.label(
                 egui::RichText::new("独立任务库")
@@ -1207,7 +1233,7 @@ impl AutoKeyApp {
 
     fn render_settings(&mut self, ctx: &egui::Context) {
         let height = ctx.screen_rect().height();
-        if height >= 840.0 && !self.workflow_tab {
+        if height >= 840.0 && self.page == Page::Automatic {
             egui::TopBottomPanel::top("full_settings")
                 .frame(
                     egui::Frame::none()
@@ -1261,6 +1287,17 @@ impl AutoKeyApp {
             self.render_settings_popup(ctx);
         }
         self.render_window_selector(ctx);
+    }
+
+    fn render_navigation(&mut self, ctx: &egui::Context) {
+        crate::monitor::ui::suspend_paste();
+        let modal_open = self.control_editor.is_some()
+            || self.show_window_selector
+            || ctx.data(|data| {
+                data.get_temp::<(SettingsPane, egui::Rect)>(settings_popup_id())
+                    .is_some()
+            });
+        self.navigation.show(ctx, modal_open);
     }
 
     fn render_settings_popup(&mut self, ctx: &egui::Context) {
@@ -2026,7 +2063,13 @@ impl AutoKeyApp {
                             egui::Color32::from_rgb(255, 244, 232),
                         );
                     }
-                    let active_profile = if self.workflow_tab {
+                    if self.page == Page::Navigation {
+                        let message = self.navigation.status();
+                        ui.add(egui::Label::new(&message).truncate())
+                            .on_hover_text(message);
+                        return;
+                    }
+                    let active_profile = if self.page == Page::Workflow {
                         self.workflow_profile.read()
                     } else {
                         self.active_profile.read()
@@ -2037,7 +2080,7 @@ impl AutoKeyApp {
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let status = if self.workflow_tab {
+                        let status = if self.page == Page::Workflow {
                             self.workflow_status.read()
                         } else {
                             self.status.read()
@@ -2183,6 +2226,7 @@ impl eframe::App for AutoKeyApp {
                 if !hide {
                     let _ = self.command_tx.send(AppCommand::Stop);
                 }
+                self.navigation.stop();
                 self.close_save = Some((hide, self.profiles.flush()));
                 crate::logging::log_event(
                     "close_save",
@@ -2197,9 +2241,14 @@ impl eframe::App for AutoKeyApp {
 
         self.render_header(ctx);
         self.render_status_bar(ctx);
+        if self.page != Page::Navigation || self.close_save.is_some() {
+            crate::navigation::suspend_paste();
+        }
         if self.close_save.is_none() {
             self.render_settings(ctx);
-            if self.workflow_tab {
+            if self.page == Page::Navigation {
+                self.render_navigation(ctx);
+            } else if self.page == Page::Workflow {
                 crate::monitor::ui::suspend_paste();
                 self.workflow_editor.show(
                     ctx,
@@ -2216,7 +2265,9 @@ impl eframe::App for AutoKeyApp {
             }
         }
         self.render_control_settings(ctx);
-        let repaint_after = if self.close_save.is_some() {
+        let repaint_after = if self.navigation.running() && self.page == Page::Navigation {
+            Duration::from_millis(120)
+        } else if self.close_save.is_some() {
             Duration::from_millis(25)
         } else if self.is_running.load(Ordering::Acquire)
             || self.workflow_running.load(Ordering::Acquire)
@@ -2232,6 +2283,7 @@ impl eframe::App for AutoKeyApp {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_gui(
+    output: Arc<crate::output_gate::OutputGate>,
     tasks: Arc<RwLock<crate::workflow::TaskBook>>,
     config: Arc<RwLock<Config>>,
     preferences: Arc<RwLock<AppPreferences>>,
@@ -2298,6 +2350,7 @@ pub fn run_gui(
                 }
                 crate::workflow::ui::native_message(message);
                 crate::monitor::ui::native_message(message);
+                crate::navigation::native_message(message);
                 releases.message(message);
                 window_messages.handle_message(message)
             });
@@ -2322,6 +2375,7 @@ pub fn run_gui(
             setup_visuals(&cc.egui_ctx);
             install_chinese_font_fallback(&cc.egui_ctx);
             let app = AutoKeyApp::new(
+                output,
                 tasks,
                 config,
                 preferences,

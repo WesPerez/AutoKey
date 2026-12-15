@@ -128,6 +128,7 @@ impl AutomationEngine {
                 })
                 .context("无法启动自动按键线程")?
         };
+        let navigation_gate = output.clone();
         let workflow_worker = {
             let running = workflow_running.clone();
             let status = workflow_status.clone();
@@ -201,12 +202,16 @@ impl AutomationEngine {
                         | AppCommand::ToggleTask(_)
                         | AppCommand::StopTask(_)
                         | AppCommand::RunTaskOnce(_)
+                        | AppCommand::RunNavigationTask(..)
                         | AppCommand::RunWorkflowStep(..)
                         | AppCommand::StopWorkflow
                         | AppCommand::ToggleWorkflow => {
                             let _ = workers.workflow_tx.send(command);
                         }
                         AppCommand::Stop | AppCommand::BindingChanged | AppCommand::Exit => {
+                            if command != AppCommand::BindingChanged {
+                                navigation_gate.cancel_navigation();
+                            }
                             let _ = workers.automatic_tx.send(command);
                             let _ = workers.workflow_tx.send(command);
                         }
@@ -303,6 +308,7 @@ fn run_workflow_engine(
             | AppCommand::StartTaskShortcut(..)
             | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::RunTaskOnce(_)
+            | AppCommand::RunNavigationTask(..)
             | AppCommand::RunWorkflowStep(..) => command,
             _ => continue,
         };
@@ -351,6 +357,7 @@ fn run_engine(
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
             | AppCommand::RunTaskOnce(_)
+            | AppCommand::RunNavigationTask(..)
             | AppCommand::ToggleTask(_)
             | AppCommand::StopTask(_)
             | AppCommand::ToggleWorkflow
@@ -516,6 +523,14 @@ enum RunFailure {
     Key { index: usize, error: anyhow::Error },
 }
 
+fn key_duration(vk: u16, duration: Duration) -> Duration {
+    if crate::direction::arrow(vk) {
+        duration.max(Duration::from_millis(55))
+    } else {
+        duration
+    }
+}
+
 trait PressTarget {
     fn still_current(&self) -> bool;
     fn up(&self, vk: u16) -> Result<()>;
@@ -609,6 +624,9 @@ impl PressTarget for RunBinding {
     }
 
     fn combo_up(&self, vk: u16) -> Result<()> {
+        if self.receiver.system_up(vk)? {
+            return Ok(());
+        }
         // A passed-through physical Down already owns the next Up in this
         // control. Posting an automatic Up here would break that hold. Combo
         // triggers are swallowed and never have a confirmed single-key watch.
@@ -1038,7 +1056,7 @@ fn run_scheduled_events<T: PressTarget>(
                         }
                     } else {
                         slot.phase = Phase::Held {
-                            release_due: Instant::now() + press_duration(),
+                            release_due: Instant::now() + key_duration(vk, press_duration()),
                             interval_start,
                         };
                     }
@@ -1087,7 +1105,7 @@ fn run_scheduled_events<T: PressTarget>(
                 if let Some(at) = last_down {
                     cycle_pressed |= !independent;
                     slot.phase = Phase::Held {
-                        release_due: at + press_duration(),
+                        release_due: at + key_duration(vk, press_duration()),
                         interval_start,
                     };
                 } else {
@@ -1177,6 +1195,7 @@ fn queued_control(commands: &Receiver<AppCommand>, target: &impl PressTarget) ->
                 | AppCommand::StartTaskShortcut(..)
                 | AppCommand::StartAutomaticShortcut(_)
                 | AppCommand::RunTaskOnce(_)
+                | AppCommand::RunNavigationTask(..)
                 | AppCommand::ToggleTask(_)
                 | AppCommand::StopTask(_)
                 | AppCommand::StopWorkflow
@@ -1217,6 +1236,7 @@ fn wait_for_control(
             | AppCommand::StartTaskShortcut(..)
             | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::RunTaskOnce(_)
+            | AppCommand::RunNavigationTask(..)
             | AppCommand::ToggleTask(_)
             | AppCommand::StopTask(_)
             | AppCommand::StopWorkflow
@@ -1408,6 +1428,93 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "isolated direction observer, no system input"]
+    fn foreground_arrow_slots_use_system_route_and_ordinary_keys_stay_messages() {
+        use crate::{direction, input::tests::HiddenWindow};
+        thread_local! {
+            static SEEN: std::cell::RefCell<Vec<(u16, bool, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn trace(k: u16, up: bool, _: bool) -> Result<()> {
+            SEEN.with_borrow_mut(|events| events.push((k, up, Instant::now())));
+            Ok(())
+        }
+        let root = HiddenWindow::create(Default::default());
+        let child = HiddenWindow::create(root.0);
+        let binding = Arc::new(window::WindowBinding::for_hidden_window(root.0, child.0));
+        let snapshot = binding.snapshot().unwrap();
+        let target = RunBinding {
+            receiver: input::AutomaticReceiver::for_run(snapshot.target()),
+            snapshot,
+            binding,
+            output: Arc::default(),
+        };
+        let (_commands, rx) = channel();
+        direction::OBSERVER.with_borrow_mut(|o| *o = Some(trace));
+        for independent_loop in [false, true] {
+            let config = Config {
+                independent_loop,
+                max_loops: 1,
+                global_random_delay: 0,
+                ..Default::default()
+            };
+            let keys = test_keys(&[65, 37, 67, 38, 90, 39, 40, 40], 20);
+            let outcome = run_schedule(
+                &rx,
+                &config,
+                &keys,
+                &RwLock::new(vec![false; KEY_SLOT_COUNT]),
+                &target,
+                || Duration::from_millis(12),
+            );
+            assert!(outcome.failure.is_none(), "{outcome:?}");
+            assert_eq!(outcome.control, Control::Continue);
+            let events = SEEN.with_borrow_mut(std::mem::take);
+            assert_eq!(events.len(), 10);
+            let mut down = HashMap::new();
+            let mut sequence = Vec::new();
+            for (k, up, t) in events {
+                if up {
+                    let start = down.remove(&k).unwrap();
+                    assert!(t.duration_since(start) >= Duration::from_millis(55));
+                } else {
+                    sequence.push(k);
+                    assert!(down.insert(k, t).is_none());
+                }
+            }
+            assert!(down.is_empty());
+            assert_eq!(sequence, [37, 38, 39, 40, 40]);
+            assert!(!direction::unreleased());
+            let mut normal = Vec::new();
+            while let Some(msg) = child.key_message() {
+                normal.push((msg.wParam.0 as u16, msg.message));
+            }
+            normal.sort_unstable();
+            assert_eq!(
+                normal,
+                [
+                    (65, 256),
+                    (65, 257),
+                    (67, 256),
+                    (67, 257),
+                    (90, 256),
+                    (90, 257)
+                ]
+            );
+            assert!(root.key_message().is_none());
+        }
+        assert_eq!(
+            key_duration(65, Duration::from_millis(12)),
+            Duration::from_millis(12)
+        );
+        assert_eq!(
+            key_duration(37, Duration::from_millis(72)),
+            Duration::from_millis(72)
+        );
+        direction::OBSERVER.with_borrow_mut(|o| *o = None);
+        crate::logging::flush_navigation();
     }
 
     #[test]

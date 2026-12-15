@@ -72,6 +72,7 @@ impl SessionLog {
         Self
     }
     pub fn finish(self) {
+        flush_navigation();
         flush_summaries();
         if let Err(e) = fs::remove_file(directory().join("active-session.txt")) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -101,7 +102,82 @@ pub fn log_startup(started_by_autostart: bool) {
         .map(|a| a.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ");
-    log_event("startup",&format!("schema=1 version={} commit={} build_epoch={} autostart={} exe={} args={} log={} retention_hours=24 max_bytes={} details_per_10s=20 errors_per_10s=5 per_press_logging=false",env!("CARGO_PKG_VERSION"),env!("AUTOKEY_BUILD_GIT_HASH"),env!("AUTOKEY_BUILD_EPOCH"),started_by_autostart,executable,arguments,directory().join(LOG_FILE).display(),LOG_FILE_LIMIT));
+    log_event("startup",&format!("schema=1 version={} commit={} build_epoch={} autostart={} exe={} args={} log={} retention_hours=24 max_bytes={} details_per_10s=20 errors_per_10s=5 ordinary_per_press_logging=false direction_details=limited",env!("CARGO_PKG_VERSION"),env!("AUTOKEY_BUILD_GIT_HASH"),env!("AUTOKEY_BUILD_EPOCH"),started_by_autostart,executable,arguments,directory().join(LOG_FILE).display(),LOG_FILE_LIMIT));
+}
+// Navigation, press and release diagnostics must never block movement on
+// disk I/O. Keep the original timestamps and workflow context at enqueue time.
+// Other sources retain their original synchronous durability and rate limits.
+struct InputEvent {
+    source: &'static str,
+    message: String,
+    task: Option<(u64, usize)>,
+    instant: Instant,
+    epoch: u64,
+}
+enum Entry {
+    Event(InputEvent),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+static INPUT_LOG: OnceLock<Option<std::sync::mpsc::SyncSender<Entry>>> = OnceLock::new();
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn navigation(source: &'static str, message: &str) {
+    use std::sync::{atomic::Ordering, mpsc::sync_channel};
+    let tx = INPUT_LOG.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Entry>(384);
+        std::thread::Builder::new()
+            .name("input-diagnostics".into())
+            .spawn(move || {
+                while let Ok(entry) = rx.recv() {
+                    let missed = DROPPED.swap(0, Ordering::Relaxed);
+                    if missed > 0 {
+                        log_event("nav_diagnostics", &format!("queue_full dropped={missed}"));
+                    }
+                    match entry {
+                        Entry::Event(e) => {
+                            let mut state = LOGGER
+                                .get_or_init(|| Mutex::new(Logger::default()))
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let _ = state.record(
+                                &directory(),
+                                false,
+                                e.source,
+                                &e.message,
+                                e.task,
+                                e.instant,
+                                e.epoch,
+                            );
+                        }
+                        Entry::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let Some(tx) = tx else {
+        return;
+    };
+    let event = InputEvent {
+        source,
+        message: message.to_owned(),
+        task: current_task_step(),
+        instant: Instant::now(),
+        epoch: unix_ms(),
+    };
+    if tx.try_send(Entry::Event(event)).is_err() {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+pub(crate) fn flush_navigation() {
+    if let Some(Some(tx)) = INPUT_LOG.get() {
+        let (reply, rx) = std::sync::mpsc::channel();
+        if tx.send(Entry::Flush(reply)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
 }
 pub fn log_event(source: &str, message: &str) {
     write_log(false, source, message);
@@ -192,6 +268,21 @@ impl Logger {
         // intentionally exercises 22 switches in a burst.
         let burst = if error {
             5
+        } else if matches!(
+            key.source.as_str(),
+            "nav_step"
+                | "nav_key"
+                | "nav_frame"
+                | "nav_arrows"
+                | "nav_plan"
+                | "nav_status"
+                | "nav_motion"
+                | "nav_samples"
+                | "nav_sequence"
+                | "direction"
+                | "direction_message"
+        ) {
+            160
         } else if key.source == "profile_switch" {
             64
         } else {

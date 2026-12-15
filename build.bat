@@ -24,6 +24,14 @@ echo Checking monitor counts across restarts without competing workflows...
 cargo test --locked -p AutoKeyRust monitor::tests::monitor_start_stop_and_restart_keep_accumulated_counts -- --ignored --exact
 if errorlevel 1 exit /b 1
 
+echo Checking foreground arrow slots and ordinary keys with an isolated receiver...
+cargo test --locked -p AutoKeyRust engine::tests::foreground_arrow_slots_use_system_route_and_ordinary_keys_stay_messages -- --ignored --exact
+if errorlevel 1 exit /b 1
+
+echo Checking navigation recovery with simulated pixels and keys...
+cargo test --locked -p AutoKeyRust navigation::tests::controller_recovers_from_false_rope_and_releases_on_loss -- --ignored --exact
+if errorlevel 1 exit /b 1
+
 echo Building release executable...
 cargo build --locked --release
 if errorlevel 1 exit /b 1

@@ -218,6 +218,17 @@ fn run_with_executor(
     let mut exit = false;
     loop {
         while let Some(command) = pending.pop_front() {
+            let mut follow = None;
+            if let AppCommand::RunNavigationTask(id, run) = command {
+                let Some(request) = crate::navigation::Continuation::take(output, id, run) else {
+                    continue;
+                };
+                if let Err(error) = request.check(output, binding, &snapshot) {
+                    request.finish(Err(error.to_string()));
+                    continue;
+                }
+                follow = Some(request);
+            }
             let command = if let AppCommand::ToggleTask(id) = command {
                 if queue.tasks.iter().any(|t| t.id == id) {
                     AppCommand::StopTask(id)
@@ -250,16 +261,25 @@ fn run_with_executor(
                 AppCommand::StartWorkflow
                 | AppCommand::StartTask(_)
                 | AppCommand::RunTaskOnce(_)
+                | AppCommand::RunNavigationTask(..)
                 | AppCommand::RunWorkflowStep(..) => {
                     let book = {
                         let _edit = edit_gate.lock();
                         tasks.read().clone()
                     };
+                    if let Some(request) = follow.take() {
+                        if !book.tasks.contains(&request.task) {
+                            request.finish(Err("所选任务已修改或删除，请重新确认".into()));
+                            continue;
+                        }
+                        follow = Some(request);
+                    }
                     for mut task in book.tasks {
                         let selected = match command {
                             AppCommand::StartWorkflow => task.enabled,
                             AppCommand::StartTask(id)
                             | AppCommand::RunTaskOnce(id)
+                            | AppCommand::RunNavigationTask(id, _)
                             | AppCommand::RunWorkflowStep(id, _) => task.id == id,
                             _ => false,
                         };
@@ -285,10 +305,15 @@ fn run_with_executor(
                         let name = task.name.clone();
                         let once = matches!(
                             command,
-                            AppCommand::RunTaskOnce(_) | AppCommand::RunWorkflowStep(..)
+                            AppCommand::RunTaskOnce(_)
+                                | AppCommand::RunNavigationTask(..)
+                                | AppCommand::RunWorkflowStep(..)
                         );
                         match queue.add(task, once) {
                             Ok(true) => {
+                                if let Some(request) = follow.take() {
+                                    queue.tasks.last_mut().unwrap().round.follow = Some(request);
+                                }
                                 let mut views = RUNTIME.write();
                                 let view = views.entry(id).or_default();
                                 *view = TaskStatus::default();
@@ -312,8 +337,15 @@ fn run_with_executor(
                                     ),
                                 );
                             }
-                            Ok(false) => {}
+                            Ok(false) => {
+                                if let Some(request) = follow.take() {
+                                    request.finish(Err("所选任务已在运行，未重复启动".into()));
+                                }
+                            }
                             Err(e) => {
+                                if let Some(request) = follow.take() {
+                                    request.finish(Err(e.to_string()));
+                                }
                                 RUNTIME.write().insert(
                                     id,
                                     TaskStatus {
@@ -347,7 +379,28 @@ fn run_with_executor(
             *status.write() = "绑定改变，所有编排任务已停止".into();
             break;
         }
-        let index = queue.next().unwrap();
+        // Include parked image waits and the optional start delay in cancellation.
+        queue.tasks.retain_mut(|scheduled| {
+            if let Some(request) = &scheduled.round.follow {
+                if let Err(error) = request.check(output, binding, &snapshot) {
+                    if let Some(view) = RUNTIME.write().get_mut(&scheduled.id) {
+                        view.active = false;
+                        view.deadline = None;
+                        view.next_due = None;
+                        view.message = error.to_string();
+                    }
+                    scheduled
+                        .round
+                        .follow
+                        .take()
+                        .unwrap()
+                        .finish(Err(error.to_string()));
+                    return false;
+                }
+            }
+            true
+        });
+        let Some(index) = queue.next() else { break };
         let now = Instant::now();
         if queue.tasks[index].due > now {
             match commands
@@ -405,6 +458,7 @@ fn run_with_executor(
             }
         }
         let name = task.name.clone();
+        let continuation = task.round.follow.take();
         // A repeated click on the running task's start button must not enqueue
         // another run after this one-shot task has just completed.
         let mut pending_commands = Vec::new();
@@ -489,6 +543,14 @@ fn run_with_executor(
                 view.next_due = queue.tasks.iter().find(|t| t.id == id).map(|t| t.due);
                 view.message = message;
             }
+        }
+        if let Some(request) = continuation {
+            let result = if cancelled {
+                Err("任务已取消".into())
+            } else {
+                outcome.result.map(|_| ())
+            };
+            request.finish(result);
         }
         pending.extend(pending_commands);
         if outcome.exit {

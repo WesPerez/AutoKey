@@ -24,9 +24,12 @@ pub(crate) fn passed_input(vk: u16, down: bool) {
     }
 }
 pub(crate) fn passed_input_is_held(vk: u16) -> bool {
+    passed_input_stamp(vk) & 1 != 0
+}
+pub(crate) fn passed_input_stamp(vk: u16) -> u64 {
     PASSED_INPUT
         .get(usize::from(vk))
-        .is_some_and(|stamp| stamp.load(Ordering::Acquire) & 1 != 0)
+        .map_or(0, |stamp| stamp.load(Ordering::Acquire))
 }
 
 struct Pending {
@@ -73,6 +76,13 @@ struct Broker {
 }
 
 static BROKER: OnceLock<Arc<Broker>> = OnceLock::new();
+
+pub(crate) fn wake() {
+    if let Some(broker) = BROKER.get() {
+        let _guard = broker.state.lock();
+        broker.wake.notify_one();
+    }
+}
 
 pub struct Session {
     broker: Arc<Broker>,
@@ -126,12 +136,26 @@ pub(crate) fn post(
     message: u32,
     flags: isize,
 ) -> Result<()> {
-    if let Some(broker) = BROKER.get() {
+    let result = if let Some(broker) = BROKER.get() {
         broker.post(bound, recipient, vk, message, flags)
     } else {
         // Unit tests without a process service still use the ordinary native path.
         post_native(recipient, vk, message, flags)
+    };
+    if crate::direction::arrow(vk) && (flags & (1 << 30) == 0 || message == WM_KEYUP) {
+        crate::logging::navigation(
+            "direction_message",
+            &format!(
+                "root={:x} recipient={:x} vk={vk} route=message up={} queued={} error={:?}",
+                bound.hwnd(),
+                recipient.hwnd.0 as isize,
+                message == WM_KEYUP,
+                result.is_ok(),
+                result.as_ref().err()
+            ),
+        );
     }
+    result
 }
 
 impl Broker {
@@ -218,11 +242,19 @@ impl Broker {
 
     fn run(&self) {
         loop {
+            let shutdown = self.state.lock().stopping.is_some();
+            crate::direction::sweep(shutdown);
             for error in self.retry(Instant::now()) {
                 crate::logging::log_error("key_release_recovery", &error);
             }
             let mut state = self.state.lock();
-            if state.stopping.is_some() && state.pending.is_empty() {
+            if state.stopping.is_some_and(|until| {
+                state.pending.is_empty()
+                    && (!crate::direction::unreleased() || Instant::now() >= until)
+            }) {
+                if crate::direction::unreleased() {
+                    crate::logging::log_error("direction_release", &"退出时仍有按键释放失败");
+                }
                 break;
             }
             let next = state
@@ -230,6 +262,9 @@ impl Broker {
                 .iter()
                 .map(|p| p.next)
                 .chain(state.stopping)
+                .chain(
+                    crate::direction::pending().then(|| Instant::now() + Duration::from_millis(16)),
+                )
                 .min();
             if let Some(at) = next {
                 self.wake

@@ -17,9 +17,19 @@ fn fixture() -> AutoKeyApp {
         key.rapid_fire = index % 2 == 0;
     }
 
+    let tasks = Arc::new(RwLock::new(Default::default()));
+    let key_capture = WindowKeyCapture::default();
+    let command_tx = std::sync::mpsc::channel().0;
     AutoKeyApp {
-        tasks: Arc::new(RwLock::new(Default::default())),
-        workflow_tab: false,
+        tasks: tasks.clone(),
+        page: Page::Automatic,
+        navigation: crate::navigation::Panel::new(
+            Default::default(),
+            Default::default(),
+            tasks,
+            command_tx.clone(),
+            key_capture.clone(),
+        ),
         workflow_editor: Default::default(),
         monitor_editor: Default::default(),
         control_editor: None,
@@ -28,7 +38,7 @@ fn fixture() -> AutoKeyApp {
             selected_config: PROFILE.to_owned(),
             ..AppPreferences::default()
         })),
-        command_tx: std::sync::mpsc::channel().0,
+        command_tx,
         is_running: Arc::new(AtomicBool::new(false)),
         key_running: Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
         active_profile: Arc::new(RwLock::new(None)),
@@ -44,7 +54,7 @@ fn fixture() -> AutoKeyApp {
         profile_name_edit: String::new(),
         show_window_selector: false,
         available_windows: Vec::new(),
-        key_capture: WindowKeyCapture::default(),
+        key_capture,
         combo_edit: None,
         close_save: None,
         close_confirmed: false,
@@ -146,7 +156,9 @@ impl Layout {
             self.app.render_header(ctx);
             self.app.render_status_bar(ctx);
             self.app.render_settings(ctx);
-            if self.app.workflow_tab {
+            if self.app.page == Page::Navigation {
+                self.app.render_navigation(ctx);
+            } else if self.app.page == Page::Workflow {
                 self.app.workflow_editor.show(
                     ctx,
                     &mut self.app.tasks.write(),
@@ -486,7 +498,7 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
     let mut layout = Layout::new(vec2(1000.0, 760.0), 1.25);
     let (tx, rx) = std::sync::mpsc::channel();
     layout.app.command_tx = tx;
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     assert!(
         layout.app.tasks.read().tasks.is_empty(),
@@ -530,7 +542,7 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
 #[test]
 fn workflow_image_dialog_pastes_original_pixels_only_after_confirmation() {
     let mut layout = Layout::new(vec2(1000.0, 900.0), 1.0);
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     add_keyboard_step(&mut layout, "ABCDEFG");
     workflow_click(&mut layout, "＋ 添加步骤");
@@ -589,7 +601,7 @@ fn workflow_wait_image_editor_shortcut_and_regular_step_fit() {
         let mut layout = Layout::new(size, scale);
         let (tx, rx) = std::sync::mpsc::channel();
         layout.app.command_tx = tx;
-        layout.app.workflow_tab = true;
+        layout.app.page = Page::Workflow;
         workflow_click(&mut layout, "＋ 识图循环");
         workflow_click(&mut layout, "取消");
         assert!(!layout.app.workflow_editor.busy());
@@ -665,7 +677,7 @@ fn workflow_wait_image_editor_shortcut_and_regular_step_fit() {
 fn workflow_key_duration_and_release_modes_survive_the_dialog() {
     use crate::workflow::{Action, KeyMode};
     let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     for mode in [KeyMode::Tap, KeyMode::Hold, KeyMode::Down, KeyMode::Up] {
         workflow_click(&mut layout, "＋ 添加步骤");
@@ -756,7 +768,7 @@ fn workflow_drafts_survive_tab_switches_and_allow_starting_automatic_keys() {
     let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
     let (tx, rx) = std::sync::mpsc::channel();
     layout.app.command_tx = tx;
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     add_keyboard_step(&mut layout, "ABC");
     workflow_click(&mut layout, "＋ 添加步骤");
@@ -765,7 +777,7 @@ fn workflow_drafts_survive_tab_switches_and_allow_starting_automatic_keys() {
     layout.stable_frame();
 
     workflow_click(&mut layout, "自动按键");
-    assert!(!layout.app.workflow_tab);
+    assert!(layout.app.page == Page::Automatic);
     assert!(layout.app.workflow_editor.busy(), "draft remains pending");
     workflow_click(&mut layout, "启动");
     assert_eq!(rx.try_recv().unwrap(), AppCommand::Start);
@@ -832,7 +844,7 @@ fn workflow_mouse_and_image_dialogs_share_click_options() {
             .any(|text| text.contents == "250 毫秒"));
     }
     let mut layout = Layout::new(vec2(1000.0, 900.0), 1.0);
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     workflow_click(&mut layout, "＋ 添加步骤");
     workflow_click(&mut layout, "鼠标事件\n点击坐标或移动到指定位置");
@@ -880,7 +892,7 @@ fn workflow_mouse_and_image_dialogs_share_click_options() {
 fn compact_click_options_fit_and_preview_without_desktop() {
     let size = vec2(880.0, 470.0);
     let mut layout = Layout::new(size, 1.0);
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     for (kind, file) in [
         (
@@ -929,6 +941,133 @@ fn shared_chinese_font_keeps_glyphs_when_dpi_changes() {
 }
 
 #[test]
+fn navigation_tab_in_memory() {
+    for size in [vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), vec2(950., 620.)] {
+        let mut l = Layout::new(size, 1.);
+        let frame = l.stable_frame();
+        let tab = painted_text(&frame)
+            .into_iter()
+            .find(|t| t.contents == "识图寻路")
+            .unwrap()
+            .rect
+            .center();
+        l.click(tab);
+        assert!(l.app.page == Page::Navigation);
+        let empty = l.stable_frame();
+        let texts = painted_text(&empty);
+        assert!(texts.iter().any(|t| t.contents == "未设置"));
+        assert!(texts.iter().any(|t| t.contents == "C键"));
+        save_layout_png(&l, empty, &format!("navigation-default-{}.png", size.x));
+        if let Some(file) = std::env::var_os("NAV_SECOND") {
+            l.app
+                .navigation
+                .fixture(image::open(file).unwrap().into_rgba8());
+        }
+        if let Some(file) = std::env::var_os("ARROW_1") {
+            l.app
+                .navigation
+                .prompt_fixture(image::open(file).unwrap().into_rgba8());
+        }
+        let frame = l.stable_frame();
+        for name in [
+            "预览识别",
+            "跳跃键",
+            "采集键",
+            "预览方向",
+            "粘贴样图",
+            "后续任务",
+            "保存设置",
+        ] {
+            assert!(
+                painted_text(&frame)
+                    .iter()
+                    .any(|t| t.contents == name && t.rect.max.y < size.y - 20.),
+                "missing or clipped {name}"
+            );
+        }
+        if std::env::var_os("ARROW_1").is_some() {
+            assert!(painted_text(&frame)
+                .iter()
+                .any(|t| t.contents == "→  ↑  ↑  →"));
+        }
+        save_layout_png(&l, frame, &format!("navigation-{}.png", size.x));
+    }
+}
+
+#[test]
+#[ignore = "sample preview and optional task selection using supplied PNGs, no clipboard or desktop"]
+fn navigation_samples_and_task_in_memory() {
+    let mut l = Layout::new(vec2(950., 660.), 1.);
+    l.app.page = Page::Navigation;
+    let paths = ["MAP_3", "MAP_7", "ARROW_9", "ARROW_10", "ARROW_11"]
+        .map(|n| std::env::var_os(n).unwrap().into());
+    l.app.navigation.samples(paths.into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while l.app.navigation.running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = l.stable_frame();
+    let texts = painted_text(&output);
+    assert!(texts.iter().any(|t| t.contents.contains("等待紫点")));
+    assert!(texts.iter().any(|t| t.contents.contains("样图 01")));
+    let map = texts
+        .iter()
+        .filter(|t| t.contents == "地图")
+        .nth(1)
+        .unwrap();
+    l.click(map.rect.center());
+    let output = l.stable_frame();
+    let texts = painted_text(&output);
+    for term in [
+        "样图 02",
+        "→  ←  ←  ↓",
+        "←  →  ↑  ←",
+        "→  ←  ↓  →",
+        "已找到路线",
+    ] {
+        assert!(
+            texts.iter().any(|t| t.contents.contains(term)),
+            "missing {term}"
+        );
+    }
+    save_layout_png(&l, output, "navigation-samples.png");
+    let mut task = crate::workflow::Task {
+        name: "采集完成后".into(),
+        ..Default::default()
+    };
+    task.steps
+        .push(crate::workflow::Step::new(crate::workflow::Action::Keys {
+            text: false,
+            value: "K".into(),
+            interval_ms: 0,
+        }));
+    l.app.tasks.write().tasks.push(task);
+    l.app.navigation.prompt_fixture(
+        image::open(std::env::var_os("ARROW_10").unwrap())
+            .unwrap()
+            .into_rgba8(),
+    );
+    workflow_click(&mut l, "无 · 方向输入后结束");
+    workflow_click(&mut l, "采集完成后 · 1 步");
+    workflow_click(&mut l, "任务编排");
+    workflow_click(&mut l, "识图寻路");
+    let output = l.stable_frame();
+    assert!(painted_text(&output)
+        .iter()
+        .any(|t| t.contents == "采集完成后 · 1 步"));
+    l.app.tasks.write().tasks.clear();
+    let output = l.stable_frame();
+    assert!(painted_text(&output)
+        .iter()
+        .any(|t| t.contents.contains("原后续任务已删除")));
+    workflow_click(&mut l, "恢复默认");
+    assert!(!l.app.navigation.running());
+    let output = l.stable_frame();
+    assert!(painted_text(&output).iter().any(|t| t.contents == "未设置"));
+}
+
+#[test]
 fn header_has_one_button_with_the_current_run_action() {
     let defaults = AppPreferences::default();
     for size in [
@@ -949,7 +1088,11 @@ fn header_has_one_button_with_the_current_run_action() {
             (false, true, true),
             (true, true, true),
         ] {
-            layout.app.workflow_tab = selected_workflow;
+            layout.app.page = if selected_workflow {
+                Page::Workflow
+            } else {
+                Page::Automatic
+            };
             layout.app.is_running.store(automatic, Ordering::Release);
             layout
                 .app
@@ -1281,7 +1424,7 @@ fn workflow_preview_and_compact_dialogs_fit_without_desktop() {
         vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
     ] {
         let mut layout = Layout::new(size, 1.0);
-        layout.app.workflow_tab = true;
+        layout.app.page = Page::Workflow;
         layout.app.tasks.write().tasks = (0..10)
             .map(|i| Task {
                 name: format!("示例任务 {}", i + 1),
@@ -1322,7 +1465,7 @@ fn workflow_preview_and_compact_dialogs_fit_without_desktop() {
 #[test]
 fn switching_automatic_profile_preserves_task_draft_and_library() {
     let mut layout = Layout::new(vec2(1000.0, 760.0), 1.0);
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     workflow_click(&mut layout, "＋ 新建任务");
     layout.app.profile_revision = u64::MAX;
     layout.app.preferences.write().selected_config = "第二套".into();
@@ -1694,8 +1837,8 @@ fn monitor_grid_has_fixed_four_columns_editable_order_and_unshifted_icon() {
     workflow_click(&mut layout, "×");
     layout.stable_frame();
     workflow_click(&mut layout, "#1");
-    layout.app.workflow_tab = true;
+    layout.app.page = Page::Workflow;
     layout.stable_frame();
-    layout.app.workflow_tab = false;
+    layout.app.page = Page::Automatic;
     layout.stable_frame();
 }

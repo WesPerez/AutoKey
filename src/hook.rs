@@ -28,6 +28,11 @@ const VK_SPACE: u16 = 0x20;
 #[cfg(test)]
 const VK_Z: u16 = 0x5A;
 
+// Remember brief Esc taps between navigation observations without swallowing them.
+static ESCAPE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn escape_epoch() -> u64 {
+    ESCAPE_EPOCH.load(Ordering::Acquire)
+}
 static KEYBOARD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static INPUT_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -793,9 +798,18 @@ fn with_hook_state<T>(action: impl FnOnce(&mut HookState) -> T) -> Option<T> {
     })
 }
 
+fn own_direction_input(event: &KBDLLHOOKSTRUCT) -> bool {
+    event.dwExtraInfo == crate::direction::TAG && event.flags.0 & LLKHF_INJECTED.0 != 0
+}
 unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if code >= 0 && l_param.0 != 0 {
         let event = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+        if event.vkCode == 27 && matches!(w_param.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            ESCAPE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        if own_direction_input(event) {
+            return CallNextHookEx(None, code, w_param, l_param);
+        }
         if matches!(
             w_param.0 as u32,
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
@@ -1486,6 +1500,17 @@ mod tests {
             time: 0,
             dwExtraInfo: 0,
         }
+    }
+
+    #[test]
+    fn bypass_only_tagged_generated_input() {
+        let mut k = keyboard_event(38, 72, true);
+        k.dwExtraInfo = crate::direction::TAG;
+        assert!(!own_direction_input(&k));
+        k.flags |= LLKHF_INJECTED;
+        assert!(own_direction_input(&k));
+        k.dwExtraInfo = 0;
+        assert!(!own_direction_input(&k));
     }
 
     #[test]

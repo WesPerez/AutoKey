@@ -17,25 +17,41 @@ struct State {
     chord_reserved: [bool; 256],
 }
 
-pub struct OutputGate(Mutex<State>);
+pub struct OutputGate {
+    state: Mutex<State>,
+    navigation_epoch: std::sync::atomic::AtomicU64,
+    // At most one same-window continuation may wait for the workflow worker.
+    pub(crate) continuation: Mutex<Option<crate::navigation::Continuation>>,
+}
 
 impl Default for OutputGate {
     fn default() -> Self {
-        Self(Mutex::new(State {
-            workflow: false,
-            workflow_waiters: 0,
-            automatic_holds: [0; 256],
-            sustained: [false; 256],
-            manual_hold: [false; 256],
-            manual_combo_intent: [0; 256],
-            chord_reserved: [false; 256],
-        }))
+        Self {
+            state: Mutex::new(State {
+                workflow: false,
+                workflow_waiters: 0,
+                automatic_holds: [0; 256],
+                sustained: [false; 256],
+                manual_hold: [false; 256],
+                manual_combo_intent: [0; 256],
+                chord_reserved: [false; 256],
+            }),
+            navigation_epoch: Default::default(),
+            continuation: Default::default(),
+        }
     }
 }
 
 impl OutputGate {
+    pub(crate) fn cancel_navigation(&self) {
+        self.navigation_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub(crate) fn navigation_epoch(&self) -> u64 {
+        self.navigation_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn request_workflow(self: &std::sync::Arc<Self>) -> WorkflowRequest {
-        self.0.lock().workflow_waiters += 1;
+        self.state.lock().workflow_waiters += 1;
         WorkflowRequest {
             gate: self.clone(),
             waiting: true,
@@ -43,13 +59,13 @@ impl OutputGate {
     }
 
     pub(crate) fn automatic_paused(&self) -> bool {
-        let state = self.0.lock();
+        let state = self.state.lock();
         state.workflow || state.workflow_waiters != 0
     }
 
     #[cfg(test)]
     pub(crate) fn begin_workflow(self: &std::sync::Arc<Self>) -> Result<WorkflowLease> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         anyhow::ensure!(
             !state.workflow
                 && !state.automatic_holds.iter().any(|v| *v != 0)
@@ -64,7 +80,7 @@ impl OutputGate {
     }
 
     pub(crate) fn reserve_chord(&self, members: &[u16], manual: bool) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if state.workflow || (!manual && state.workflow_waiters != 0) {
             return false;
         }
@@ -91,7 +107,7 @@ impl OutputGate {
         required: &[u16],
         main: Option<u16>,
     ) -> Option<Vec<u16>> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if state.workflow || state.workflow_waiters != 0 {
             return None;
         }
@@ -118,7 +134,7 @@ impl OutputGate {
     }
 
     pub(crate) fn has_manual_input(&self, members: &[u16]) -> bool {
-        let state = self.0.lock();
+        let state = self.state.lock();
         members.iter().any(|&vk| {
             let i = usize::from(vk);
             state.manual_hold[i] || state.manual_combo_intent[i] != 0
@@ -131,7 +147,7 @@ impl OutputGate {
     }
 
     pub(crate) fn manual_hold_intent(&self, members: impl Iterator<Item = u16>, active: bool) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         for vk in members {
             let count = &mut state.manual_combo_intent[usize::from(vk)];
             if active {
@@ -143,13 +159,13 @@ impl OutputGate {
     }
 
     pub(crate) fn free_chord(&self, members: &[u16]) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         for &vk in members {
             state.chord_reserved[usize::from(vk)] = false;
         }
     }
     pub fn manual(&self, vk: u16, active: bool) {
-        self.0.lock().manual_hold[usize::from(vk)] = active;
+        self.state.lock().manual_hold[usize::from(vk)] = active;
     }
 
     pub fn auto_down(&self, vk: u16, send: impl FnOnce() -> Result<()>) -> Result<bool> {
@@ -185,7 +201,7 @@ impl OutputGate {
         sustained: bool,
         send: impl FnOnce(bool) -> Result<bool>,
     ) -> Result<bool> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let i = usize::from(vk);
         if state.workflow
             || state.workflow_waiters != 0
@@ -218,7 +234,7 @@ impl OutputGate {
         sustained: bool,
         mut send: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let i = usize::from(vk);
         if state.automatic_holds[i] == 0 {
             return Ok(());
@@ -236,7 +252,7 @@ impl OutputGate {
 
     // A repeated keydown extends the user's physical hold. It never owns a key-up.
     pub fn repeat(&self, vk: u16, send: impl FnOnce() -> Result<bool>) -> Result<bool> {
-        let state = self.0.lock();
+        let state = self.state.lock();
         let i = usize::from(vk);
         if state.workflow
             || !state.manual_hold[i]
@@ -255,7 +271,7 @@ pub(crate) struct WorkflowRequest {
 }
 impl WorkflowRequest {
     pub(crate) fn try_begin(&mut self) -> Option<WorkflowLease> {
-        let mut state = self.gate.0.lock();
+        let mut state = self.gate.state.lock();
         if !self.waiting
             || state.workflow
             || state.automatic_holds.iter().any(|v| *v != 0)
@@ -275,7 +291,7 @@ impl WorkflowRequest {
 impl Drop for WorkflowRequest {
     fn drop(&mut self) {
         if self.waiting {
-            self.gate.0.lock().workflow_waiters -= 1;
+            self.gate.state.lock().workflow_waiters -= 1;
         }
     }
 }
@@ -283,7 +299,7 @@ impl Drop for WorkflowRequest {
 pub(crate) struct WorkflowLease(std::sync::Arc<OutputGate>);
 impl Drop for WorkflowLease {
     fn drop(&mut self) {
-        self.0 .0.lock().workflow = false;
+        self.0.state.lock().workflow = false;
         WORKFLOW_ACTIVE.store(false, Ordering::Release);
     }
 }

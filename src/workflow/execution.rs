@@ -53,6 +53,7 @@ impl Drop for HeldKeys {
 
 struct Control<'a> {
     commands: &'a Receiver<AppCommand>,
+    follow: Option<(&'a crate::navigation::Continuation, &'a OutputGate)>,
     binding: &'a Arc<WindowBinding>,
     snapshot: BindingSnapshot,
     pub exit: bool,
@@ -82,6 +83,7 @@ impl Control<'_> {
                     | AppCommand::ToggleTask(_)
                     | AppCommand::StopTask(_)
                     | AppCommand::RunTaskOnce(_)
+                    | AppCommand::RunNavigationTask(..)
                     | AppCommand::StartWorkflow
                     | AppCommand::RunWorkflowStep(..)),
                 ) => self.pending.push(command),
@@ -103,6 +105,12 @@ impl Control<'_> {
             }
         }
         ensure!(!self.stopped, "任务已停止");
+        if let Some((follow, output)) = self.follow {
+            if let Err(reason) = follow.check(output, self.binding, &self.snapshot) {
+                self.stopped = true;
+                return Err(reason);
+            }
+        }
         if self.last_identity.elapsed() >= Duration::from_millis(50) {
             self.last_identity = Instant::now();
             ensure!(
@@ -146,6 +154,7 @@ pub(super) enum Progress {
 /// Owned by one schedule. No input leases or current recipients survive a yield.
 #[derive(Default)]
 pub(super) struct Round {
+    pub(super) follow: Option<crate::navigation::Continuation>,
     prepared: Vec<Option<vision::Matcher>>,
     waiting: Option<Waiting>,
 }
@@ -244,6 +253,7 @@ pub(super) fn execute_slice(
     let start = Instant::now();
     let mut current_step = 0usize;
     let mut control = Control {
+        follow: round.follow.as_ref().map(|f| (f, output.as_ref())),
         commands,
         binding,
         snapshot,
@@ -255,7 +265,7 @@ pub(super) fn execute_slice(
         last_identity: Instant::now() - Duration::from_secs(1),
     };
     let result = (|| -> Result<Progress> {
-        if !round.is_waiting() {
+        if round.waiting.is_none() {
             workflow.validate_run()?;
             // Keep the original preflight before any input. For steps beyond a
             // wait, check pixels now but defer their detectors until needed.
@@ -480,7 +490,7 @@ pub(super) fn execute_slice(
                                 held_keys.down(receiver, vk)
                             })?;
                             if *mode == KeyMode::Tap {
-                                control.wait(12)?;
+                                control.wait(crate::direction::tap_ms(vk))?;
                                 held_keys.up(vk)?;
                             }
                         }
@@ -521,7 +531,7 @@ pub(super) fn execute_slice(
                             binding.with_current_target(&control.snapshot, |target| {
                                 receiver.down(target, vk, false)
                             })?;
-                            let wait = control.wait(12);
+                            let wait = control.wait(crate::direction::tap_ms(vk));
                             let release = receiver.up(control.snapshot.target(), vk);
                             release?;
                             wait?;

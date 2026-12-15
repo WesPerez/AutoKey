@@ -1,0 +1,468 @@
+//! Detect gradient arrows independently of the hue of their head or tail.
+//! All coordinates are local to the supplied image, in physical pixels.
+use super::vision::Rect;
+use crate::direction::{DOWN, LEFT, RIGHT, UP};
+use image::RgbaImage;
+
+const SIDE: usize = 32;
+const MAX_CANDIDATES: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Arrow {
+    pub key: u16,
+    pub bounds: Rect,
+    pub score: u8,
+    pub margin: u8,
+}
+impl Arrow {
+    fn x(&self) -> u32 {
+        self.bounds[0] + self.bounds[2] / 2
+    }
+    fn y(&self) -> u32 {
+        self.bounds[1] + self.bounds[3] / 2
+    }
+    fn size(&self) -> u32 {
+        self.bounds[2].max(self.bounds[3])
+    }
+    fn overlaps(&self, other: &Self) -> bool {
+        let reach = self.size().min(other.size()) * 2 / 5;
+        self.x().abs_diff(other.x()) <= reach && self.y().abs_diff(other.y()) <= reach
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sequence(pub [Arrow; 4]);
+impl Sequence {
+    pub fn keys(self) -> [u16; 4] {
+        self.0.map(|a| a.key)
+    }
+    pub fn text(self) -> String {
+        self.keys()
+            .map(|k| match k {
+                LEFT => "←",
+                RIGHT => "→",
+                UP => "↑",
+                DOWN => "↓",
+                _ => "?",
+            })
+            .join("  ")
+    }
+    pub fn min_score(self) -> u8 {
+        self.0.iter().map(|a| a.score).min().unwrap_or(0)
+    }
+    pub fn agrees(self, other: Self) -> bool {
+        self.0.iter().zip(other.0).all(|(a, b)| {
+            a.key == b.key
+                && a.x().abs_diff(b.x()) <= a.size() / 2
+                && a.y().abs_diff(b.y()) <= a.size() * 2 / 3
+                && a.size().abs_diff(b.size()) <= a.size() / 2
+        })
+    }
+    pub fn offset(&mut self, x: u32, y: u32) {
+        for a in &mut self.0 {
+            a.bounds[0] += x;
+            a.bounds[1] += y;
+        }
+    }
+    pub fn region(self, (width, height): (u32, u32)) -> Rect {
+        let pad = self.0.iter().map(Arrow::size).max().unwrap_or(0);
+        let (mut l, mut t, mut r, mut b) = (width, height, 0, 0);
+        for a in self.0 {
+            let [x, y, w, h] = a.bounds;
+            l = l.min(x.saturating_sub(pad));
+            t = t.min(y.saturating_sub(pad));
+            r = r.max((x + w + pad).min(width));
+            b = b.max((y + h + pad).min(height));
+        }
+        [l, t, r - l, b - t]
+    }
+}
+#[derive(Debug, Default)]
+pub(super) struct Detection {
+    pub sequence: Option<Sequence>,
+    pub candidates: Vec<Arrow>,
+    pub conflict: Option<&'static str>,
+    pub native_band: Option<Rect>,
+    pub components: usize,
+    pub best_rejected: u8,
+}
+
+fn compatible(row: &[Arrow]) -> bool {
+    let size = row.iter().map(Arrow::size).sum::<u32>() / row.len() as u32;
+    let ymin = row.iter().map(Arrow::y).min().unwrap();
+    let ymax = row.iter().map(Arrow::y).max().unwrap();
+    if ymax - ymin > size
+        || row
+            .iter()
+            .any(|a| a.size() * 10 < size * 6 || a.size() * 10 > size * 14)
+    {
+        return false;
+    }
+    let mut min_gap = u32::MAX;
+    let mut max_gap = 0;
+    for pair in row.windows(2) {
+        let gap = pair[1].x() - pair[0].x();
+        min_gap = min_gap.min(gap);
+        max_gap = max_gap.max(gap);
+    }
+    min_gap * 10 >= size * 13 && max_gap <= size * 7 && 10 * max_gap <= 27 * min_gap
+}
+impl Detection {
+    pub fn reason(&self) -> &'static str {
+        if let Some(reason) = self.conflict {
+            reason
+        } else if self.sequence.is_some() {
+            "matched"
+        } else if self.components == 0 {
+            "no_components"
+        } else if self.candidates.is_empty() {
+            "shape_or_gradient"
+        } else if self.candidates.len() < 4 {
+            "incomplete"
+        } else {
+            "row_geometry"
+        }
+    }
+    fn resolve(&mut self) {
+        self.candidates
+            .sort_by_key(|a| std::cmp::Reverse((a.score, a.margin)));
+        let mut selected: Vec<Arrow> = Vec::new();
+        for a in self.candidates.drain(..) {
+            if let Some(old) = selected.iter().find(|b| b.overlaps(&a)) {
+                if old.key != a.key && old.score - a.score <= 5 {
+                    self.conflict = Some("orientation_conflict");
+                }
+            } else {
+                selected.push(a);
+            }
+        }
+        selected.sort_by_key(Arrow::x);
+        self.candidates = selected;
+        if self.conflict.is_some() {
+            return;
+        }
+        // Do not choose an arbitrary subsequence from a row of five or more,
+        // or a preferred row from two plausible prompts.
+        for (index, a) in self.candidates.iter().enumerate() {
+            let mut row = [*a; 4];
+            let mut n = 1;
+            for b in &self.candidates[index + 1..] {
+                if b.x() - a.x() > a.size() * 18 {
+                    break;
+                }
+                if b.y().abs_diff(a.y()) > a.size().max(b.size())
+                    || a.size().max(b.size()) * 10 > a.size().min(b.size()) * 17
+                {
+                    continue;
+                }
+                if n == 4 {
+                    if compatible(&row) && b.x() - row[3].x() <= a.size() * 7 {
+                        self.conflict = Some("extra_symbol");
+                    }
+                    break;
+                }
+                row[n] = *b;
+                n += 1;
+            }
+            if n == 4 && compatible(&row) {
+                // A plausible extra symbol at either end makes the entire row
+                // ambiguous, even when the first four gaps fail the ratio test.
+                if self.candidates.iter().any(|extra| {
+                    !row.iter().any(|known| extra.overlaps(known))
+                        && row.iter().any(|known| {
+                            let size = known.size().max(extra.size());
+                            size * 10 <= 17 * known.size().min(extra.size())
+                                && known.y().abs_diff(extra.y()) <= size
+                                && known.x().abs_diff(extra.x()) <= 7 * size
+                        })
+                }) {
+                    self.conflict = Some("extra_symbol");
+                }
+                if self.sequence.is_some() {
+                    self.conflict.get_or_insert("multiple_rows");
+                }
+                self.sequence = Some(Sequence(row));
+            }
+        }
+        if self.conflict.is_some() {
+            self.sequence = None;
+        }
+    }
+}
+
+// An analytic arrow silhouette, oriented up then rotated into four directions.
+// The widening head, the two exposed shoulders and the narrow stem all matter.
+const fn silhouettes() -> [[u32; 4]; SIDE] {
+    let mut masks = [[0u32; 4]; SIDE];
+    let mut y = 0;
+    while y < SIDE {
+        let mut x = 0usize;
+        while x < SIDE {
+            let offset = (2 * x + 1).abs_diff(SIDE);
+            if (y < 20 && offset * 100 <= 10 * SIDE + 82 * (2 * y + 1))
+                || (y >= 20 && offset <= SIDE / 2)
+            {
+                masks[y][0] |= 1 << x;
+                masks[x][1] |= 1 << (SIDE - 1 - y);
+                masks[SIDE - 1 - y][2] |= 1 << (SIDE - 1 - x);
+                masks[SIDE - 1 - x][3] |= 1 << y;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    masks
+}
+const MASKS: [[u32; 4]; SIDE] = silhouettes();
+const KEYS: [u16; 4] = [UP, RIGHT, DOWN, LEFT];
+
+#[derive(Default)]
+pub(super) struct Detector {
+    levels: Vec<u8>,
+    stack: Vec<usize>,
+}
+impl Detector {
+    /// Flood one horizontal span at a time, using a one-pixel sentinel border.
+    /// This keeps scratch storage bounded even for large solid backgrounds.
+    fn component(&mut self, first: usize, stride: usize, bit: u8) -> (Rect, usize) {
+        let (mut l, mut t, mut r, mut b, mut area) = (usize::MAX, usize::MAX, 0, 0, 0);
+        self.stack.clear();
+        self.stack.push(first);
+        while let Some(k) = self.stack.pop() {
+            if self.levels[k] & bit == 0 {
+                continue;
+            }
+            let mut start = k;
+            while self.levels[start - 1] & bit != 0 {
+                start -= 1;
+            }
+            let mut end = k;
+            while self.levels[end + 1] & bit != 0 {
+                end += 1;
+            }
+            let row = k / stride;
+            l = l.min(start % stride);
+            r = r.max(end % stride);
+            t = t.min(row);
+            b = b.max(row);
+            area += end - start + 1;
+            for level in &mut self.levels[start..=end] {
+                *level &= !bit;
+            }
+            for base in [start - stride, start + stride] {
+                let mut inside = false;
+                for j in base - 1..=base + (end - start) + 1 {
+                    let hit = self.levels[j] & bit != 0;
+                    if hit && !inside {
+                        self.stack.push(j);
+                    }
+                    inside = hit;
+                }
+            }
+        }
+        (
+            [
+                (l - 1) as u32,
+                (t - 1) as u32,
+                (r - l + 1) as u32,
+                (b - t + 1) as u32,
+            ],
+            area,
+        )
+    }
+    fn classify(
+        &self,
+        im: &RgbaImage,
+        bounds: Rect,
+        bit: u8,
+        stride: usize,
+        step: usize,
+        result: &mut Detection,
+    ) {
+        let [l, t, w, h] = bounds.map(|v| v as usize);
+        let mut overlap = [0u32; 4];
+        let mut union = [0u32; 4];
+        for (y, shapes) in MASKS.iter().enumerate() {
+            let row = (t + 1 + (2 * y + 1) * h / (2 * SIDE)) * stride + l + 1;
+            let mut mask = 0u32;
+            for x in 0..SIDE {
+                let col = (2 * x + 1) * w / (2 * SIDE);
+                if self.levels[row + col] & (bit << 4) != 0 {
+                    mask |= 1 << x;
+                }
+            }
+            for d in 0..4 {
+                overlap[d] += (mask & shapes[d]).count_ones();
+                union[d] += (mask | shapes[d]).count_ones();
+            }
+        }
+        let scores = std::array::from_fn::<_, 4, _>(|d| (1000 * overlap[d]) / union[d]);
+        let mut order = [0, 1, 2, 3];
+        order.sort_unstable_by_key(|&d| std::cmp::Reverse(scores[d]));
+        let d = order[0];
+        let score = scores[d];
+        let margin = score - scores[order[1]];
+        let bounds = [l * step, t * step, w * step, h * step].map(|k| k as u32);
+        let delta = |y0: usize| {
+            let mut rgb = [0i32; 3];
+            for y in y0..y0 + 4 {
+                for x in 13..19 {
+                    let (u, v) = match d {
+                        0 => (x, y),
+                        1 => (31 - y, x),
+                        2 => (31 - x, 31 - y),
+                        _ => (y, 31 - x),
+                    };
+                    let px = (l + (2 * u + 1) * w / 64) * step;
+                    let py = (t + (2 * v + 1) * h / 64) * step;
+                    let pixel = im[(px as u32, py as u32)].0;
+                    for j in 0..3 {
+                        rgb[j] += i32::from(pixel[j]);
+                    }
+                }
+            }
+            rgb.map(|v| v / 24)
+        };
+        // With a softened or stretched icon both rotations may score well.
+        // Only accept the tighter margin for a very close silhouette and
+        // a strong gradient from tip to stem.
+        let regular = score >= 770 && margin >= 60;
+        let softened = score >= 810 && margin >= 36;
+        if regular || softened {
+            let head = delta(5);
+            let tail = delta(25);
+            let gradient: i32 = head.iter().zip(tail).map(|(a, b)| (a - b).pow(2)).sum();
+            if gradient >= if regular { 70 * 70 } else { 115 * 115 } {
+                result.candidates.push(Arrow {
+                    bounds,
+                    key: KEYS[d],
+                    score: (score / 10) as u8,
+                    margin: (margin / 10) as u8,
+                });
+                return;
+            }
+        }
+        result.best_rejected = result.best_rejected.max((score / 10) as u8);
+    }
+    pub fn read(&mut self, im: &RgbaImage) -> Detection {
+        let (w, h) = im.dimensions();
+        if u64::from(w) * u64::from(h) <= 1_200_000 {
+            return self.search(im, 1);
+        }
+        let coarse = self.search(im, 2);
+        if coarse.conflict.is_some()
+            || coarse.sequence.is_some()
+            || !(2..=3).contains(&coarse.candidates.len())
+        {
+            return coarse;
+        }
+        // If subsampling lost an edge on a small icon, revisit just the
+        // candidate band at native resolution. Keep the full width so extra
+        // symbols and missing end arrows are visible. Never guess a direction.
+        let top = coarse.candidates.iter().map(Arrow::y).min().unwrap();
+        let bottom = coarse.candidates.iter().map(Arrow::y).max().unwrap();
+        let size = coarse.candidates.iter().map(Arrow::size).max().unwrap();
+        let y = top.saturating_sub(2 * size);
+        let height = h.min(bottom + 2 * size) - y;
+        if bottom - top > size || u64::from(w) * u64::from(height) > 1_200_000 {
+            return coarse;
+        }
+        let band = image::imageops::crop_imm(im, 0, y, w, height).to_image();
+        let mut details = self.search(&band, 1);
+        details.native_band = Some([0, y, w, height]);
+        for a in &mut details.candidates {
+            a.bounds[1] += y;
+        }
+        details.components += coarse.components;
+        if let Some(seq) = &mut details.sequence {
+            seq.offset(0, y);
+            if !coarse
+                .candidates
+                .iter()
+                .all(|old| seq.0.iter().any(|a| a.overlaps(old) && a.key == old.key))
+            {
+                details.conflict = Some("scale_conflict");
+                details.sequence = None;
+            }
+        }
+        details
+    }
+    fn search(&mut self, im: &RgbaImage, step: usize) -> Detection {
+        let mut result = Detection::default();
+        let (w, h) = im.dimensions();
+        if w < 80 || h < 16 {
+            return result;
+        }
+        let (cols, rows) = (w as usize / step, h as usize / step);
+        let stride = cols + 2;
+        self.levels.resize((rows + 2) * stride, 0);
+        self.levels.fill(0);
+        // Three chroma cuts separate a translucent icon on light, dark or
+        // colourful backgrounds. Upper bits retain the masks for scoring.
+        for (y, row) in im
+            .as_raw()
+            .chunks_exact(w as usize * 4)
+            .step_by(step)
+            .take(rows)
+            .enumerate()
+        {
+            let line = &mut self.levels[(y + 1) * stride + 1..][..cols];
+            for (v, pixel) in line.iter_mut().zip(row.chunks_exact(4).step_by(step)) {
+                let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                let high = r.max(g).max(b);
+                let chroma = high - r.min(g).min(b);
+                if a == 0 || high < 133 || chroma < 81 {
+                    continue;
+                }
+                let mut mask = 1u8;
+                if high >= 155 && chroma >= 101 {
+                    mask |= 2;
+                }
+                if high >= 177 && chroma >= 139 {
+                    mask |= 4;
+                }
+                *v = mask | (mask << 4);
+            }
+        }
+        for bit in [2u8, 4, 1] {
+            for k in 0..self.levels.len() {
+                if self.levels[k] & bit == 0 {
+                    continue;
+                }
+                let (bounds, count) = self.component(k, stride, bit);
+                let [x, y, dx, dy] = bounds;
+                if dx.min(dy) * (step as u32) < 16
+                    || dx.max(dy) * (step as u32) > 240
+                    || 10 * dx.max(dy) > 16 * dx.min(dy)
+                    || count * 100 < (dx * dy) as usize * 31
+                    || count * 100 > (dx * dy) as usize * 81
+                    || x == 0
+                    || y == 0
+                    || x + dx >= cols as u32
+                    || y + dy >= rows as u32
+                {
+                    continue;
+                }
+                result.components += 1;
+                if result.components > 2048 || result.candidates.len() >= MAX_CANDIDATES {
+                    result.conflict = Some("candidate_limit");
+                    result.candidates.clear();
+                    return result;
+                }
+                self.classify(im, bounds, bit, stride, step, &mut result);
+            }
+        }
+        result.resolve();
+        // Captured pixels belonging to a covering window are deliberately
+        // made transparent. Even a small hole can change an arrow's tip.
+        if let Some(sequence) = result.sequence {
+            let [l, t, w, h] = sequence.region(im.dimensions());
+            if (t..t + h).any(|y| (l..l + w).any(|x| im[(x, y)].0[3] == 0)) {
+                result.conflict = Some("masked_prompt");
+                result.sequence = None;
+            }
+        }
+        result
+    }
+}
+#[cfg(test)]
+pub(super) mod tests;

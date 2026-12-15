@@ -5,6 +5,7 @@ mod autostart;
 mod combo;
 mod config;
 mod control_keys;
+mod direction;
 mod engine;
 mod gui;
 mod hook;
@@ -16,6 +17,7 @@ mod input;
 mod key_capture;
 mod logging;
 mod monitor;
+mod navigation;
 mod output_gate;
 mod overlay;
 mod profiles;
@@ -55,6 +57,7 @@ pub enum AppCommand {
     StartAutomaticShortcut(u64),
     StopTask(u64),
     RunTaskOnce(u64),
+    RunNavigationTask(u64, u64), // task ID, navigation run ID
     RunWorkflowStep(u64, usize),
     Stop,
     StopAutomatic,
@@ -208,7 +211,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let resident = resident::Resident::start(
         state.config.clone(),
         state.bound_window.clone(),
-        output,
+        output.clone(),
         state.status.clone(),
     )?;
     let overlay = overlay::Overlay::start(overlay::Source {
@@ -220,6 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         profiles: profile_switcher.handle(),
     })?;
     let gui_result = gui::run_gui(
+        output,
         tasks.clone(),
         state.config.clone(),
         state.preferences.clone(),
