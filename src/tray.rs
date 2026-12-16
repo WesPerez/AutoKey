@@ -88,7 +88,7 @@ impl TrayController {
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip(&crate::obfstr!("调度器 - 自动已停止"))
+            .with_tooltip(&crate::obfstr!("AutoKey - 自动已停止"))
             .with_icon(create_icon(
                 IconStatus {
                     running: false,

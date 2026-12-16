@@ -434,7 +434,10 @@ fn changing_backdrop_during_climb() {
             if index == 2 {
                 assert!(near(seen.unwrap(), q));
                 let plan = scene.route().unwrap();
-                assert_eq!(plan.iter().filter(|m| m.key == keys::UP).count(), 3);
+                assert_eq!(
+                    plan.iter().filter(|m| m.action.key() == keys::UP).count(),
+                    3
+                );
                 track = tracking::Target::begin(&scene, seen.unwrap(), (a, b));
             }
             track

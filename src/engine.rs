@@ -182,22 +182,29 @@ impl AutomationEngine {
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
                 while let Ok(command) = commands.recv() {
-                    let Some(command) = crate::control_keys::route_command(command)
-                        .and_then(crate::workflow::shortcut::route_command)
-                    else {
+                    let routed = crate::control_keys::route_command(command)
+                        .and_then(crate::workflow::shortcut::route_command);
+                    if let AppCommand::ResumeAutomatic { epoch, generation, run } = command {
+                        crate::logging::navigation(
+                            "automatic_request",
+                            &format!("source=navigation run={run} generation={generation} epoch={epoch} accepted={}", routed.is_some()),
+                        );
+                    }
+                    let Some(command) = routed else {
                         continue;
                     };
                     match command {
-                        AppCommand::StartTaskShortcut(..)
-                        | AppCommand::StartAutomaticShortcut(_) => {
+                        AppCommand::StartAutomaticShortcut(_) => {
                             unreachable!("shortcut normalized above")
                         }
                         AppCommand::Start
+                        | AppCommand::ResumeAutomatic { .. }
                         | AppCommand::StopAutomatic
                         | AppCommand::ToggleRunning => {
                             let _ = workers.automatic_tx.send(command);
                         }
                         AppCommand::StartWorkflow
+                        | AppCommand::StartTaskShortcut(..)
                         | AppCommand::StartTask(_)
                         | AppCommand::ToggleTask(_)
                         | AppCommand::StopTask(_)
@@ -298,18 +305,81 @@ fn run_workflow_engine(
     active_profile: &RwLock<Option<String>>,
     output: Arc<OutputGate>,
 ) {
-    while let Ok(command) = commands.recv() {
+    use crate::workflow::scheduler::{self, Launch};
+    let mut generation = bound_window.generation();
+    let mut startup = scheduler::startup_waits(&tasks.read());
+    if !startup.is_empty() {
+        *status.write() = "随绑定开启 · 等待绑定窗口".into();
+        is_running.store(true, Ordering::Release);
+    }
+    // A binding made before the worker starts is just as valid as the
+    // first change notification. A later notification must not re-arm it.
+    let already_bound = !startup.is_empty() && bound_window.snapshot().is_some();
+    let initial_binding = already_bound.then_some(AppCommand::BindingChanged);
+    let mut pending = initial_binding;
+    loop {
+        // The scheduler may consume BindingChanged while running an image wait.
+        // Recheck the generation here as well as when receiving a notification.
+        let current = bound_window.generation();
+        if current != generation {
+            generation = current;
+            startup = scheduler::startup_waits(&tasks.read());
+            pending = Some(AppCommand::BindingChanged);
+            is_running.store(!startup.is_empty(), Ordering::Release);
+            if !startup.is_empty() {
+                *status.write() = "随绑定开启 · 等待绑定窗口".into();
+            }
+        }
+        let Some(command) = pending.take().or_else(|| commands.recv().ok()) else {
+            return;
+        };
+        if command == AppCommand::BindingChanged && bound_window.generation() != generation {
+            continue;
+        }
         let initial = match command {
+            AppCommand::BindingChanged
+                if !startup.is_empty() && bound_window.snapshot().is_some() =>
+            {
+                Launch::Startup(std::mem::take(&mut startup))
+            }
+            AppCommand::StopTask(id) | AppCommand::ToggleTask(id) if startup.contains(&id) => {
+                startup.retain(|&pending| pending != id);
+                scheduler::mark_stopped(id);
+                if startup.is_empty() {
+                    *status.write() = "任务编排已停止".into();
+                    is_running.store(false, Ordering::Release);
+                }
+                continue;
+            }
+            AppCommand::Stop
+            | AppCommand::StopWorkflow
+            | AppCommand::ToggleWorkflow
+            | AppCommand::Exit
+                if !startup.is_empty() =>
+            {
+                for id in startup.drain(..) {
+                    scheduler::mark_stopped(id);
+                }
+                *status.write() = "任务编排已停止".into();
+                is_running.store(false, Ordering::Release);
+                if command == AppCommand::Exit {
+                    return;
+                }
+                continue;
+            }
+            // Each generation consumes its saved starts once.
+            // Ignore duplicate start requests while no window is available.
+            _ if !startup.is_empty() => continue,
             AppCommand::Exit => return,
-            AppCommand::ToggleWorkflow => AppCommand::StartWorkflow,
-            AppCommand::ToggleTask(id) => AppCommand::StartTask(id),
+            AppCommand::ToggleWorkflow => Launch::Command(AppCommand::StartWorkflow),
+            AppCommand::ToggleTask(id) => Launch::Command(AppCommand::StartTask(id)),
             AppCommand::StartWorkflow
             | AppCommand::StartTask(_)
             | AppCommand::StartTaskShortcut(..)
             | AppCommand::StartAutomaticShortcut(_)
             | AppCommand::RunTaskOnce(_)
             | AppCommand::RunNavigationTask(..)
-            | AppCommand::RunWorkflowStep(..) => command,
+            | AppCommand::RunWorkflowStep(..) => Launch::Command(command),
             _ => continue,
         };
         *active_profile.write() = None;
@@ -347,7 +417,7 @@ fn run_engine(
 ) {
     while let Ok(command) = commands.recv() {
         let should_start = match command {
-            AppCommand::Start => true,
+            AppCommand::Start | AppCommand::ResumeAutomatic { .. } => true,
             AppCommand::ToggleRunning => !is_running.load(Ordering::Acquire),
             AppCommand::Exit => return,
             AppCommand::BindingChanged
@@ -368,10 +438,19 @@ fn run_engine(
             set_stopped(&is_running, &key_running, &status, "已停止");
             continue;
         }
-        let source = if command == AppCommand::ToggleRunning {
-            "left_alt"
-        } else {
-            "button"
+        let source = match command {
+            AppCommand::ToggleRunning => "left_alt",
+            AppCommand::ResumeAutomatic { .. } => "navigation",
+            _ => "button",
+        };
+        let rejected = |reason| {
+            crate::alt_diagnostics::engine(source, reason);
+            if let AppCommand::ResumeAutomatic { run, .. } = command {
+                crate::logging::navigation(
+                    "automatic_request",
+                    &format!("source=navigation run={run} event=rejected reason={reason}"),
+                );
+            }
         };
 
         let (snapshot, profile_name) = {
@@ -382,12 +461,12 @@ fn run_engine(
             )
         };
         if let Some(error) = snapshot.validation_error() {
-            crate::alt_diagnostics::engine(source, "invalid_slots");
+            rejected("invalid_slots");
             set_stopped(&is_running, &key_running, &status, &error);
             continue;
         }
         if snapshot.max_loops == 0 {
-            crate::alt_diagnostics::engine(source, "zero_loops");
+            rejected("zero_loops");
             set_stopped(
                 &is_running,
                 &key_running,
@@ -398,7 +477,7 @@ fn run_engine(
         }
 
         let Some(binding_snapshot) = bound_window.snapshot() else {
-            crate::alt_diagnostics::engine(source, "no_binding");
+            rejected("no_binding");
             set_stopped(
                 &is_running,
                 &key_running,
@@ -407,8 +486,19 @@ fn run_engine(
             );
             continue;
         };
+        if let AppCommand::ResumeAutomatic {
+            generation, epoch, ..
+        } = command
+        {
+            if binding_snapshot.generation() != generation
+                || crate::control_keys::start_epoch() != epoch.wrapping_add(1)
+            {
+                rejected("superseded");
+                continue;
+            }
+        }
         if !bound_window.is_current(&binding_snapshot) {
-            crate::alt_diagnostics::engine(source, "invalid_binding");
+            rejected("invalid_binding");
             bound_window.clear_if_current(&binding_snapshot);
             set_stopped(
                 &is_running,
@@ -436,11 +526,13 @@ fn run_engine(
 
         humanizer::set_timing_variation_level(snapshot.timing_variation_level);
         humanizer::reset();
+        // Navigation waits on this session, including startup and key cleanup.
+        let session = output.automatic_session();
         *active_profile.write() = Some(profile_name);
         is_running.store(true, Ordering::Release);
         crate::alt_diagnostics::engine(source, "started");
         crate::logging::log_event("automatic_run", &format!(
-            "event=started root={:x} generation={} slots={} independent_loop={} max_loops={} rapid_interval_ms={} per_press_logging=false",
+            "event=started source={source} root={:x} generation={} slots={} independent_loop={} max_loops={} rapid_interval_ms={} per_press_logging=false",
             run_binding.snapshot.target().hwnd(), run_binding.snapshot.generation(), keys.len(), snapshot.independent_loop, snapshot.max_loops, snapshot.rapid_interval_ms
         ));
         for key in &keys {
@@ -467,6 +559,7 @@ fn run_engine(
 
         key_running.write().fill(false);
         is_running.store(false, Ordering::Release);
+        drop(session);
         *active_profile.write() = None;
         crate::logging::log_event(
             "automatic_run",
@@ -888,7 +981,7 @@ fn run_scheduled_events<T: PressTarget>(
             .into(),
     );
     let mut workflow_pause_started = None;
-
+    let gate = held.target.combo_gate();
     loop {
         // Prioritize a pending stop even if multiple key events are already due.
         match queued_control(commands, held.target) {
@@ -904,10 +997,12 @@ fn run_scheduled_events<T: PressTarget>(
             next_binding_check = now + BINDING_CHECK_INTERVAL;
         }
 
-        let workflow_paused = held
-            .target
-            .combo_gate()
-            .is_some_and(|gate| gate.automatic_paused());
+        let (workflow_paused, stopping) = gate
+            .as_ref()
+            .map_or((false, false), |gate| gate.automatic_state());
+        if stopping {
+            return Ok(Control::Stop);
+        }
         if workflow_paused {
             workflow_pause_started.get_or_insert(now);
         } else if let Some(started) = workflow_pause_started.take() {
@@ -1189,6 +1284,7 @@ fn queued_control(commands: &Receiver<AppCommand>, target: &impl PressTarget) ->
         match commands.try_recv() {
             Ok(
                 AppCommand::Start
+                | AppCommand::ResumeAutomatic { .. }
                 | AppCommand::StartWorkflow
                 | AppCommand::RunWorkflowStep(..)
                 | AppCommand::StartTask(_)
@@ -1230,6 +1326,7 @@ fn wait_for_control(
     match commands.recv_timeout(duration) {
         Ok(
             AppCommand::Start
+            | AppCommand::ResumeAutomatic { .. }
             | AppCommand::StartWorkflow
             | AppCommand::RunWorkflowStep(..)
             | AppCommand::StartTask(_)
@@ -2697,6 +2794,43 @@ mod tests {
         assert!(running.load(Ordering::Acquire));
         output.manual(70, false);
         wait_for(|| key_down(&root, 65));
+        // Use the actual scheduling thread and the isolated receiver, including
+        // a stop while paused and an interrupted four-key answer.
+        let collect = || {
+            let mut request = output.request_workflow();
+            let mut lease = None;
+            wait_for(|| {
+                lease = request.try_begin();
+                lease.is_some()
+            });
+            let pause = output.collection_pause().unwrap();
+            let _ = key_down(&root, 65);
+            (lease.unwrap(), pause)
+        };
+        let (lease, pause) = collect();
+        assert!(pause.was_running());
+        thread::sleep(Duration::from_millis(85));
+        assert!(!key_down(&root, 65));
+        pause.complete();
+        drop(lease);
+        wait_for(|| key_down(&root, 65));
+        let (lease, pause) = collect();
+        sender.send(AppCommand::StopAutomatic).unwrap();
+        wait_for(|| !running.load(Ordering::Acquire));
+        pause.complete();
+        drop(lease);
+        let (lease, pause) = collect();
+        assert!(!pause.was_running());
+        pause.complete();
+        drop(lease);
+        assert!(!key_down(&root, 65) && !running.load(Ordering::Acquire));
+        sender.send(AppCommand::Start).unwrap();
+        wait_for(|| running.load(Ordering::Acquire) && key_down(&root, 65));
+        let (lease, pause) = collect();
+        drop(pause);
+        drop(lease);
+        wait_for(|| !running.load(Ordering::Acquire));
+        assert!(!key_down(&root, 65));
         engine.join();
         assert!(!running.load(Ordering::Acquire));
         assert!(!workflow_running.load(Ordering::Acquire));

@@ -40,7 +40,7 @@ pub fn current_task_step() -> Option<(u64, usize)> {
 fn directory() -> PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("autokey-unit-logs-{}", std::process::id()))
+        std::env::temp_dir().join(format!("AutoKeyUnitLogs{}", std::process::id()))
     }
     #[cfg(not(test))]
     {
@@ -527,8 +527,7 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let p =
-                std::env::temp_dir().join(format!("autokey-log-test-{:016x}", fastrand::u64(..)));
+            let p = std::env::temp_dir().join(format!("AutoKeyLogTest{:016x}", fastrand::u64(..)));
             fs::create_dir(&p).unwrap();
             Self(p)
         }

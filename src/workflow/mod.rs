@@ -54,6 +54,7 @@ pub struct Task {
     pub id: u64,
     pub name: String,
     pub enabled: bool,
+    pub start_with_app: bool,
     pub shortcut: Option<shortcut::Shortcut>,
     /// 0 repeats until stopped; new and legacy tasks run once by default.
     pub repeat_count: u32,
@@ -67,6 +68,7 @@ impl Default for Task {
             id: fastrand::u64(1..),
             name: "新任务".into(),
             enabled: true,
+            start_with_app: false,
             shortcut: None,
             repeat_count: 1,
             start_delay_ms: 0,
@@ -76,6 +78,16 @@ impl Default for Task {
     }
 }
 impl Task {
+    pub fn starts_with_image_wait(&self) -> bool {
+        self.steps
+            .first()
+            .is_some_and(|s| s.enabled && matches!(s.action, Action::WaitImage { .. }))
+    }
+
+    pub fn auto_start(&self) -> bool {
+        self.enabled && self.start_with_app && self.starts_with_image_wait()
+    }
+
     pub fn has_image_wait(&self) -> bool {
         self.steps
             .iter()
@@ -184,6 +196,7 @@ impl<'de> Deserialize<'de> for TaskBook {
                 }
                 task.steps.push(step);
             }
+            task.start_with_app &= task.starts_with_image_wait();
         }
         Ok(Self { tasks })
     }

@@ -109,15 +109,20 @@ fn route_with_epoch(
 ) -> Option<crate::AppCommand> {
     use crate::AppCommand;
     match command {
-        AppCommand::StartAutomaticShortcut(epoch) => (state
-            .compare_exchange(
-                epoch,
-                epoch.wrapping_add(1),
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok())
-        .then_some(AppCommand::Start),
+        AppCommand::StartAutomaticShortcut(epoch) | AppCommand::ResumeAutomatic { epoch, .. } => {
+            (state
+                .compare_exchange(
+                    epoch,
+                    epoch.wrapping_add(1),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok())
+            .then_some(match command {
+                AppCommand::ResumeAutomatic { .. } => command,
+                _ => AppCommand::Start,
+            })
+        }
         AppCommand::Start
         | AppCommand::StopAutomatic
         | AppCommand::ToggleRunning
@@ -193,6 +198,12 @@ mod tests {
         ] {
             let epoch = std::sync::atomic::AtomicU64::new(7);
             assert_eq!(route_with_epoch(command, &epoch), Some(command));
+            let resume = AppCommand::ResumeAutomatic {
+                epoch: 7,
+                generation: 3,
+                run: 256,
+            };
+            assert_eq!(route_with_epoch(resume, &epoch), None);
             assert_eq!(
                 route_with_epoch(AppCommand::StartAutomaticShortcut(7), &epoch),
                 None

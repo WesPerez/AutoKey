@@ -104,7 +104,12 @@ fn compatible(row: &[Arrow]) -> bool {
         min_gap = min_gap.min(gap);
         max_gap = max_gap.max(gap);
     }
-    min_gap * 10 >= size * 13 && max_gap <= size * 7 && 10 * max_gap <= 27 * min_gap
+    // A pair near the center can be much closer than the outer icons.
+    // Allow the wider ratio only with strong, well-separated orientations.
+    let strong = row.iter().all(|a| a.score >= 82 && a.margin >= 10);
+    min_gap * 10 >= size * 13
+        && max_gap <= size * 7
+        && (10 * max_gap <= 27 * min_gap || (strong && max_gap <= 3 * min_gap))
 }
 impl Detection {
     pub fn reason(&self) -> &'static str {
@@ -121,6 +126,19 @@ impl Detection {
         } else {
             "row_geometry"
         }
+    }
+    pub(super) fn same_row(&self) -> bool {
+        let row = &self.candidates;
+        if row.len() != 4 {
+            return false;
+        }
+        let size = row.iter().map(Arrow::size).sum::<u32>() / 4;
+        let y = row.iter().map(Arrow::y).min().unwrap();
+        row.iter()
+            .all(|a| a.y() - y <= size && a.size() * 10 >= 6 * size && a.size() * 10 <= 14 * size)
+            && row
+                .windows(2)
+                .all(|p| (size..=size * 7).contains(&(p[1].x() - p[0].x())))
     }
     fn resolve(&mut self) {
         self.candidates
@@ -351,7 +369,7 @@ impl Detector {
         let coarse = self.search(im, 2);
         if coarse.conflict.is_some()
             || coarse.sequence.is_some()
-            || !(2..=3).contains(&coarse.candidates.len())
+            || !(1..=4).contains(&coarse.candidates.len())
         {
             return coarse;
         }
@@ -420,10 +438,24 @@ impl Detector {
                 if high >= 177 && chroma >= 139 {
                     mask |= 4;
                 }
+                // Intermediate cut can separate an icon from equally bright
+                // foliage without losing its translucent tail.
+                if step == 1 && high >= 165 && chroma >= 120 {
+                    mask |= 8;
+                }
                 *v = mask | (mask << 4);
             }
         }
-        for bit in [2u8, 4, 1] {
+        for bit in [2u8, 4, 1, 8] {
+            if bit == 8 {
+                if step != 1 || result.candidates.len() < 2 {
+                    break;
+                }
+                result.resolve();
+                if result.conflict.is_some() || !(2..=3).contains(&result.candidates.len()) {
+                    break;
+                }
+            }
             for k in 0..self.levels.len() {
                 if self.levels[k] & bit == 0 {
                     continue;
@@ -451,10 +483,16 @@ impl Detector {
                 self.classify(im, bounds, bit, stride, step, &mut result);
             }
         }
-        result.resolve();
+        if result.sequence.is_none() && result.conflict.is_none() {
+            result.resolve();
+        }
         // Captured pixels belonging to a covering window are deliberately
         // made transparent. Even a small hole can change an arrow's tip.
-        if let Some(sequence) = result.sequence {
+        let row = result.sequence.or_else(|| {
+            let four: [Arrow; 4] = result.candidates.as_slice().try_into().ok()?;
+            (result.conflict.is_none() && result.same_row()).then_some(Sequence(four))
+        });
+        if let Some(sequence) = row {
             let [l, t, w, h] = sequence.region(im.dimensions());
             if (t..t + h).any(|y| (l..l + w).any(|x| im[(x, y)].0[3] == 0)) {
                 result.conflict = Some("masked_prompt");

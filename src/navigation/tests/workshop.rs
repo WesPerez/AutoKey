@@ -87,6 +87,21 @@ impl Stage {
             ensure!(self.reads > 5, "pressed before purple confirmation");
         }
         if !self.collected && key == keys::JUMP {
+            if self.key.is_some_and(|(held, _)| held == keys::DOWN) {
+                if up {
+                    ensure!(self.jumping.take().is_some(), "down jump was not pressed");
+                } else {
+                    self.jumping = Some(Instant::now());
+                    self.descent = self
+                        .ledges
+                        .iter()
+                        .filter(|&&(l, r, y)| y > self.p.1 + 9 && (l..=r).contains(&self.p.0))
+                        .map(|&(_, _, y)| y)
+                        .min();
+                    ensure!(self.descent.is_some(), "no floor under jump");
+                }
+                return Ok(());
+            }
             if up {
                 ensure!(
                     self.jumping.take().is_some() && self.climbing.is_some(),
@@ -155,7 +170,7 @@ impl Stage {
             self.climbs.push(at.elapsed());
         } else if key == keys::DOWN {
             ensure!(
-                at.elapsed() >= Duration::from_millis(180),
+                at.elapsed() >= Duration::from_millis(180) || self.descent.is_some(),
                 "down released too early"
             );
         } else {
@@ -309,10 +324,11 @@ fn closed_loop_from_photos() {
             cancel: cancel.clone(),
         };
         SIM.with_borrow_mut(|s| s.workshop = Some(stage));
+        let (commands, rx) = std::sync::mpsc::channel();
         let mut w = Worker {
             tasks: Tasks {
                 book: Default::default(),
-                commands: std::sync::mpsc::channel().0,
+                commands,
             },
             run_id: keys::owner(),
             frames: 0,
@@ -325,15 +341,20 @@ fn closed_loop_from_photos() {
             snap: binding.snapshot().unwrap(),
             cancel,
             epoch: 0,
-            escape: crate::hook::escape_epoch(),
+            escape: None,
             state: Default::default(),
             vision: Default::default(),
             roi: None,
+            wide_capture: false,
             last_preview: None,
-            step_px: None,
             target: None,
         };
         let result = w.run(false);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::AppCommand::ResumeAutomatic { run, generation, .. }) if run == w.run_id && generation == w.snap.generation()
+        ));
+        assert!(rx.try_recv().is_err());
         let stage = SIM.with_borrow_mut(|s| s.workshop.take().unwrap());
         println!("workshop={} start={start:?} end={:?} goal={goal:?} actions={} maps={} prompts={} sequence={:?} climbs={:?} result={result:?}", map+1,stage.p,stage.actions,stage.reads,stage.scans,stage.sequence,stage.climbs);
         assert_eq!(

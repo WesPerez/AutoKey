@@ -40,9 +40,9 @@ fn route_with_epoch(
 ) -> Option<crate::AppCommand> {
     use crate::AppCommand;
     match command {
-        AppCommand::StartTaskShortcut(id, observed) => epoch
-            .accepts(id, observed)
-            .then_some(AppCommand::StartTask(id)),
+        AppCommand::StartTaskShortcut(id, observed) => {
+            epoch.accepts(id, observed).then_some(command)
+        }
         AppCommand::StopTask(id) => {
             epoch.serial += 1;
             epoch.tasks.insert(id, epoch.serial);
@@ -498,7 +498,7 @@ mod tests {
         );
         assert_eq!(
             route_with_epoch(AppCommand::StartTaskShortcut(43, 7), &mut epoch),
-            Some(AppCommand::StartTask(43))
+            Some(AppCommand::StartTaskShortcut(43, 7))
         );
         route_with_epoch(AppCommand::BindingChanged, &mut epoch);
         assert_eq!(
@@ -587,7 +587,7 @@ mod tests {
             );
             assert_eq!(
                 route_with_epoch(AppCommand::StartTaskShortcut(42, 8), &mut epoch),
-                Some(AppCommand::StartTask(42))
+                Some(AppCommand::StartTaskShortcut(42, 8))
             );
         }
         let mut epoch = StartEpoch {
@@ -600,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             route_with_epoch(AppCommand::StartTaskShortcut(42, 7), &mut epoch),
-            Some(AppCommand::StartTask(42))
+            Some(AppCommand::StartTaskShortcut(42, 7))
         );
     }
 

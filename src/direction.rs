@@ -219,9 +219,33 @@ pub fn down(owner: u64, b: &BoundWindow, vk: u16, require_system: bool) -> Resul
         ensure!(action_key(vk), "不支持的寻路操作键");
     }
     let focus = system_enabled().then(|| recipient(b)).flatten();
-    ensure!(!require_system || focus.is_some(), "绑定窗口未在前台");
+    ensure!(!require_system || focus.is_some(), FocusLost);
     start_hold(owner, b, vk, focus)
 }
+#[derive(Debug)]
+pub(crate) struct FocusLost;
+impl std::fmt::Display for FocusLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目标失去焦点，已松键")
+    }
+}
+impl std::error::Error for FocusLost {}
+
+#[derive(Debug)]
+pub(crate) struct InputBusy(pub u16);
+impl std::fmt::Display for InputBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("请先松开目标按键及修饰键")
+    }
+}
+impl std::error::Error for InputBusy {}
+pub(crate) fn input_busy(vk: u16) -> bool {
+    !cfg!(test)
+        && [vk, 16, 17, 18, 91, 92]
+            .into_iter()
+            .any(crate::hook::key_is_down)
+}
+
 fn start_hold(owner: u64, b: &BoundWindow, vk: u16, focus: Option<(isize, u32)>) -> Result<bool> {
     let mut holds = HELD.lock();
     holds.retain(|h| !(h.owner == owner && h.vk == vk && h.ended));
@@ -233,13 +257,7 @@ fn start_hold(owner: u64, b: &BoundWindow, vk: u16, focus: Option<(isize, u32)>)
         "目标按键仍在使用"
     );
     let passed_at_down = crate::release_recovery::passed_input_stamp(vk);
-    ensure!(
-        cfg!(test)
-            || ![vk, 16, 17, 18, 91, 92]
-                .into_iter()
-                .any(crate::hook::key_is_down),
-        "请先松开目标按键及修饰键"
-    );
+    ensure!(!input_busy(vk), InputBusy(vk));
     let h = Hold {
         owner,
         vk,
@@ -252,7 +270,7 @@ fn start_hold(owner: u64, b: &BoundWindow, vk: u16, focus: Option<(isize, u32)>)
         interrupted: false,
         retry: None,
     };
-    ensure!(recipient(b) == Some(focus), "输入前焦点已变化");
+    ensure!(recipient(b) == Some(focus), FocusLost);
     emit(&h, false, "down")?;
     holds.push(h);
     drop(holds);
@@ -291,17 +309,16 @@ fn finish(owner: u64, vk: u16, require_complete: bool) -> Result<bool> {
         return Ok(false);
     };
     let h = &mut holds[i];
+    let lost_focus = require_complete && (h.interrupted || recipient(&h.target) != Some(h.focus));
     let interrupted = require_complete
-        && (h.ended
-            || h.interrupted
-            || recipient(&h.target) != Some(h.focus)
-            || crate::release_recovery::passed_input_stamp(vk) != h.passed_at_down);
+        && (h.ended || crate::release_recovery::passed_input_stamp(vk) != h.passed_at_down);
     if !release(h, "up") {
         holds[i].retry.get_or_insert_with(Instant::now);
         anyhow::bail!("系统松键失败，已安排重试");
     }
     holds.swap_remove(i);
-    ensure!(!interrupted, "按键 {vk} 被焦点切换或其他输入打断，已停止");
+    ensure!(!lost_focus, FocusLost);
+    ensure!(!interrupted, "按键 {vk} 被其他输入打断，已停止");
     Ok(true)
 }
 #[cfg(test)]
@@ -395,7 +412,9 @@ mod tests {
         assert_eq!(EVENTS.with_borrow_mut(std::mem::take).len(), 2);
         assert!(down(id, b, RIGHT, true).unwrap());
         crate::release_recovery::passed_input(RIGHT, true);
-        assert!(finish_navigation_key(id, RIGHT).is_err());
+        assert!(!finish_navigation_key(id, RIGHT)
+            .unwrap_err()
+            .is::<FocusLost>());
         crate::release_recovery::passed_input(RIGHT, false);
         assert_eq!(EVENTS.with_borrow_mut(std::mem::take).len(), 1);
         // Simulate losing focus during a press, then regaining focus while
@@ -414,7 +433,9 @@ mod tests {
         FAIL.set(false);
         sweep(false);
         assert!(!unreleased());
-        assert!(finish_navigation_key(id, LEFT).is_err());
+        assert!(finish_navigation_key(id, LEFT)
+            .unwrap_err()
+            .is::<FocusLost>());
         assert_eq!(EVENTS.with_borrow_mut(std::mem::take).len(), 2);
         r.down(b, DOWN, false).unwrap();
         assert!(down(id, b, UP, true).unwrap());

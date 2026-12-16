@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "AutoKeyRust"
+name = "AutoKey"
 version = "0.2.1"
 dependencies = [
  "accesskit_consumer",
@@ -12,6 +12,7 @@ dependencies = [
  "egui",
  "fastrand",
  "image",
+ "lucide-icons",
  "once_cell",
  "parking_lot",
  "raw-window-handle",
@@ -1669,6 +1670,12 @@ name = "log"
 version = "0.4.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "953f07c43838f8e6f9758cab68bf5bed85465e7587ebe0b823f1bcd81978ad3a"
+
+[[package]]
+name = "lucide-icons"
+version = "1.91.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ca5d63b20b1d493fe7e0d5bfc291e408b0549c47ab7a87cad6cd4984584b125"
 
 [[package]]
 name = "memchr"

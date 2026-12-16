@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn queued_switches_preserve_edits_without_gui_and_reject_invalid_destination() {
-        let root = std::env::temp_dir().join(format!("autokey-profiles-{}", fastrand::u64(..)));
+        let root = std::env::temp_dir().join(format!("AutoKeyProfiles{}", fastrand::u64(..)));
         let previous = std::env::var_os("AUTOKEY_APPDATA_ROOT");
         std::env::set_var("AUTOKEY_APPDATA_ROOT", &root);
         struct Cleanup(std::path::PathBuf, Option<std::ffi::OsString>);
@@ -393,8 +393,23 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        let store = root.join("AutoKey");
+        let unrelated = root.join("other").join("configs");
         let _cleanup = Cleanup(root, previous);
+        assert_eq!(config::app_directory(), store);
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("outside.json"), "{}").unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("config.json"), r#"{"max_loops":17}"#).unwrap();
         config::initialize_store().unwrap();
+        assert_eq!(
+            config::list_config_names().unwrap(),
+            [config::DEFAULT_CONFIG_NAME]
+        );
+        assert_eq!(
+            config::load_named_config(config::DEFAULT_CONFIG_NAME).unwrap(),
+            Config::default()
+        );
         let corrupt = config::config_directory().join("待修复.json");
         std::fs::write(&corrupt, "invalid").unwrap();
         let migrated = crate::workflow::store::load().unwrap();
@@ -554,22 +569,11 @@ mod tests {
 
         std::fs::remove_dir(&default_path).unwrap();
         std::fs::write(&default_path, "damaged default").unwrap();
-        let root = default_path
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap();
-        let legacy = root.join("KeyScheduler").join("configs");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::copy(
-            config::config_directory().join("b.json"),
-            legacy.join("deleted.json"),
-        )
-        .unwrap();
         config::initialize_store().unwrap();
-        assert!(!config::config_directory().join("deleted.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(&default_path).unwrap(),
+            "damaged default"
+        );
 
         let worker = ProfileSwitcher::spawn(
             config.clone(),

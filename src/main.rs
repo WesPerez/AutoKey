@@ -40,7 +40,7 @@ use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-pub const APP_USER_MODEL_ID: &str = "WesPerez.AutoKeyRust";
+pub const APP_USER_MODEL_ID: &str = "WesPerez.AutoKey";
 
 fn background_smoke() -> bool {
     std::env::var_os("AUTOKEY_BACKGROUND_SMOKE").is_some()
@@ -55,6 +55,11 @@ pub enum AppCommand {
     StartTask(u64),
     StartTaskShortcut(u64, u64),
     StartAutomaticShortcut(u64),
+    ResumeAutomatic {
+        epoch: u64,
+        generation: u64,
+        run: u64,
+    },
     StopTask(u64),
     RunTaskOnce(u64),
     RunNavigationTask(u64, u64), // task ID, navigation run ID
@@ -150,6 +155,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     let tasks = Arc::new(RwLock::new(workflow::store::load()?));
+    logging::log_event(
+        "store_loaded",
+        &format!(
+            "slots={} assigned={} monitor_images={} tasks={} background={}",
+            initial_config.keys.len(),
+            initial_config
+                .keys
+                .iter()
+                .filter(|key| key.vk_code != 0)
+                .count(),
+            initial_config.image_monitor.targets.len(),
+            tasks.read().tasks.len(),
+            preferences.image_monitor_background,
+        ),
+    );
     workflow::shortcut::publish(&tasks.read());
     initial_config.workflow = Default::default();
     let initial_status = match count_error {
@@ -219,6 +239,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         test_cards: None,
         running: state.is_running.clone(),
+        output: output.clone(),
         preferences: state.preferences.clone(),
         profiles: profile_switcher.handle(),
     })?;

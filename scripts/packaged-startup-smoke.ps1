@@ -11,9 +11,13 @@ $ErrorActionPreference = "Stop"
 if ($BackgroundOnly) { $LifecycleOnly = $true }
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $ExePath) {
-    $ExePath = Join-Path $projectRoot "target\release\AutoKeyRust.exe"
+    $ExePath = Join-Path $projectRoot "target\release\AutoKey.exe"
 }
 $ExePath = (Resolve-Path $ExePath).Path
+$version = (Get-Item -LiteralPath $ExePath).VersionInfo
+if ($version.ProductName -cne 'AutoKey' -or $version.OriginalFilename -cne 'AutoKey.exe') {
+    throw "Unexpected product name or executable metadata in $ExePath"
+}
 
 Add-Type @"
 using System;
@@ -121,7 +125,7 @@ function Wait-Until([string]$Label, [scriptblock]$Condition, [int]$Seconds) {
 
 function Find-StagedProcess([string]$Path, [DateTime]$StartedAfter) {
     $escaped = $Path.Replace("\", "\\")
-    Get-CimInstance Win32_Process -Filter "Name='AutoKeyRust.exe'" |
+    Get-CimInstance Win32_Process -Filter "Name='AutoKey.exe'" |
         Where-Object {
             $created = if ($_.CreationDate -is [DateTime]) {
                 $_.CreationDate
@@ -135,12 +139,12 @@ function Find-StagedProcess([string]$Path, [DateTime]$StartedAfter) {
 }
 
 $smokeId = ([guid]::NewGuid().ToString("N")).Substring(0, 10)
-$smokeRoot = Join-Path ([IO.Path]::GetTempPath()) "autokey-rust-packaged-smoke-$smokeId"
+$smokeRoot = Join-Path ([IO.Path]::GetTempPath()) "AutoKeyPackagedSmoke$smokeId"
 $appRoot = Join-Path $smokeRoot "app"
 $appData = Join-Path $smokeRoot "appdata"
 $startupDir = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\Startup"
-$stagedExe = Join-Path $appRoot "AutoKeyRust.exe"
-$linkPath = Join-Path $startupDir "AutoKey-Rust.lnk"
+$stagedExe = Join-Path $appRoot "AutoKey.exe"
+$linkPath = Join-Path $startupDir "AutoKey.lnk"
 $firstPid = $null
 $secondPid = $null
 $originalAppDataRoot = $env:AUTOKEY_APPDATA_ROOT
@@ -179,7 +183,7 @@ try {
         throw "shortcut-launched process is missing --autostart: $($firstProcess.CommandLine)"
     }
 
-    $appLog = Join-Path $appData "AutoKey-Rust\logs\diagnostic.log"
+    $appLog = Join-Path $appData "AutoKey\logs\diagnostic.log"
     Wait-Until "startup and renderer log" {
         if (-not (Test-Path -LiteralPath $appLog)) { return $false }
         $content = Get-Content -LiteralPath $appLog -Raw
@@ -211,12 +215,12 @@ try {
     Wait-Until "hidden startup menu reflects verified shortcut" {
         [AutoKeyWindowProbe]::AutostartChecked([long]$menuInfo.Groups[1].Value, [uint32]$menuInfo.Groups[2].Value)
     } $StartupWaitSeconds
-    $configDir = Join-Path $appData "AutoKey-Rust\configs"
+    $configDir = Join-Path $appData "AutoKey\configs"
     $defaultConfig = Get-ChildItem -LiteralPath $configDir -Filter '*.json' | Select-Object -First 1
     foreach ($name in @('smoke-a','smoke-b')) {
         Copy-Item -LiteralPath $defaultConfig.FullName -Destination (Join-Path $configDir "$name.json")
     }
-    $statePath = Join-Path $appData "AutoKey-Rust\app-state.json"
+    $statePath = Join-Path $appData "AutoKey\app-state.json"
     function Get-SwitchCount {
         @((Get-Content -LiteralPath $appLog) | Where-Object { $_ -match 'profile_switch: selected=' }).Count
     }
@@ -304,7 +308,9 @@ try {
         throw "activation log was not written"
     }
 
-    $visibleMain = @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object { ($_.Split('|',2)[1]).Length -gt 0 })[0]
+    $visibleMain = @([AutoKeyWindowProbe]::VisibleWindowsForProcess($firstPid) | Where-Object { $_.Split('|',2)[1] -clike 'AutoKey - *' })[0]
+    if (-not $visibleMain) { throw "Restored window does not show the AutoKey title" }
+    $mainTitle = $visibleMain.Split('|',2)[1]
     [AutoKeyWindowProbe]::CloseWindow([long]$visibleMain.Split('|',2)[0])
     Wait-Until "close to tray keeps process alive" {
         (Get-Process -Id $firstPid -ErrorAction SilentlyContinue) -and
@@ -322,7 +328,7 @@ try {
     [AutoKeyWindowProbe]::ExitTray([long]$trayInfo.Groups[1].Value, [int]$trayInfo.Groups[2].Value, $firstPid)
     Wait-Until "clean tray exit while hidden" { -not (Get-Process -Id $firstPid -ErrorAction SilentlyContinue) } $StartupWaitSeconds
     if (-not (Get-Content -LiteralPath $appLog -Raw).Contains('clean shutdown complete')) { throw "normal shutdown log missing" }
-    if (Test-Path -LiteralPath (Join-Path $appData 'AutoKey-Rust\logs\active-session.txt')) { throw "session marker not cleared on normal exit" }
+    if (Test-Path -LiteralPath (Join-Path $appData 'AutoKey\logs\active-session.txt')) { throw "session marker not cleared on normal exit" }
     $diagnosticContent = Get-Content -LiteralPath $appLog -Raw
     if ($diagnosticContent -notmatch '\[\d{4}-\d{2}-\d{2}T[^\]]+Z\] unix_ms=\d+ pid=\d+ level=INFO' -or
         -not $diagnosticContent.Contains('schema=1') -or
@@ -341,6 +347,7 @@ try {
         AutostartMainWindowHidden = $true
         SecondInstanceExitCode = $second.ExitCode
         FirstInstanceWakeVisible = if ($BackgroundOnly) { 'Skipped: background only' } else { $true }
+        RestoredWindowTitle = if ($BackgroundOnly) { 'Skipped: background only' } else { $mainTitle }
         HiddenCtrlZSwitches = if ($LifecycleOnly -or $SkipProfileHotkey) { 'Not tested' } else { 23 }
         HiddenInjectedShortcuts = if ($LifecycleOnly) { 'Not tested' } else { $true }
         HeldKeyRepeatSuppressed = if ($LifecycleOnly) { 'Not tested' } else { $true }
@@ -372,7 +379,7 @@ finally {
         $resolvedRoot = (Resolve-Path -LiteralPath $smokeRoot).Path
         $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
         if (-not $resolvedRoot.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
-            (Split-Path -Leaf $resolvedRoot) -ne "autokey-rust-packaged-smoke-$smokeId") {
+            (Split-Path -Leaf $resolvedRoot) -ne "AutoKeyPackagedSmoke$smokeId") {
             throw "refusing cleanup outside this smoke test's exact temporary directory"
         }
         $removed = $false

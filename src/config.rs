@@ -123,13 +123,32 @@ pub struct Config {
     #[serde(alias = "GlobalRandomDelay")]
     pub global_random_delay: u32,
     pub rapid_interval_ms: u32,
+    #[serde(alias = "LoopMode", deserialize_with = "deserialize_loop_count")]
     pub max_loops: i32,
-    #[serde(
-        alias = "anti_pattern_level",
-        alias = "AntiPatternLevel",
-        rename = "timing_variation_level"
-    )]
+    #[serde(alias = "anti_pattern_level", alias = "AntiPatternLevel")]
     pub timing_variation_level: u8,
+}
+
+// Both applications use the same profile directory. Interpret either spelling
+// in the file being opened, without scanning or copying any other store.
+fn deserialize_loop_count<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<i32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Count {
+        Number(i32),
+        Label(String),
+    }
+    match Count::deserialize(deserializer)? {
+        Count::Number(n) => Ok(n),
+        Count::Label(label) if label == "循环到手动停止" => Ok(-1),
+        Count::Label(label) => label
+            .strip_prefix("循环")
+            .and_then(|s| s.strip_suffix('次'))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| serde::de::Error::custom("无法识别循环次数")),
+    }
 }
 
 impl Default for Config {
@@ -252,33 +271,6 @@ impl AppPreferences {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default)]
-struct LegacyConfig {
-    #[serde(rename = "Keys")]
-    keys: Vec<KeyConfig>,
-    #[serde(rename = "IndependentLoop")]
-    independent_loop: bool,
-    #[serde(rename = "GlobalRandomDelay")]
-    global_random_delay: u32,
-    #[serde(rename = "LoopMode")]
-    loop_mode: String,
-    #[serde(rename = "AntiPatternLevel")]
-    timing_variation_level: u8,
-}
-
-impl Default for LegacyConfig {
-    fn default() -> Self {
-        Self {
-            keys: Vec::new(),
-            independent_loop: true,
-            global_random_delay: 100,
-            loop_mode: "循环到手动停止".to_owned(),
-            timing_variation_level: 2,
-        }
-    }
-}
-
 impl Config {
     pub fn sanitize(&mut self) {
         self.image_monitor.sanitize();
@@ -321,23 +313,10 @@ impl Config {
 
 pub fn initialize_store() -> Result<()> {
     fs::create_dir_all(config_directory())?;
-    let migration_marker = app_directory().join("legacy-migration-v1.json");
-    if !migration_marker.try_exists()? {
-        migrate_previous_rust_store()?;
-        migrate_old_csharp_configs()?;
-        migrate_old_app_state()?;
-        write_json_atomic(&migration_marker, &true)?;
-    }
 
     let default_path = named_config_path(DEFAULT_CONFIG_NAME);
     if !default_path.exists() {
-        let previous_single = app_directory().join(&crate::obfstr!("config.json"));
-        let initial = if previous_single.exists() {
-            read_config_file(&previous_single).unwrap_or_default()
-        } else {
-            Config::default()
-        };
-        write_json_atomic(&default_path, &initial)?;
+        write_json_atomic(&default_path, &Config::default())?;
     }
     Ok(())
 }
@@ -505,7 +484,7 @@ pub fn sanitize_config_name(name: &str) -> String {
 }
 
 pub fn app_directory() -> PathBuf {
-    app_data_directory().join(&crate::obfstr!("AutoKey-Rust"))
+    app_data_directory().join(&crate::obfstr!("AutoKey"))
 }
 
 pub fn config_directory() -> PathBuf {
@@ -527,45 +506,13 @@ fn named_config_path(name: &str) -> PathBuf {
     config_directory().join(format!("{}.json", sanitize_config_name(name)))
 }
 
-fn previous_rust_app_directory() -> PathBuf {
-    app_data_directory().join(&crate::obfstr!("KeyScheduler"))
-}
-
 fn read_config_file(path: &Path) -> Result<Config> {
     let content =
         fs::read_to_string(path).with_context(|| format!("无法读取 {}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&content)
+    let mut config: Config = serde_json::from_str(&content)
         .with_context(|| format!("配置文件格式无效: {}", path.display()))?;
-
-    let mut config = if value.get("Keys").is_some() {
-        let legacy: LegacyConfig = serde_json::from_value(value)?;
-        Config {
-            workflow: Default::default(),
-            image_monitor: Default::default(),
-            keys: legacy.keys,
-            independent_loop: legacy.independent_loop,
-            global_random_delay: legacy.global_random_delay,
-            rapid_interval_ms: DEFAULT_RAPID_INTERVAL_MS,
-            max_loops: parse_legacy_loop_mode(&legacy.loop_mode),
-            timing_variation_level: legacy.timing_variation_level,
-        }
-    } else {
-        serde_json::from_value(value)?
-    };
     config.sanitize();
     Ok(config)
-}
-
-fn parse_legacy_loop_mode(value: &str) -> i32 {
-    if value.contains("手动停止") {
-        return -1;
-    }
-    value
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .unwrap_or(-1)
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -611,116 +558,6 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
         return Err(error).with_context(|| format!("无法写入 {}", path.display()));
     }
     Ok(())
-}
-
-fn migrate_previous_rust_store() -> Result<()> {
-    let old_directory = previous_rust_app_directory();
-    if !old_directory.exists() || old_directory == app_directory() {
-        return Ok(());
-    }
-
-    let old_configs = old_directory.join(&crate::obfstr!("configs"));
-    if old_configs.exists() {
-        for entry in fs::read_dir(old_configs)? {
-            let entry = entry?;
-            let source = entry.path();
-            if source.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(name) = source.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let destination = named_config_path(name);
-            if destination.exists() {
-                continue;
-            }
-            if let Ok(config) = read_config_file(&source) {
-                write_json_atomic(&destination, &config)?;
-            }
-        }
-    }
-
-    let old_single_config = old_directory.join(&crate::obfstr!("config.json"));
-    let default_path = named_config_path(DEFAULT_CONFIG_NAME);
-    if !default_path.exists() && old_single_config.exists() {
-        if let Ok(config) = read_config_file(&old_single_config) {
-            write_json_atomic(&default_path, &config)?;
-        }
-    }
-
-    let old_preferences = old_directory.join(&crate::obfstr!("app-state.json"));
-    let new_preferences = preferences_path();
-    if !new_preferences.exists() && old_preferences.exists() {
-        let mut preferences: AppPreferences = read_json(&old_preferences).unwrap_or_default();
-        preferences.sanitize();
-        write_json_atomic(&new_preferences, &preferences)?;
-    }
-
-    Ok(())
-}
-
-fn migrate_old_csharp_configs() -> Result<()> {
-    let old_directory = app_data_directory()
-        .join(&crate::obfstr!("AutoKey"))
-        .join(&crate::obfstr!("configs"));
-    if !old_directory.exists() {
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(old_directory)? {
-        let entry = entry?;
-        let source = entry.path();
-        if source.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(name) = source.file_stem().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        let destination = named_config_path(name);
-        if destination.exists() {
-            continue;
-        }
-        if let Ok(config) = read_config_file(&source) {
-            write_json_atomic(&destination, &config)?;
-        }
-    }
-    Ok(())
-}
-
-fn migrate_old_app_state() -> Result<()> {
-    let destination = preferences_path();
-    if destination.exists() {
-        return Ok(());
-    }
-
-    let old_directory = app_data_directory().join(&crate::obfstr!("AutoKey"));
-    if !old_directory.exists() {
-        return Ok(());
-    }
-
-    let old_state = old_directory.join(&crate::obfstr!("app-state.json"));
-    let mut preferences: AppPreferences = read_json(&old_state).unwrap_or_default();
-    preferences.sanitize();
-
-    let old_config = old_directory
-        .join(&crate::obfstr!("configs"))
-        .join(format!("{}.json", preferences.selected_config));
-    if let Ok(content) = fs::read_to_string(old_config) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(width) = value.get("WindowWidth").and_then(serde_json::Value::as_f64) {
-                preferences.window_width = width as f32;
-            }
-            if let Some(height) = value
-                .get("WindowHeight")
-                .and_then(serde_json::Value::as_f64)
-            {
-                preferences.window_height = height as f32;
-            }
-            preferences.sanitize();
-        }
-    }
-
-    write_json_atomic(&destination, &preferences)
 }
 
 #[cfg(test)]
@@ -922,9 +759,35 @@ mod tests {
     }
 
     #[test]
-    fn parses_legacy_loop_modes() {
-        assert_eq!(parse_legacy_loop_mode("循环到手动停止"), -1);
-        assert_eq!(parse_legacy_loop_mode("循环10次"), 10);
+    fn shared_directory_profiles_keep_keys_and_loop_mode_when_opened() {
+        let config: Config = serde_json::from_str(r#"{
+            "Keys":[{"IsEnabled":true,"KeyCode":65,"KeyName":"A","Delay":230,"RandomDelay":30}],
+            "IndependentLoop":false,"GlobalRandomDelay":15,"LoopMode":"循环10次","AntiPatternLevel":1
+        }"#).unwrap();
+        assert_eq!(
+            config.keys[0],
+            KeyConfig {
+                enabled: true,
+                vk_code: 65,
+                key_name: "A".into(),
+                base_delay: 230,
+                random_range: 30,
+                ..Default::default()
+            }
+        );
+        assert!(!config.independent_loop);
+        assert_eq!(config.global_random_delay, 15);
+        assert_eq!(config.max_loops, 10);
+        assert_eq!(config.timing_variation_level, 1);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["max_loops"], 10);
+        assert_eq!(saved["keys"][0]["vk_code"], 65);
+        assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+        let continuous: Config = serde_json::from_str(r#"{"LoopMode":"循环到手动停止"}"#).unwrap();
+        assert_eq!(continuous.max_loops, -1);
+        let preferences: AppPreferences =
+            serde_json::from_str(r#"{"SelectedConfig":"test"}"#).unwrap();
+        assert_eq!(preferences.selected_config, "test");
     }
 
     #[test]

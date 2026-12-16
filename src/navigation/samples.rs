@@ -4,11 +4,26 @@ use crate::workflow::clipboard;
 use collection::Reading;
 use std::path::PathBuf;
 
+type CachedNote = (bool, Option<u16>, &'static str);
 pub(super) struct Map {
     pub index: usize,
     pub scene: Scene,
     image: eframe::egui::ColorImage,
     elapsed: f32,
+    note: std::cell::Cell<Option<CachedNote>>,
+}
+impl Map {
+    pub(super) fn status(&self, options: Options) -> &'static str {
+        let jump = options.jump.is_some();
+        if let Some((old_jump, rope, note)) = self.note.get() {
+            if (old_jump, rope) == (jump, options.rope) {
+                return note;
+            }
+        }
+        let note = preview_status(&self.scene, jump, options.rope);
+        self.note.set(Some((jump, options.rope, note)));
+        note
+    }
 }
 
 impl State {
@@ -36,7 +51,7 @@ fn read_map(run: u64, index: usize, image: &image::RgbaImage) -> Option<Map> {
         image
     };
     let mut detector = Vision::default();
-    let Some(scene) = detector.read(im) else {
+    let Some(scene) = detector.read(im).or_else(|| detector.clipped_sample(im)) else {
         crate::logging::navigation(
             "nav_samples",
             &format!(
@@ -58,6 +73,7 @@ fn read_map(run: u64, index: usize, image: &image::RgbaImage) -> Option<Map> {
         return None;
     }
     Some(Map {
+        note: Default::default(),
         index,
         image: map_preview(im, scene.frame),
         scene,

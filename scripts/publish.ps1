@@ -3,10 +3,9 @@ param([switch]$StopOnly)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$release = Join-Path $root 'target\release\AutoKeyRust.exe'
+$release = Join-Path $root 'target\release\AutoKey.exe'
 $dist = Join-Path $root 'dist'
-$published = Join-Path $dist 'AutoKeyRust.exe'
-$obsolete = Join-Path $dist 'AutoKeyRust-20slots.exe'
+$published = Join-Path $dist 'AutoKey.exe'
 
 function Get-ReleaseHash([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -19,11 +18,14 @@ function Get-ReleaseHash([string]$Path) {
     }
 }
 
-if (-not $StopOnly -and -not (Test-Path -LiteralPath $release -PathType Leaf)) {
-    throw "Missing release build: $release"
+if (-not $StopOnly) {
+    $version = (Get-Item -LiteralPath $release).VersionInfo
+    if ($version.ProductName -cne 'AutoKey' -or $version.OriginalFilename -cne 'AutoKey.exe') {
+        throw "Unexpected executable metadata: $release"
+    }
 }
 
-$knownPaths = @($published, $obsolete, $release, (Join-Path $root 'target\debug\AutoKeyRust.exe'))
+$knownPaths = @($published, $release, (Join-Path $root 'target\debug\AutoKey.exe'))
 Add-Type @"
 using System;
 using System.Text;
@@ -56,7 +58,7 @@ public static class AutoKeyReleaseWindow {
 }
 "@
 
-foreach ($running in Get-CimInstance Win32_Process -Filter "Name='AutoKeyRust.exe' OR Name='AutoKeyRust-20slots.exe'") {
+foreach ($running in Get-CimInstance Win32_Process -Filter "Name='AutoKey.exe'") {
     # CIM/Get-Process omit image paths for elevated processes. Limited query
     # access can verify them without elevation; never silently miss a live EXE.
     $imagePath = $running.ExecutablePath
@@ -69,8 +71,8 @@ foreach ($running in Get-CimInstance Win32_Process -Filter "Name='AutoKeyRust.ex
     # Older releases signal true shutdown through the tray menu. The PID and HWND
     # owner must both match the process with the verified application path.
     $quitSent = $false
-    $log = Join-Path $env:APPDATA 'AutoKey-Rust\logs\app.log'
-    $diagnostic = Join-Path $env:APPDATA 'AutoKey-Rust\logs\diagnostic.log'
+    $log = Join-Path $env:APPDATA 'AutoKey\logs\app.log'
+    $diagnostic = Join-Path $env:APPDATA 'AutoKey\logs\diagnostic.log'
     foreach ($logFile in @($diagnostic, $log, "$log.1")) {
         if (-not (Test-Path -LiteralPath $logFile -PathType Leaf)) { continue }
         $pattern = '(?m)pid=' + $app.Id + '\b[^\r\n]*?tray_ready: hwnd=(\d+) exit_command=(\d+)'
@@ -87,30 +89,13 @@ foreach ($running in Get-CimInstance Win32_Process -Filter "Name='AutoKeyRust.ex
     }
     if (-not $quitSent) { $quitSent = $app.CloseMainWindow() }
     if (-not $app.HasExited -and (-not $quitSent -or -not $app.WaitForExit(15000))) {
-        throw "PID $($app.Id) did not exit cleanly. Exit AutoKeyRust from its tray menu before publishing."
+        throw "PID $($app.Id) did not exit cleanly. Exit AutoKey from its tray menu before publishing."
     }
     Write-Host "Exited $imagePath (PID $($running.ProcessId))"
 }
 if ($StopOnly) { return }
 
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
-if (Test-Path -LiteralPath $obsolete -PathType Leaf) {
-    # Do not silently invalidate a user's existing startup entry.
-    $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
-    $shortcut = Join-Path $startup 'AutoKey-Rust.lnk'
-    if (Test-Path -LiteralPath $shortcut -PathType Leaf) {
-        $shell = New-Object -ComObject WScript.Shell
-        if ($shell.CreateShortcut($shortcut).TargetPath -eq $obsolete) {
-            throw "Startup still uses $obsolete. Point it to $published before removing the old copy."
-        }
-    }
-    $registered = Get-ScheduledTask | Where-Object {
-        $_.Actions | Where-Object { $_.Execute -and $_.Execute.Trim('"') -eq $obsolete }
-    }
-    if ($registered) {
-        throw "A scheduled task still uses $obsolete. Point it to $published before removing the old copy."
-    }
-}
 
 $hash = Get-ReleaseHash $release
 $stage = Join-Path $dist ('.publish-' + [guid]::NewGuid().ToString('N') + '.tmp')
@@ -122,9 +107,6 @@ try {
     [AutoKeyReleaseWindow]::Replace($stage, $published)
     if ((Get-ReleaseHash $published) -ne $hash) {
         throw 'Published executable does not match the release build.'
-    }
-    if (Test-Path -LiteralPath $obsolete -PathType Leaf) {
-        Remove-Item -LiteralPath $obsolete
     }
     Write-Host "Published $published"
     Write-Host "SHA-256 $hash"

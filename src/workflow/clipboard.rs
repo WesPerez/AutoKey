@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(picture.decode().unwrap(), image);
         assert!(super::super::Picture::from_image("click".into(), &decoded).is_ok());
         let path = std::env::temp_dir().join(format!(
-            "autokey-paste-{}-{}.png",
+            "AutoKeyPaste{}-{}.png",
             std::process::id(),
             fastrand::u64(..)
         ));

@@ -97,14 +97,23 @@ pub(super) fn find_template_above_threshold(
             )
         })
         .collect();
+    let filter = Projection::prepare(&offsets, samples.energy, threshold);
+    let width = (frame.width - template.width + 1) as usize;
+    let mut candidates = vec![true; width];
     let mut best: Option<TemplateMatch> = None;
     for y in 0..=frame.height - template.height {
         if cancelled() {
             return None;
         }
+        if let Some(filter) = &filter {
+            filter.screen_row(frame, integral, template, y, &mut candidates);
+        }
         'position: for x in 0..=frame.width - template.width {
             if x % 64 == 0 && cancelled() {
                 return None;
+            }
+            if !candidates[x as usize] {
+                continue;
             }
             let cutoff = best
                 .as_ref()
@@ -180,4 +189,80 @@ pub(super) fn find_template_above_threshold(
         }
     }
     best
+}
+
+// Evaluate one Cauchy-Schwarz bound for consecutive windows together.
+// Contiguous frame reads let the compiler vectorize the otherwise scattered
+// per-window sample loop. Survivors still take the original f64 score path.
+struct Projection {
+    samples: Vec<(usize, f32)>,
+    remaining: f32,
+    cutoff: f32,
+}
+
+impl Projection {
+    fn prepare(offsets: &[(usize, f64)], energy: f64, threshold: f32) -> Option<Self> {
+        if !(0.7..=1.0).contains(&threshold) || energy <= 0.01 {
+            return None;
+        }
+        let mut remaining = energy;
+        let mut samples = Vec::new();
+        for &(offset, value) in offsets.iter().take(512) {
+            remaining -= value * value;
+            samples.push((offset, value as f32));
+            if remaining < energy * (threshold as f64 * threshold as f64 - 0.115) {
+                return Some(Self {
+                    samples,
+                    remaining: remaining.max(0.) as f32,
+                    cutoff: (threshold - 0.001) * energy.sqrt() as f32,
+                });
+            }
+        }
+        None
+    }
+
+    fn screen_row(
+        &self,
+        frame: &GrayFrame,
+        integral: &GrayFrameIntegral,
+        template: &GrayFrame,
+        y: u32,
+        candidates: &mut [bool],
+    ) {
+        const N: usize = 32;
+        for (chunk, out) in candidates.chunks_exact_mut(N).enumerate() {
+            if chunk % 2 == 0 && cancelled() {
+                return;
+            }
+            let mut means = [0f32; N];
+            let mut energies = [0f32; N];
+            for i in 0..N {
+                (means[i], energies[i]) = integral.window_mean_and_energy(
+                    (chunk * N + i) as u32,
+                    y,
+                    template.width,
+                    template.height,
+                );
+            }
+            let mut dot = [0f32; N];
+            let mut used = [0f32; N];
+            let base = y as usize * frame.width as usize + chunk * N;
+            for &(offset, t) in &self.samples {
+                let row = &frame.pixels[base + offset..base + offset + N];
+                for i in 0..N {
+                    let v = row[i] - means[i];
+                    dot[i] += t * v;
+                    used[i] += v * v;
+                }
+            }
+            for i in 0..N {
+                let energy = energies[i];
+                // Flat and near-flat windows require the difference scorer.
+                // Round outward for mean rounding and f32 accumulation.
+                let residual = (energy * 1.0002 + 0.0001 - used[i]).max(0.);
+                out[i] = energy < 0.01
+                    || dot[i] + (self.remaining * residual).sqrt() >= self.cutoff * energy.sqrt();
+            }
+        }
+    }
 }

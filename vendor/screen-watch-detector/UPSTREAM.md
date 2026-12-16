@@ -33,8 +33,12 @@ The upstream sparse/coarse candidate limits can miss a high-correlation target.
 `detect/bounded.rs` supplements a failed or low-confidence fast result with a
 full-resolution search using Cauchy and rectangular-projection upper bounds.
 Acceptance still uses normalized correlation/difference scores and the configured
-threshold; this is not a score rescaling. Means, energies and dot products accumulate
-in f64 to avoid large-template f32 accumulation drift. A fast score >= max(threshold,
+threshold; this is not a score rescaling. The final score accumulates in f64.
+The row prefilter batches 32 adjacent positions, using an outward margin on
+an f32 partial correlation bound. Flat windows, incomplete batches and
+unsupported thresholds retain the original fallback. The local_profile_replay
+test reads AK_FRAME and AK_TEMPLATE_DIR (0.png through 12.png) for offline
+timing without packaging private fixtures. A fast score >= max(threshold,
 0.95) can still return early: this is not a global-maximum guarantee. The extra
 template cache stores four bytes per pixel; per-scan offsets and full integral sums
 are temporary. Large absent templates can still be expensive; measure this path.

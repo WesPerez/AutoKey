@@ -175,10 +175,7 @@ fn update_overlay_icon(
     let Some(icon) = create_overlay_hicon(running, config_name) else {
         return false;
     };
-    let description = format!(
-        "AutoKeyRust {}",
-        crate::icon::config_badge_text(config_name)
-    );
+    let description = format!("AutoKey {}", crate::icon::config_badge_text(config_name));
     let description: Vec<u16> = description.encode_utf16().chain(Some(0)).collect();
     let result = unsafe {
         static COM_INIT: Once = Once::new();
@@ -282,7 +279,7 @@ fn replace_icon(slot: &mut Option<isize>, icon: isize) {
 #[test]
 fn failed_explorer_property_update_does_not_rewrite_the_icon() {
     let directory = std::env::temp_dir().join(format!(
-        "autokey-icon-test-{}-{}",
+        "AutoKeyIconTest{}-{}",
         std::process::id(),
         fastrand::u64(..)
     ));

@@ -29,7 +29,7 @@
 旧负载测试能观察消息间隔，部分测试直接向隐藏窗口发消息，绕过了键盘入口。新回放在独立进程内模拟前台、键态和键盘事件，经过实际键盘处理函数、手动线程、自动调度和输出互斥逻辑，从独立 Win32 子窗口读回程序投递的消息。检查按下顺序、持续重复、松开顺序和按键放行决定。组合开关与自动开关交叉为 4 种模式，每种穿插 8 个键，合计 32 次交叠。
 
 ```powershell
-cargo test --locked -p AutoKeyRust hook::replay::held_keys_through_handler_and_resident -- --ignored --exact --nocapture
+cargo test --locked -p AutoKey hook::replay::held_keys_through_handler_and_resident -- --ignored --exact --nocapture
 ```
 
 - 单独的 A、D、G、S 手动计时测试在 2 秒内收到 99 个完整批次，S 间隔中位数 20.23 毫秒，P95 为 21.30 毫秒。G 另设 10 秒冷却时，下一次在 10.004 秒出现。
@@ -41,7 +41,7 @@ cargo test --locked -p AutoKeyRust hook::replay::held_keys_through_handler_and_r
 
 - 格式检查与 Clippy 通过。工作区常规测试 331 项、单独运行的测试 14 项、发布模式识图基准 6 项，共 351 项通过。另有 2 项依赖当前剪贴板图片、1 项需要可见窗口交互的测试未运行。
 - 中间版本通过了隔离桌面的左 Alt、Ctrl+Alt+Space、Ctrl+Shift+Z、Ctrl+Z 和按住快捷键去重测试，记录到 23 次后台切档。之后补充了同键放行的松开保护与事件时间检查。最终版的测试窗口未能获得焦点，脚本在发键前中止。最终版的桌面热键未完成复验。
-- 最终版通过 `build.bat -LifecycleOnly` 发布。隐藏启动、单实例唤醒和托盘退出通过，隐藏空闲 35 秒平均占用单核 0.09%。编译产物与 `dist\AutoKeyRust.exe` 的 SHA-256 均为 `5AC23C8048B18C14511FCF706367CF644EE2446343FC88A97841A4035F165AEA`。
+- 最终版通过 `build.bat -LifecycleOnly` 发布。隐藏启动、单实例唤醒和托盘退出通过，隐藏空闲 35 秒平均占用单核 0.09%。编译产物与 `dist\AutoKey.exe` 的 SHA-256 均为 `5AC23C8048B18C14511FCF706367CF644EE2446343FC88A97841A4035F165AEA`。
 - 本地验证日志保存在 `target/review-1214/`。历史回放按提交号和场景命名，本次复验见 `validated-*.log`、`bench-validated.log`、`package-lifecycle.log` 与 `desktop-dist.log`。清理 Cargo 缓存会移除这些本地日志。
 
 ## 12 月 15 日提交前复审

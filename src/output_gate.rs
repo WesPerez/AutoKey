@@ -1,6 +1,7 @@
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 static WORKFLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn workflow_active() -> bool {
@@ -9,6 +10,9 @@ pub(crate) fn workflow_active() -> bool {
 
 struct State {
     workflow: bool,
+    automatic: Option<Arc<AtomicBool>>,
+    navigating: bool,
+    collecting: bool,
     workflow_waiters: u32,
     automatic_holds: [u16; 256],
     sustained: [bool; 256],
@@ -17,8 +21,17 @@ struct State {
     chord_reserved: [bool; 256],
 }
 
+impl State {
+    fn automatic_stopping(&self) -> bool {
+        self.automatic
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+    }
+}
+
 pub struct OutputGate {
     state: Mutex<State>,
+    navigation_running: AtomicBool,
     navigation_epoch: std::sync::atomic::AtomicU64,
     // At most one same-window continuation may wait for the workflow worker.
     pub(crate) continuation: Mutex<Option<crate::navigation::Continuation>>,
@@ -29,6 +42,9 @@ impl Default for OutputGate {
         Self {
             state: Mutex::new(State {
                 workflow: false,
+                automatic: None,
+                navigating: false,
+                collecting: false,
                 workflow_waiters: 0,
                 automatic_holds: [0; 256],
                 sustained: [false; 256],
@@ -36,6 +52,7 @@ impl Default for OutputGate {
                 manual_combo_intent: [0; 256],
                 chord_reserved: [false; 256],
             }),
+            navigation_running: AtomicBool::new(false),
             navigation_epoch: Default::default(),
             continuation: Default::default(),
         }
@@ -43,6 +60,57 @@ impl Default for OutputGate {
 }
 
 impl OutputGate {
+    pub(crate) fn navigation_started(self: &Arc<Self>) -> NavigationRun {
+        self.navigation_running.store(true, Ordering::Release);
+        NavigationRun(self.clone())
+    }
+    pub(crate) fn navigation_running(&self) -> bool {
+        self.navigation_running.load(Ordering::Acquire)
+    }
+    pub(crate) fn automatic_session(self: &Arc<Self>) -> AutomaticSession {
+        let mut state = self.state.lock();
+        let stop = Arc::new(AtomicBool::new(false));
+        state.automatic = Some(stop.clone());
+        AutomaticSession {
+            gate: self.clone(),
+            stop,
+        }
+    }
+    pub(crate) fn stop_for_navigation(self: &Arc<Self>) -> NavigationPause {
+        let mut state = self.state.lock();
+        state.navigating = true;
+        let was_running = state
+            .automatic
+            .as_ref()
+            .is_some_and(|stop| !stop.swap(true, Ordering::AcqRel));
+        NavigationPause {
+            gate: self.clone(),
+            was_running,
+        }
+    }
+    pub(crate) fn automatic_stopping(&self) -> bool {
+        self.state.lock().automatic_stopping()
+    }
+    pub(crate) fn navigating(&self) -> bool {
+        self.state.lock().navigating
+    }
+    pub(crate) fn collection_pause(self: &Arc<Self>) -> Result<CollectionPause> {
+        let mut state = self.state.lock();
+        anyhow::ensure!(
+            state.workflow && !state.collecting,
+            "采集前尚未取得独占按键权限"
+        );
+        let stop_on_failure = state.automatic.clone();
+        state.collecting = true;
+        Ok(CollectionPause {
+            gate: self.clone(),
+            stop_on_failure,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn collecting(&self) -> bool {
+        self.state.lock().collecting
+    }
     pub(crate) fn cancel_navigation(&self) {
         self.navigation_epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -59,8 +127,13 @@ impl OutputGate {
     }
 
     pub(crate) fn automatic_paused(&self) -> bool {
+        self.automatic_state().0
+    }
+    pub(crate) fn automatic_state(&self) -> (bool, bool) {
         let state = self.state.lock();
-        state.workflow || state.workflow_waiters != 0
+        let paused =
+            state.workflow || state.collecting || state.navigating || state.workflow_waiters != 0;
+        (paused, state.automatic_stopping())
     }
 
     #[cfg(test)]
@@ -68,6 +141,7 @@ impl OutputGate {
         let mut state = self.state.lock();
         anyhow::ensure!(
             !state.workflow
+                && !state.collecting
                 && !state.automatic_holds.iter().any(|v| *v != 0)
                 && !state.manual_hold.iter().any(|v| *v)
                 && !state.manual_combo_intent.iter().any(|v| *v != 0)
@@ -81,7 +155,10 @@ impl OutputGate {
 
     pub(crate) fn reserve_chord(&self, members: &[u16], manual: bool) -> bool {
         let mut state = self.state.lock();
-        if state.workflow || (!manual && state.workflow_waiters != 0) {
+        if state.workflow
+            || state.collecting
+            || (!manual && (state.navigating || state.workflow_waiters != 0))
+        {
             return false;
         }
         if members.iter().copied().any(|vk| {
@@ -108,7 +185,7 @@ impl OutputGate {
         main: Option<u16>,
     ) -> Option<Vec<u16>> {
         let mut state = self.state.lock();
-        if state.workflow || state.workflow_waiters != 0 {
+        if state.workflow || state.collecting || state.navigating || state.workflow_waiters != 0 {
             return None;
         }
         if required.iter().any(|&vk| {
@@ -204,6 +281,8 @@ impl OutputGate {
         let mut state = self.state.lock();
         let i = usize::from(vk);
         if state.workflow
+            || state.collecting
+            || state.navigating
             || state.workflow_waiters != 0
             || state.manual_hold[i]
             || state.manual_combo_intent[i] != 0
@@ -255,6 +334,7 @@ impl OutputGate {
         let state = self.state.lock();
         let i = usize::from(vk);
         if state.workflow
+            || state.collecting
             || !state.manual_hold[i]
             || state.automatic_holds[i] != 0
             || state.chord_reserved[i]
@@ -262,6 +342,73 @@ impl OutputGate {
             return Ok(false);
         }
         send()
+    }
+}
+
+// The panel joins its previous worker before starting another. The captured
+// guard clears the indicator even on early return, spawn failure or panic.
+pub(crate) struct NavigationRun(Arc<OutputGate>);
+impl Drop for NavigationRun {
+    fn drop(&mut self) {
+        self.0.navigation_running.store(false, Ordering::Release);
+    }
+}
+
+// Each automatic run owns its stop token. A later run must never be
+// affected by cancellation or completion of an earlier collection.
+pub(crate) struct AutomaticSession {
+    gate: Arc<OutputGate>,
+    stop: Arc<AtomicBool>,
+}
+#[cfg(test)]
+impl AutomaticSession {
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+impl Drop for AutomaticSession {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock();
+        if state
+            .automatic
+            .as_ref()
+            .is_some_and(|run| Arc::ptr_eq(run, &self.stop))
+        {
+            state.automatic = None;
+        }
+    }
+}
+
+pub(crate) struct NavigationPause {
+    gate: Arc<OutputGate>,
+    pub(crate) was_running: bool,
+}
+impl Drop for NavigationPause {
+    fn drop(&mut self) {
+        self.gate.state.lock().navigating = false;
+    }
+}
+
+pub(crate) struct CollectionPause {
+    gate: Arc<OutputGate>,
+    stop_on_failure: Option<Arc<AtomicBool>>,
+}
+impl CollectionPause {
+    pub(crate) fn was_running(&self) -> bool {
+        self.stop_on_failure.is_some()
+    }
+    pub(crate) fn complete(mut self) {
+        self.stop_on_failure = None;
+    }
+}
+impl Drop for CollectionPause {
+    fn drop(&mut self) {
+        // The existing scheduler resumes when its lease is released. If input
+        // was interrupted, stop only the original run before reopening the gate.
+        if let Some(run) = &self.stop_on_failure {
+            run.store(true, Ordering::Release);
+        }
+        self.gate.state.lock().collecting = false;
     }
 }
 
@@ -273,7 +420,9 @@ impl WorkflowRequest {
     pub(crate) fn try_begin(&mut self) -> Option<WorkflowLease> {
         let mut state = self.gate.state.lock();
         if !self.waiting
+            || state.automatic_stopping()
             || state.workflow
+            || state.collecting
             || state.automatic_holds.iter().any(|v| *v != 0)
             || state.manual_hold.iter().any(|v| *v)
             || state.manual_combo_intent.iter().any(|v| *v != 0)
@@ -307,6 +456,59 @@ impl Drop for WorkflowLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collection_resumes_only_the_original_enabled_session_after_complete_input() {
+        let gate = Arc::new(OutputGate::default());
+        assert!(gate.collection_pause().is_err());
+        let lease = gate.begin_workflow().unwrap();
+        let idle = gate.collection_pause().unwrap();
+        assert!(!idle.was_running());
+        idle.complete();
+        let first = gate.automatic_session();
+        let success = gate.collection_pause().unwrap();
+        assert!(success.was_running() && gate.collecting());
+        assert!(!gate
+            .auto_down(65, || panic!("leaked automatic key"))
+            .unwrap());
+        drop(lease);
+        assert!(gate.automatic_paused());
+        assert!(!gate.reserve_chord(&[65], true));
+        assert!(gate.reserve_automatic_chord(&[65], None).is_none());
+        assert!(!gate
+            .auto_down(65, || panic!("output during collection"))
+            .unwrap());
+        success.complete();
+        assert!(!gate.collecting() && !first.stopped() && !gate.automatic_paused());
+        let lease = gate.begin_workflow().unwrap();
+        let interrupted = gate.collection_pause().unwrap();
+        drop(interrupted);
+        assert!(first.stopped());
+        drop(first);
+        let stopped = gate.automatic_session();
+        let pending = gate.collection_pause().unwrap();
+        drop(stopped);
+        let replacement = gate.automatic_session();
+        drop(pending);
+        drop(lease);
+        assert!(!replacement.stopped() && !gate.automatic_paused());
+    }
+
+    #[test]
+    fn navigation_waits_for_session_shutdown_even_between_two_automatic_presses() {
+        let gate = Arc::new(OutputGate::default());
+        let session = gate.automatic_session();
+        let navigation = gate.stop_for_navigation();
+        assert!(navigation.was_running && session.stopped());
+        let mut request = gate.request_workflow();
+        assert!(request.try_begin().is_none());
+        drop(session);
+        let lease = request.try_begin().expect("automatic worker stopped");
+        assert!(!gate.automatic_stopping());
+        assert!(!gate.collection_pause().unwrap().was_running());
+        drop(lease);
+        drop(navigation);
+        assert!(!gate.automatic_paused());
+    }
 
     #[test]
     fn workflow_request_drains_automatic_holds_and_restores_output_on_cancel() {

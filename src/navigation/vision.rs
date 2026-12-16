@@ -2,7 +2,7 @@ use super::plan::Terrain;
 use image::RgbaImage;
 pub type Point = (i32, i32);
 pub type Rect = [u32; 4];
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Scene {
     pub frame: Rect,
     pub player: Option<Point>,
@@ -37,8 +37,8 @@ impl Markers {
 // The workshop's position marker has a pale circular rim and the goal has
 // a diamond rim. Probe a band instead of one pixel to allow for resampling.
 fn outlined(im: &RgbaImage, [ox, oy, w, h]: Rect, point: Point, kind: u8, size: usize) -> bool {
-    let scale = w as f32 / 414.;
-    if !(5.0..=19.0).contains(&(size as f32 / scale)) {
+    let scale = (w as f32 / 414.).max(0.45);
+    if !(5.0..=20.0).contains(&(size as f32 / scale)) {
         return false;
     }
     let mut hits = 0;
@@ -47,7 +47,8 @@ fn outlined(im: &RgbaImage, [ox, oy, w, h]: Rect, point: Point, kind: u8, size: 
         for (a, b) in [(u, v), (-v, u), (-u, -v), (v, -u)] {
             let observed = (if kind == 1 { 8..=13 } else { 9..=15 }).any(|radius| {
                 let dx = (radius as f32 * a * scale / norm).round() as i32;
-                let dy = (radius as f32 * b * h as f32 / (175. * norm)).round() as i32;
+                let sy = if w < 235 { scale } else { h as f32 / 175. };
+                let dy = (radius as f32 * b * sy / norm).round() as i32;
                 let (x, y) = (point.0 + dx, point.1 + dy);
                 if x < 2 || x + 2 >= w as i32 || y < 2 || y + 2 >= h as i32 {
                     return false;
@@ -67,7 +68,7 @@ fn borders(im: &RgbaImage, known_size: bool) -> Vec<Rect> {
     let (w, h) = im.dimensions();
     let mut found: Vec<Rect> = Vec::new();
     let hit = |x, y| edge(im.get_pixel(x, y).0);
-    for top in 0..h.saturating_sub(72) {
+    for top in 0..h.saturating_sub(60) {
         let mut x = 0;
         while x < w {
             while x < w && !hit(x, top) {
@@ -85,21 +86,29 @@ fn borders(im: &RgbaImage, known_size: bool) -> Vec<Rect> {
             if found
                 .iter()
                 .any(|&[a, b, c, _]| b.abs_diff(top) <= 6 && (a + c / 2).abs_diff(mid) <= 24)
-                || (1..=8).filter(|i| hit(mid, top + 8 * i)).count() >= 7
+                || (1..=8).filter(|i| hit(mid, top + 7 * i)).count() >= 7
             {
                 continue;
             }
-            for bot in top + 72..h.min(top + x - start + 42) {
+            for bot in top + 60..h.min(top + x - start + 42) {
                 if !hit(mid, bot) || !hit(mid - 40, bot) || !hit(mid + 40, bot) {
                     continue;
                 }
                 let side = |at: u32| {
-                    (at.saturating_sub(23)..w.min(at + 24)).find(|&col| {
-                        (1..=8)
-                            .filter(|i| hit(col, top + (bot - top) * i / 9))
-                            .count()
-                            >= 7
-                    })
+                    (at.saturating_sub(23)..w.min(at + 24))
+                        .filter(|&col| {
+                            (1..=8)
+                                .filter(|i| hit(col, top + (bot - top) * i / 9))
+                                .count()
+                                >= 7
+                        })
+                        .min_by_key(|col| {
+                            if x - start < 235 {
+                                col.abs_diff(at)
+                            } else {
+                                *col
+                            }
+                        })
                 };
                 if let (Some(l), Some(r)) = (side(start), side(x - 1)) {
                     if r < l + 145 {
@@ -171,6 +180,44 @@ impl Vision {
     pub fn forget_terrain(&mut self) {
         self.previous = None;
     }
+    // A pasted crop may be missing the left margin. Require the three
+    // remaining edges plus registered terrain. Never use this for live input.
+    pub(super) fn clipped_sample(&mut self, im: &RgbaImage) -> Option<Scene> {
+        let (w, h) = im.dimensions();
+        if !(245..=700).contains(&w) || !(90..=360).contains(&h) {
+            return None;
+        }
+        let horizontal = |y| (0..w - 25).step_by(4).all(|x| edge(im[(x, y)].0));
+        let top = (0..h - 89).find(|&y| horizontal(y))?;
+        let bottom = (top + 89..h).find(|&y| horizontal(y))?;
+        let height = bottom - top + 1;
+        let right =
+            (w - 24..w).find(|&x| (1..=8).all(|i| edge(im[(x, top + height * i / 9)].0)))?;
+        let width = (height * 418 + 79) / 158;
+        let pad = width.checked_sub(right + 1)?;
+        if !(1..=12).contains(&pad) {
+            return None;
+        }
+        let mut view = RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        image::imageops::replace(&mut view, im, pad as i64, -(top as i64));
+        let mut scene = self.read_region(&view, [0, 0, width, height], None)?;
+        if !scene.terrain.anchored || scene.player.is_none() {
+            return None;
+        }
+        let shift = |x: i32| (x - pad as i32).max(0);
+        for r in &mut scene.terrain.ropes {
+            r.x = shift(r.x)
+        }
+        for s in &mut scene.terrain.shelves {
+            s.l = shift(s.l);
+            s.r = shift(s.r)
+        }
+        for p in [&mut scene.player, &mut scene.goal].into_iter().flatten() {
+            p.0 = shift(p.0)
+        }
+        scene.frame = [0, top, right + 1, height];
+        Some(scene)
+    }
     pub fn read(&mut self, im: &RgbaImage) -> Option<Scene> {
         let previous = self.previous.take();
         let mut best: Option<Scene> = None;
@@ -216,6 +263,28 @@ impl Vision {
         // Only blend scores for the same physical connection on matching maps.
         if let Some((pw, ph, old)) = previous {
             if (pw, ph) == (w, h) && s.terrain.consistent_with(&old) {
+                if s.terrain.anchored
+                    && !s.ambiguous
+                    && old.shelves.len() == s.terrain.shelves.len()
+                {
+                    // Registered geometry is stable. Keep an observed connection
+                    // only while a marker overlaps its column and vertical span.
+                    let radius = (w as i32 * 14 / 414).max(6);
+                    for r in &old.ropes {
+                        if s.terrain.ropes.iter().any(|a| {
+                            a.upper == r.upper && a.lower == r.lower && (a.x - r.x).abs() <= 3
+                        }) {
+                            continue;
+                        }
+                        if [s.player, s.goal].into_iter().flatten().any(|(x, y)| {
+                            (x - r.x).abs() <= radius
+                                && y >= old.shelves[r.upper].y - radius
+                                && y <= old.shelves[r.lower].y + radius
+                        }) {
+                            s.terrain.ropes.push(*r);
+                        }
+                    }
+                }
                 for r in &mut s.terrain.ropes {
                     if let Some(a) = old.ropes.iter().find(|a| {
                         (a.x - r.x).abs() <= 3

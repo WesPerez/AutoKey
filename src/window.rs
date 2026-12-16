@@ -59,7 +59,7 @@ pub struct BoundWindow {
     process: Arc<ProcessHandle>,
     key_presses: Arc<KeyPressHistory>,
     #[cfg(test)]
-    test_focus: Option<isize>,
+    test_focus: Option<Arc<AtomicIsize>>,
 }
 
 #[derive(Debug)]
@@ -167,6 +167,23 @@ impl BoundWindow {
         self.hwnd
     }
 
+    pub(crate) fn request_navigation_focus(&self) -> bool {
+        if cfg!(test) || !self.validate() {
+            return false;
+        }
+        // Only transfer foreground from our own UI, never from another app.
+        unsafe {
+            let hwnd = HWND(self.hwnd as *mut _);
+            if !is_own_process_window(GetForegroundWindow().0 as isize) {
+                return false;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd).as_bool()
+        }
+    }
+
     pub fn title(&self) -> String {
         let current = get_window_title(self.hwnd);
         if current.is_empty() {
@@ -190,7 +207,11 @@ impl BoundWindow {
 
     pub(crate) fn foreground_keyboard_focus(&self) -> Option<KeyboardFocus> {
         #[cfg(test)]
-        if let Some(focused) = self.test_focus {
+        if let Some(focus) = &self.test_focus {
+            let focused = focus.load(Ordering::Acquire);
+            if focused == -1 {
+                return None;
+            }
             let root = HWND(self.hwnd as *mut _);
             return Some(KeyboardFocus {
                 foreground: root,
@@ -309,7 +330,7 @@ impl WindowBinding {
     #[cfg(test)]
     pub(crate) fn for_hidden_window(hwnd: HWND, focus: HWND) -> Self {
         let mut target = BoundWindow::capture_for_test(hwnd).unwrap();
-        target.test_focus = Some(focus.0 as isize);
+        target.test_focus = Some(Arc::new(AtomicIsize::new(focus.0 as isize)));
         Self {
             state: RwLock::new(BindingState {
                 generation: 1,
@@ -318,6 +339,17 @@ impl WindowBinding {
         }
     }
     #[cfg(test)]
+    pub(crate) fn set_test_foreground(&self, focused: bool) {
+        let state = self.state.read();
+        let target = state.target.as_ref().unwrap();
+        target
+            .test_focus
+            .as_ref()
+            .unwrap()
+            .store(if focused { target.hwnd } else { -1 }, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn bind_hidden_for_test(&self, hwnd: HWND) {
         let target = BoundWindow::capture_for_test(hwnd).unwrap();
         let mut state = self.state.write();
@@ -325,16 +357,38 @@ impl WindowBinding {
         state.target = Some(target);
     }
 
-    pub fn bind_candidate(&self, hwnd: isize) -> Result<BindingSnapshot> {
-        let target = capture_bound_window(hwnd)?;
+    pub fn bind_candidate(&self, hwnd: isize) -> Result<(BindingSnapshot, bool)> {
+        Ok(self.install(capture_bound_window(hwnd)?))
+    }
+
+    fn install(&self, target: BoundWindow) -> (BindingSnapshot, bool) {
         let mut state = self.state.write();
+        if let Some(current) = &state.target {
+            if current.hwnd == target.hwnd
+                && current.process_id == target.process_id
+                && current.thread_id == target.thread_id
+                && current.class_name == target.class_name
+                && current.validate()
+            {
+                return (
+                    BindingSnapshot {
+                        generation: state.generation,
+                        target: current.clone(),
+                    },
+                    false,
+                );
+            }
+        }
         state.generation = state.generation.wrapping_add(1);
         state.target = Some(target.clone());
         crate::resident::settings_changed();
-        Ok(BindingSnapshot {
-            generation: state.generation,
-            target,
-        })
+        (
+            BindingSnapshot {
+                generation: state.generation,
+                target,
+            },
+            true,
+        )
     }
 
     pub fn clear(&self) {
@@ -342,6 +396,10 @@ impl WindowBinding {
         state.generation = state.generation.wrapping_add(1);
         state.target = None;
         crate::resident::settings_changed();
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.read().generation
     }
 
     pub fn snapshot(&self) -> Option<BindingSnapshot> {
@@ -983,6 +1041,24 @@ mod tests {
             key_presses: Arc::new(KeyPressHistory::new()),
             test_focus: None,
         }
+    }
+
+    #[test]
+    fn rebinding_same_live_window_preserves_generation_and_key_history() {
+        use crate::input::tests::HiddenWindow;
+        let first = HiddenWindow::create(HWND::default());
+        let second = HiddenWindow::create(HWND::default());
+        let binding = WindowBinding::default();
+        let (original, changed) = binding.install(BoundWindow::capture_for_test(first.0).unwrap());
+        assert!(changed);
+        let (same, changed) = binding.install(BoundWindow::capture_for_test(first.0).unwrap());
+        assert!(!changed && binding.is_current(&original));
+        assert!(Arc::ptr_eq(
+            &original.target.key_presses,
+            &same.target.key_presses
+        ));
+        let (next, changed) = binding.install(BoundWindow::capture_for_test(second.0).unwrap());
+        assert!(changed && binding.is_current(&next) && !binding.is_current(&original));
     }
 
     #[test]

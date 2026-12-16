@@ -51,13 +51,13 @@ impl Rgba {
     }
 }
 
-/// Palette tuned to match the existing sky-blue theme with a clearer icon mark.
-const BG_TOP: Rgba = Rgba::rgb(13, 42, 67);
-const BG_BOTTOM: Rgba = Rgba::rgb(25, 126, 190);
-const PANEL_GLOW: Rgba = Rgba::with_alpha(255, 255, 255, 34);
+/// Same indigo and mint route as the header, with a red tile when repeat is off.
+const BG_TOP: Rgba = Rgba::rgb(37, 58, 157);
+const BG_BOTTOM: Rgba = Rgba::rgb(55, 98, 232);
+const PANEL_GLOW: Rgba = Rgba::with_alpha(255, 255, 255, 14);
 const ROUTE_SHADOW: Rgba = Rgba::with_alpha(8, 26, 42, 95);
 const ROUTE_MAIN: Rgba = Rgba::rgb(242, 250, 255);
-const ROUTE_ACCENT: Rgba = Rgba::rgb(94, 220, 255);
+const ROUTE_ACCENT: Rgba = Rgba::rgb(117, 249, 207);
 const REPEAT_OFF_BG_TOP: Rgba = Rgba::rgb(77, 21, 32);
 const REPEAT_OFF_BG_BOTTOM: Rgba = Rgba::rgb(203, 53, 64);
 const REPEAT_OFF_ROUTE_SHADOW: Rgba = Rgba::with_alpha(49, 8, 18, 95);

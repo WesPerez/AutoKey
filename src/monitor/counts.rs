@@ -141,7 +141,7 @@ mod tests {
         fn new() -> Self {
             Self(
                 std::env::temp_dir()
-                    .join(format!("autokey-counts-{}", fastrand::u64(..)))
+                    .join(format!("AutoKeyCounts{}", fastrand::u64(..)))
                     .join("counts.json"),
             )
         }

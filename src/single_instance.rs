@@ -7,9 +7,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
 };
 
-// Obfuscated identifiers — decoded at runtime to avoid static string scanning.
-// These replace the previous hardcoded GUIDs which were trivially searchable.
-
+// Keep the instance and activation names stable across executable renames.
 fn mutex_name() -> Vec<u16> {
     to_wide(&scoped_name(&crate::obfstr!(
         "Local\\{B3F7A2E1-9C4D-4A8B-B5E6-F1D2C3A4B5E6}"

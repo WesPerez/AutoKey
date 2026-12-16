@@ -3,12 +3,33 @@
 //! Never extrapolate a missing player, or start from a remembered goal.
 use super::*;
 
+// A missing map or a player covering the old diamond is not evidence
+// that the target disappeared. A different visible target can arm directly.
+pub(super) fn next_target(old: Point, frame: Option<&Scene>, absent: &mut u8) -> bool {
+    if let Some(s) = frame.filter(|s| !s.ambiguous && !s.tracked) {
+        if let Some(p) = s.player {
+            if let Some(q) = s.goal {
+                *absent = 0;
+                return !near(old, q);
+            }
+            let radius = (s.frame[2] as i32 * 12 / 414).max(8);
+            if (p.0 - old.0).abs() > radius || (p.1 - old.1).abs() > radius {
+                *absent += 1;
+                return *absent >= 2;
+            }
+        }
+    }
+    *absent = 0;
+    false
+}
+
 pub(super) struct Target {
     frame: Rect,
     point: Point,
     last: Point,
     obscured: Option<Instant>,
     closest: i32,
+    progress: Option<Instant>,
 }
 impl Target {
     pub fn begin(scene: &Scene, point: Point, last: Point) -> Option<Self> {
@@ -18,6 +39,7 @@ impl Target {
             last,
             obscured: None,
             closest: i32::MAX,
+            progress: None,
         })
     }
     pub fn observe(&mut self, scene: &mut Scene, now: Instant) {
@@ -37,6 +59,7 @@ impl Target {
         if d > radius || seen.is_some_and(|g| !near(g, q)) {
             self.obscured = None;
             self.closest = i32::MAX;
+            self.progress = None;
             self.last = p;
             return;
         }
@@ -50,11 +73,21 @@ impl Target {
             return;
         }
         let start = self.obscured.get_or_insert(now);
-        self.closest = self.closest.min(d);
-        if now.saturating_duration_since(*start) > Duration::from_millis(1450)
-            || d > self.closest + 2
+        // Allow a slow final approach only while making recent progress.
+        // Never refresh the deadline on a stationary or oscillating marker.
+        let age = now.saturating_duration_since(*start);
+        let closing = self
+            .progress
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(550));
+        if age > Duration::from_millis(2400)
+            || (age > Duration::from_millis(1450) && (!closing || !near(p, q)))
+            || d > self.closest.saturating_add(2)
         {
             return;
+        }
+        if d < self.closest {
+            self.closest = d;
+            self.progress = Some(now);
         }
         if seen != Some(q) {
             scene.goal = Some(q);

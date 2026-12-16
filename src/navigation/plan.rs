@@ -3,20 +3,20 @@ use crate::direction::{DOWN, LEFT, RIGHT, UP};
 use image::RgbaImage;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shelf {
     pub l: i32,
     pub r: i32,
     pub y: i32,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rope {
     pub x: i32,
     pub upper: usize,
     pub lower: usize,
     pub score: u8,
 }
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Terrain {
     pub shelves: Vec<Shelf>,
     pub ropes: Vec<Rope>,
@@ -24,10 +24,37 @@ pub struct Terrain {
     pub anchored: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Walk(u16),
+    Edge(u16),
+    Climb,
+    Descend,
+    JumpDown,
+    Lift(u16),
+}
+impl Action {
+    pub fn key(self) -> u16 {
+        match self {
+            Self::Walk(key) | Self::Edge(key) | Self::Lift(key) => key,
+            Self::Climb => UP,
+            Self::Descend | Self::JumpDown => DOWN,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Move {
-    pub key: u16,
+    pub action: Action,
     pub to: Point,
-    pub drop: bool,
+}
+impl Move {
+    pub fn walking(self) -> bool {
+        matches!(self.action, Action::Walk(_))
+    }
+    pub fn same_passage(self, other: Self) -> bool {
+        self.action == other.action
+            && self.to.0.abs_diff(other.to.0) <= 5
+            && self.to.1.abs_diff(other.to.1) <= 5
+    }
 }
 impl Terrain {
     pub(super) fn consistent_with(&self, other: &Self) -> bool {
@@ -51,7 +78,10 @@ impl Terrain {
         markers: [Option<Point>; 2],
         crossing: Option<(Point, Option<Point>, &Self)>,
     ) -> Self {
-        if let Some(known) = Self::registered(im, [ox, oy, w, h], markers) {
+        if let Some(known) = Self::registered(im, [ox, oy, w, h], markers)
+            .or_else(|| Self::ruins(im, [ox, oy, w, h], markers))
+            .or_else(|| Self::forest(im, [ox, oy, w, h], markers))
+        {
             return known;
         }
         let pixel = |x: i32, y: i32| im[(ox + x as u32, oy + y as u32)].0;
@@ -221,16 +251,17 @@ impl Scene {
     /// Preview can predict a fall. Execution only uses plan() after observing support.
     #[cfg(test)]
     pub fn preview_path(&self, failures: &[Move]) -> Option<(Option<Point>, Vec<Move>)> {
-        self.preview_with_jump(failures, true)
+        self.preview_with_jump(failures, true, None)
     }
     pub fn preview_with_jump(
         &self,
         failures: &[Move],
         can_jump: bool,
+        rope: Option<u16>,
     ) -> Option<(Option<Point>, Vec<Move>)> {
         let ((x, y), _) = self.pair()?;
         if self.terrain.on((x, y)).is_some() {
-            return Some((None, self.plan_with_jump(failures, can_jump)?));
+            return Some((None, self.plan_with_jump(failures, can_jump, rope)?));
         }
         let support = self
             .terrain
@@ -241,18 +272,51 @@ impl Scene {
         let mut projected = self.clone();
         let landing = (x, support.y);
         projected.player = Some(landing);
-        Some((Some(landing), projected.plan_with_jump(failures, can_jump)?))
+        Some((
+            Some(landing),
+            projected.plan_with_jump(failures, can_jump, rope)?,
+        ))
     }
     pub fn plan(&self, failures: &[Move]) -> Option<Vec<Move>> {
-        self.plan_with_jump(failures, true)
+        self.plan_with_jump(failures, true, None)
     }
-    pub fn plan_with_jump(&self, failures: &[Move], can_jump: bool) -> Option<Vec<Move>> {
+    pub fn plan_with_jump(
+        &self,
+        failures: &[Move],
+        can_jump: bool,
+        rope: Option<u16>,
+    ) -> Option<Vec<Move>> {
         let (p, q) = self.pair()?;
         let t = &self.terrain;
         let from = t.on(p)?;
         let to = t.on(q)?;
-        if from == to && (p.0 - q.0).abs() <= 3 {
-            return Some(vec![]);
+        // A failed step blocks crossing that point in that direction, even
+        // after walking away. Approaching it or moving away is still legal.
+        let blocked = |row: usize, a: i32, b: i32| {
+            let key = if a < b { RIGHT } else { LEFT };
+            failures.iter().any(|m| {
+                m.action == Action::Walk(key)
+                    && t.on(m.to) == Some(row)
+                    && if a < b {
+                        a <= m.to.0 && m.to.0 < b
+                    } else {
+                        b < m.to.0 && m.to.0 <= a
+                    }
+            })
+        };
+        if from == to {
+            if p.0.abs_diff(q.0) <= 3 {
+                return Some(vec![]);
+            }
+            // A failed direction key cannot be cured by leaving solid ground
+            // to approach a same-platform target through a loop.
+            let key = if p.0 < q.0 { RIGHT } else { LEFT };
+            return (!blocked(from, p.0, q.0)).then(|| {
+                vec![Move {
+                    action: Action::Walk(key),
+                    to: (q.0, t.shelves[to].y),
+                }]
+            });
         }
         // Vertices are real entrances, exits and landings. There are no edges through voids.
         let mut nodes = vec![(from, p.0), (to, q.0)];
@@ -264,24 +328,38 @@ impl Scene {
             let k = nodes.len();
             nodes.extend([(r.upper, r.x), (r.lower, r.x)]);
             let height = (t.shelves[r.lower].y - t.shelves[r.upper].y).abs();
-            for (a, b, key, cost) in [(k, k + 1, DOWN, 240), (k + 1, k, UP, 320)] {
-                if key == UP && !can_jump {
+            for (a, b, action, cost) in [
+                (k, k + 1, Action::Descend, 240),
+                (k + 1, k, Action::Climb, 320),
+            ] {
+                if action == Action::Climb && !can_jump {
                     continue;
                 }
-                let attempts = failures
-                    .iter()
-                    .filter(|m| {
-                        m.key == key
-                            && (m.to.0 - r.x).abs() <= 5
-                            && (m.to.1 - t.shelves[nodes[b].0].y).abs() <= 5
-                    })
-                    .count();
+                let passage = Move {
+                    action,
+                    to: (r.x, t.shelves[nodes[b].0].y),
+                };
+                let attempts = failures.iter().filter(|m| m.same_passage(passage)).count();
                 if attempts < 2 {
+                    // Once, retry a direct grab from a confirmed entrance
+                    // before paying for a lift and multiple drops. The second
+                    // miss still closes this passage for the whole round.
+                    let direct_retry = t.anchored
+                        && action == Action::Climb
+                        && r.lower == from
+                        && r.upper == to
+                        && r.x.abs_diff(p.0) <= 2
+                        && r.score >= 50;
+                    let penalty = if direct_retry {
+                        0
+                    } else {
+                        attempts as i32 * 8000
+                    };
                     transitions.push((
                         a,
                         b,
-                        key,
-                        cost + 6 * height + 12 * (100 - r.score as i32) + attempts as i32 * 8000,
+                        action,
+                        cost + 6 * height + 12 * (100 - r.score as i32) + penalty,
                     ));
                 }
             }
@@ -306,7 +384,9 @@ impl Scene {
                         continue;
                     }
                     if failures.iter().any(|m| {
-                        m.drop && (m.to.0 - land).abs() < 6 && (m.to.1 - t.shelves[j].y).abs() < 6
+                        matches!(m.action, Action::Edge(_))
+                            && (m.to.0 - land).abs() < 6
+                            && (m.to.1 - t.shelves[j].y).abs() < 6
                     }) {
                         continue;
                     }
@@ -315,15 +395,78 @@ impl Scene {
                     transitions.push((
                         k,
                         k + 1,
-                        if dx < 0 { LEFT } else { RIGHT },
-                        180 + 2 * (lower.y - s.y),
+                        Action::Edge(if dx < 0 { LEFT } else { RIGHT }),
+                        // Walking off depends on momentum and the estimated edge.
+                        // Prefer a nearby verified drop column on continuous maps.
+                        180 + 2 * (lower.y - s.y) + if t.dark && can_jump { 300 } else { 0 },
                     ));
                 }
             }
         }
+        // Continuous maps support dropping through a platform. The discrete
+        // demo has solid floors. Scan each useful column once, top to bottom.
+        // A ledge too narrow to land on still blocks skipping to a lower one.
+        let jump_down = can_jump && t.dark;
+        let lift = rope.filter(|_| !failures.iter().any(|m| matches!(m.action, Action::Lift(_))));
+        if lift.is_some() || jump_down {
+            let mut columns: Vec<_> = nodes.iter().map(|&(_, x)| x).collect();
+            for s in &t.shelves {
+                columns.extend([s.l - 4, s.l + 4, (s.l + s.r) / 2, s.r - 4, s.r + 4]);
+            }
+            columns.sort_unstable();
+            columns.dedup();
+            let mut rows: Vec<_> = t.shelves.iter().copied().enumerate().collect();
+            rows.sort_unstable_by_key(|(_, s)| s.y);
+            for x in columns {
+                let safe = |s: Shelf| x >= s.l + 3 && x <= s.r - 3;
+                let mut highest = None;
+                let mut previous = None;
+                for &(row, s) in &rows {
+                    if x < s.l - 2 || x > s.r + 2 {
+                        continue;
+                    }
+                    let (top, high) = *highest.get_or_insert((row, s));
+                    if let Some(key) = lift {
+                        if safe(high) && safe(s) && s.y > high.y + 9 {
+                            let k = nodes.len();
+                            nodes.extend([(row, x), (top, x)]);
+                            transitions.push((
+                                k,
+                                k + 1,
+                                Action::Lift(key),
+                                490 + 3 * (s.y - high.y),
+                            ));
+                        }
+                    }
+                    if let Some((upper, above)) = previous {
+                        if jump_down
+                            && safe(above)
+                            && safe(s)
+                            && s.y > above.y + 9
+                            && !failures.iter().any(|m| {
+                                m.action == Action::JumpDown
+                                    && m.to.1.abs_diff(s.y) <= 5
+                                    && (s.l..=s.r).contains(&m.to.0)
+                                    && (above.l..=above.r).contains(&m.to.0)
+                            })
+                        {
+                            let k = nodes.len();
+                            nodes.extend([(upper, x), (row, x)]);
+                            transitions.push((
+                                k,
+                                k + 1,
+                                Action::JumpDown,
+                                260 + 2 * (s.y - above.y),
+                            ));
+                        }
+                    }
+                    previous = Some((row, s));
+                }
+            }
+        }
         let mut edges = vec![vec![]; nodes.len()];
-        for (a, b, key, cost) in transitions {
-            edges[a].push((b, key, cost));
+        for (a, b, action, cost) in transitions {
+            edges[a].push((b, action, cost));
         }
         let mut order: Vec<_> = (0..nodes.len()).collect();
         order.sort_by_key(|&k| nodes[k]);
@@ -331,12 +474,15 @@ impl Scene {
             let (a, b) = (pair[0], pair[1]);
             if nodes[a].0 == nodes[b].0 {
                 let cost = (nodes[b].1 - nodes[a].1) * if t.dark { 22 } else { 8 };
-                edges[a].push((b, RIGHT, cost));
-                edges[b].push((a, LEFT, cost));
+                for (u, v, key) in [(a, b, RIGHT), (b, a, LEFT)] {
+                    if cost == 0 || !blocked(nodes[u].0, nodes[u].1, nodes[v].1) {
+                        edges[u].push((v, Action::Walk(key), cost));
+                    }
+                }
             }
         }
         let mut dist = vec![i32::MAX; nodes.len()];
-        let mut prev = vec![(0, 0); nodes.len()];
+        let mut prev = vec![(0, Action::Climb); nodes.len()];
         let mut heap = BinaryHeap::from([Reverse((0, 0usize))]);
         dist[0] = 0;
         while let Some(Reverse((cost, u))) = heap.pop() {
@@ -346,10 +492,10 @@ impl Scene {
             if u == 1 {
                 break;
             }
-            for &(v, key, time) in &edges[u] {
+            for &(v, action, time) in &edges[u] {
                 if cost + time < dist[v] {
                     dist[v] = cost + time;
-                    prev[v] = (u, key);
+                    prev[v] = (u, action);
                     heap.push(Reverse((cost + time, v)));
                 }
             }
@@ -360,13 +506,12 @@ impl Scene {
         let mut path = Vec::new();
         let mut v = 1;
         while v != 0 {
-            let (u, key) = prev[v];
+            let (u, action) = prev[v];
             let (row, x) = nodes[v];
             if nodes[u].0 != row || nodes[u].1 != x {
                 path.push(Move {
-                    key,
+                    action,
                     to: (x, t.shelves[row].y),
-                    drop: nodes[u].0 != row && matches!(key, LEFT | RIGHT),
                 });
             }
             v = u;
@@ -377,22 +522,22 @@ impl Scene {
         let mut merged: Vec<Move> = Vec::new();
         for m in path {
             if let Some(last) = merged.last_mut() {
-                if !m.drop && !last.drop && matches!(m.key, LEFT | RIGHT) && last.key == m.key {
+                if m.walking() && last.action == m.action {
                     last.to = m.to;
                     continue;
                 }
             }
             merged.push(m);
         }
+        // A retry does not make the marker more precise. Keep the same
+        // grab radius even after a miss. Skills require a safe actual column.
         if merged.len() > 1
-            && !merged[0].drop
-            && matches!(merged[0].key, LEFT | RIGHT)
-            && (merged[0].to.0 - p.0).abs() <= 2
-            && !failures.iter().any(|m| {
-                m.key == merged[1].key
-                    && (m.to.0 - merged[1].to.0).abs() <= 5
-                    && (m.to.1 - merged[1].to.1).abs() <= 5
-            })
+            && merged[0].walking()
+            && merged[0].to.0.abs_diff(p.0) <= 2
+            && matches!(
+                merged[1].action,
+                Action::Climb | Action::Descend | Action::Edge(_)
+            )
         {
             merged.remove(0);
         }

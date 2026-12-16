@@ -311,7 +311,7 @@ pub(crate) mod tests {
                     CreateWindowExW(
                         WINDOW_EX_STYLE::default(),
                         w!("STATIC"),
-                        w!("AutoKeyRust input test"),
+                        w!("AutoKey input test"),
                         style,
                         0,
                         0,

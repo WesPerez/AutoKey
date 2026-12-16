@@ -196,7 +196,7 @@ fn seven_stages_through_real_controller_and_scheduler() {
         SIM.with_borrow_mut(|s| s.lab = Some(lab));
         let (tx, rx) = mpsc::channel();
         let task = Task {
-            repeat_count: 0,
+            repeat_count: 1,
             steps: vec![Step::new(Action::Keys {
                 value: "F".into(),
                 text: false,
@@ -239,12 +239,12 @@ fn seven_stages_through_real_controller_and_scheduler() {
             snap: binding.snapshot().unwrap(),
             cancel,
             epoch: 0,
-            escape: crate::hook::escape_epoch(),
+            escape: None,
             state: Default::default(),
             vision: Default::default(),
             roi: None,
+            wide_capture: false,
             last_preview: None,
-            step_px: None,
             target: None,
         };
         let result = worker.run(false);

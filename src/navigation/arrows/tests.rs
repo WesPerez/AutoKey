@@ -126,6 +126,52 @@ fn all_sequences_including_four_repeats() {
     }
 }
 #[test]
+fn uneven_gaps_from_run_92_require_clear_shapes_and_agree_across_frames() {
+    let frame = |second, last| {
+        let mut detection = Detection {
+            components: 418,
+            candidates: vec![
+                Arrow {
+                    key: RIGHT,
+                    bounds: [718, 356, 38, 34],
+                    score: 90,
+                    margin: 14,
+                },
+                Arrow {
+                    key: UP,
+                    bounds: second,
+                    score: 87,
+                    margin: 12,
+                },
+                Arrow {
+                    key: DOWN,
+                    bounds: [974, 350, 38, 44],
+                    score: 92,
+                    margin: 17,
+                },
+                Arrow {
+                    key: RIGHT,
+                    bounds: [last, 330, 36, 38],
+                    score: 93,
+                    margin: 20,
+                },
+            ],
+            ..Default::default()
+        };
+        detection.resolve();
+        detection
+    };
+    let a = frame([904, 338, 44, 46], 1174).sequence.unwrap();
+    let b = frame([904, 340, 42, 44], 1174).sequence.unwrap();
+    assert_eq!(a.keys(), [RIGHT, UP, DOWN, RIGHT]);
+    assert!(a.agrees(b));
+    let mut weak = a.0;
+    weak[1].margin = 7;
+    assert!(!compatible(&weak));
+    assert_eq!(frame([904, 340, 42, 44], 1210).reason(), "row_geometry");
+}
+
+#[test]
 fn incomplete_extra_conflicting_masked_or_monochrome_prompts_are_rejected() {
     let mut d = Detector::default();
     let keys = [RIGHT, UP, DOWN, LEFT];

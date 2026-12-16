@@ -150,7 +150,7 @@ impl HookAction {
             Self::StartAutomatic(epoch) => AppCommand::StartAutomaticShortcut(epoch),
             Self::StopAutomatic => AppCommand::StopAutomatic,
             Self::ToggleMonitor => {
-                crate::monitor::background::toggle();
+                crate::monitor::background::toggle("shortcut");
                 return;
             }
             Self::StopTask(id) => AppCommand::StopTask(id),
@@ -380,15 +380,21 @@ impl GlobalHooks {
                                 .ok_or_else(|| anyhow!("无法读取鼠标位置"))
                                 .and_then(|hwnd| binding_worker_window.bind_candidate(hwnd));
                             match result {
-                                Ok(snapshot) => {
-                                    crate::logging::log_event("window_binding", "gesture=accepted");
+                                Ok((snapshot, changed)) => {
+                                    crate::logging::log_event(
+                                        "window_binding",
+                                        &format!(
+                                            "gesture=accepted changed={changed} generation={}",
+                                            snapshot.generation()
+                                        ),
+                                    );
                                     let title = snapshot.target().title();
                                     *status.write() = if title.is_empty() {
                                         format!("已绑定窗口 {:#x}", snapshot.target().hwnd())
                                     } else {
                                         format!("已绑定: {title}")
                                     };
-                                    true
+                                    changed
                                 }
                                 Err(error) => {
                                     *status.write() = format!("未更改绑定窗口: {error}");

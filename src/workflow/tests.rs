@@ -934,7 +934,7 @@ fn native_text_capture_match_click() {
         let start = Instant::now();
         let frame = platform::capture(&binding, &snapshot, || Ok(())).unwrap();
         let capture_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let out = std::env::temp_dir().join("autokey-workflow-evidence");
+        let out = std::env::temp_dir().join("AutoKeyWorkflowEvidence");
         std::fs::create_dir_all(&out).unwrap();
         frame.save(out.join("native-ABCDEFG.png")).unwrap();
         // Query the edit's actual character positions instead of assuming font/DPI.

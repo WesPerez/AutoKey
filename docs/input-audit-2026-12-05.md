@@ -16,10 +16,10 @@
 
 ## 提交和发布基线
 
-- 关联聊天《扩展按键并审查项目》对应独立仓库 `E:\Project\Common\auto-key-rust`；`auto-key` 是另一个旧 C# 仓库。
+- 关联聊天《扩展按键并审查项目》对应独立仓库 `E:\Project\Common\AutoKey`。旧 C# 项目现位于 `AutoKeyBefore`。
 - 开始排查时，`HEAD`、`origin/main` 和实时 `ls-remote` 均为 `d7ddec7c3d0aed249e928ebd6eb25a0179b91d69`；远端只返回 `main`，没有待交付的代码分支。
-- `dist/AutoKeyRust.exe` 与 `target/release/AutoKeyRust.exe` 的 SHA-256 相同：`FD2A40DB8AD65286E8D71F861FC3E3738293A2CA03E2B8CD8B297DD3EC9CA055`。
-- 未跟踪的 `autokeyrust.txt` 是先前明确保留的历史讨论，已在 `c8fcf69` 中退出版本管理。本地 blob 与 `stash@{0}:autokeyrust.txt` 同为 `55a89d4ec4fd808762d7b603180b6eaf87d4c97a`，本次保留原文件和 stash。
+- `dist/AutoKey.exe` 与 `target/release/AutoKey.exe` 的 SHA-256 相同：`FD2A40DB8AD65286E8D71F861FC3E3738293A2CA03E2B8CD8B297DD3EC9CA055`。
+- 未跟踪的历史讨论文件已明确保留，已在 `c8fcf69` 中退出版本管理。本地 blob 与 `stash@{0}` 中的对应文件同为 `55a89d4ec4fd808762d7b603180b6eaf87d4c97a`，本次保留原文件和 stash。
 
 ## 宏发送左 Alt 的预期启停机制
 
@@ -81,7 +81,7 @@ TinyMouseMacro 自己的 `HotkeyService.KeyboardCallback` 和 Raw Input 处理�
 运行命令（PowerShell，工作目录为仓库根）：
 
 ```powershell
-$env:AUTOKEY_APPDATA_ROOT = Join-Path $env:TEMP 'autokey-causal-probe-20261205'
+$env:AUTOKEY_APPDATA_ROOT = Join-Path $env:TEMP 'AutoKeyCausalProbe20261205'
 cargo test --locked tiny_mouse_macro_alt_stops_the_real_engine_without_sending_escape -- --ignored --nocapture --test-threads=1
 ```
 
@@ -109,13 +109,13 @@ cargo test --locked tiny_mouse_macro_alt_stops_the_real_engine_without_sending_e
 
 - AutoKey 的 `src/input.rs` 向经过身份核验的绑定 HWND 投递 `WM_KEYDOWN/WM_KEYUP`，没有停止时自动发送 ESC 的分支，没有全局 SendInput／keybd_event 输出。
 - TinyMouseMacro 的鼠标定位、焦点交接和解除 ClipCursor 路径不发送 ESC；`IsWindowSwitch` 对 Alt+Escape 的判断仅分类已有组合，不生成 Escape。`keybd_event` 只有声明，没有调用。AutoKey 的 lParam 随机化保留扫描码及键态，WM_KEY 消息的虚拟键仍来自配置，也不把 Alt 转成 ESC。
-- 当前 `%APPDATA%/AutoKey-Rust/configs/1.json`、`默认.json` 的主键和组合前缀均不含 27（ESC），循环次数均为 -1，当前选中“默认”。这些结论只覆盖当前机器当前配置。
+- 当前 `%APPDATA%/AutoKey/configs/1.json`、`默认.json` 的主键和组合前缀均不含 27（ESC），循环次数均为 -1，当前选中“默认”。这些结论只覆盖当前机器当前配置。
 - TinyMouseMacro 的“上／右／中”没有 ESC；“5号快捷栏开永恒碎片”的第 37、133、180 步含 `KeyCode=27`。该方案有 349 步、重复 23 次、定时为 0、未绑定快捷键。现存活动日志没有证明异常时运行了它。
 - Window Weaver 的代码支持配置 Escape，但检查时未运行，未发现它参与本次切屏的证据；不能仅凭它具有按键发送能力归因。
 
 ## 为什么旧日志不能证明同一次现场
 
-`%APPDATA%/AutoKey-Rust/logs/app.log` 最后写入为 2026-12-04 00:21:24，含多次 `press=received → release=accepted → stop_requested`。TinyMouseMacro 保留日志最早为 2026-12-04 19:39:14，两者不重叠。
+`%APPDATA%/AutoKey/logs/app.log` 最后写入为 2026-12-04 00:21:24，含多次 `press=received → release=accepted → stop_requested`。TinyMouseMacro 保留日志最早为 2026-12-04 19:39:14，两者不重叠。
 
 AutoKey 的旧日志还含 `release=injected_ignored`，当前源码没有这个标签；旧 startup 标记的提交为 `58c0ad66e15a`。`build.rs` 只记录构建时 HEAD，没有 dirty 标记，因此不能把旧日志的版本等同于当前版本。低级钩子的 injected 位本身也不能识别发送进程。
 

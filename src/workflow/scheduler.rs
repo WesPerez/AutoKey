@@ -6,8 +6,66 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::RecvTimeoutError;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Source {
+    #[default]
+    Manual,
+    Shortcut,
+    Navigation(u64),
+    Binding,
+    StartAll,
+    Once,
+    Step,
+}
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手动",
+            Self::Shortcut => "快捷键",
+            Self::Navigation(_) => "寻路",
+            Self::Binding => "随绑定",
+            Self::StartAll => "全部启动",
+            Self::Once => "单次",
+            Self::Step => "单步",
+        }
+    }
+}
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Manual => "manual",
+            Self::Shortcut => "shortcut",
+            Self::Navigation(run) => return write!(f, "navigation nav_run={run}"),
+            Self::Binding => "binding",
+            Self::StartAll => "start_all",
+            Self::Once => "once",
+            Self::Step => "step",
+        })
+    }
+}
+
+// Preserve the trigger even when a start-all is expanded into individual tasks.
+struct Pending {
+    command: AppCommand,
+    source: Source,
+}
+impl From<AppCommand> for Pending {
+    fn from(command: AppCommand) -> Self {
+        let source = match command {
+            AppCommand::StartTaskShortcut(..) => Source::Shortcut,
+            AppCommand::RunNavigationTask(_, run) => Source::Navigation(run),
+            AppCommand::StartWorkflow => Source::StartAll,
+            AppCommand::RunTaskOnce(_) => Source::Once,
+            AppCommand::RunWorkflowStep(..) => Source::Step,
+            _ => Source::Manual,
+        };
+        Self { command, source }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TaskStatus {
+    pub(crate) source: Source,
     pub profile: String,
     pub name: String,
     pub total_runs: Option<u32>,
@@ -19,6 +77,7 @@ pub struct TaskStatus {
     pub next_due: Option<Instant>,
     pub runs: u64,
     pub skipped: u64,
+    pub last_skipped: bool,
     pub message: String,
 }
 pub static RUNTIME: once_cell::sync::Lazy<RwLock<BTreeMap<u64, TaskStatus>>> =
@@ -61,6 +120,20 @@ impl TaskStatus {
         }
     }
     pub fn activity(&self, now: Instant) -> String {
+        if self.active && self.finished_rounds() > 0 {
+            if let Some(due) = self.next_due {
+                return format!(
+                    "{} · {} {:.1}s",
+                    self.source.label(),
+                    if self.last_skipped {
+                        "已跳过 · 下轮"
+                    } else {
+                        "下轮"
+                    },
+                    due.saturating_duration_since(now).as_secs_f32()
+                );
+            }
+        }
         let label = if self.active {
             &self.phase
         } else {
@@ -77,6 +150,17 @@ impl TaskStatus {
 }
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+// Give the client one transition window after answering. Do not add
+// another delay to a configured wait or repeat it on subsequent rounds.
+fn keyboard_handoff(workflow: &Workflow) -> Option<Duration> {
+    let first = workflow.steps.iter().find(|s| s.enabled)?;
+    matches!(
+        first.action,
+        Action::KeySequence { .. } | Action::Keys { text: false, .. }
+    )
+    .then_some(Duration::from_millis(500))
+}
 
 struct Scheduled {
     id: u64,
@@ -151,9 +235,53 @@ impl Queue {
     }
 }
 
+// A saved image wait is already an active task while the user is choosing
+// a window. Publish to the same view used by the editor and the overlay.
+pub(crate) fn startup_waits(book: &TaskBook) -> Vec<u64> {
+    let mut views = RUNTIME.write();
+    book.tasks
+        .iter()
+        .filter(|task| task.auto_start())
+        .map(|task| {
+            views.insert(
+                task.id,
+                TaskStatus {
+                    name: task.name.clone(),
+                    total_runs: (task.repeat_count != 0).then_some(task.repeat_count),
+                    active: true,
+                    phase: "等待绑定窗口".into(),
+                    source: Source::Binding,
+                    ..Default::default()
+                },
+            );
+            task.id
+        })
+        .collect()
+}
+
+pub(crate) fn mark_stopped(id: u64) -> Option<String> {
+    let mut views = RUNTIME.write();
+    let view = views.get_mut(&id).filter(|v| v.active)?;
+    view.active = false;
+    view.deadline = None;
+    view.next_due = None;
+    view.message = "已停止".into();
+    Some(view.name.clone())
+}
+
+pub enum Launch {
+    Command(AppCommand),
+    Startup(Vec<u64>),
+}
+impl From<AppCommand> for Launch {
+    fn from(command: AppCommand) -> Self {
+        Self::Command(command)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    initial: AppCommand,
+    initial: impl Into<Launch>,
     commands: &Receiver<AppCommand>,
     tasks: &Arc<RwLock<TaskBook>>,
     _preferences: &Arc<RwLock<AppPreferences>>,
@@ -189,7 +317,7 @@ pub fn run(
 
 #[allow(clippy::too_many_arguments)]
 fn run_with_executor(
-    initial: AppCommand,
+    initial: impl Into<Launch>,
     commands: &Receiver<AppCommand>,
     tasks: &Arc<RwLock<TaskBook>>,
     _preferences: &Arc<RwLock<AppPreferences>>,
@@ -208,28 +336,46 @@ fn run_with_executor(
         u64,
     ) -> Outcome,
 ) -> bool {
+    let initial = initial.into();
     let Some(snapshot) = binding.snapshot() else {
+        if let Launch::Startup(ids) = initial {
+            for id in ids {
+                mark_stopped(id);
+            }
+        }
         *status.write() = "请先绑定目标窗口".into();
         return false;
     };
     let profile = String::new();
     let mut queue = Queue::default();
-    let mut pending = VecDeque::from([initial]);
+    let (initial, mut startup) = match initial {
+        Launch::Command(command) => (command, None),
+        Launch::Startup(ids) => (AppCommand::StartWorkflow, Some(ids)),
+    };
+    let mut pending = VecDeque::from([Pending::from(initial)]);
     let mut exit = false;
     loop {
-        while let Some(command) = pending.pop_front() {
+        while let Some(Pending { command, source }) = pending.pop_front() {
+            let startup_batch = startup.take();
+            let source = if startup_batch.is_some() {
+                Source::Binding
+            } else {
+                source
+            };
+            // Navigation guards the first round only. The task itself uses
+            // the same configured start and repeat budget as the Start button.
             let mut follow = None;
-            if let AppCommand::RunNavigationTask(id, run) = command {
+            let command = if let AppCommand::RunNavigationTask(id, run) = command {
                 let Some(request) = crate::navigation::Continuation::take(output, id, run) else {
                     continue;
                 };
                 if let Err(error) = request.check(output, binding, &snapshot) {
-                    request.finish(Err(error.to_string()));
+                    request.cancel(error.to_string());
                     continue;
                 }
                 follow = Some(request);
-            }
-            let command = if let AppCommand::ToggleTask(id) = command {
+                AppCommand::StartTask(id)
+            } else if let AppCommand::ToggleTask(id) = command {
                 if queue.tasks.iter().any(|t| t.id == id) {
                     AppCommand::StopTask(id)
                 } else {
@@ -250,18 +396,14 @@ fn run_with_executor(
                 }
                 AppCommand::StopTask(id) => {
                     queue.stop(id);
-                    if let Some(view) = RUNTIME.write().get_mut(&id).filter(|v| v.active) {
-                        *status.write() = format!("{} · 已停止", view.name);
-                        view.active = false;
-                        view.deadline = None;
-                        view.next_due = None;
-                        view.message = "已停止".into();
+                    if let Some(name) = mark_stopped(id) {
+                        *status.write() = format!("{name} · 已停止");
                     }
                 }
                 AppCommand::StartWorkflow
+                | AppCommand::StartTaskShortcut(..)
                 | AppCommand::StartTask(_)
                 | AppCommand::RunTaskOnce(_)
-                | AppCommand::RunNavigationTask(..)
                 | AppCommand::RunWorkflowStep(..) => {
                     let book = {
                         let _edit = edit_gate.lock();
@@ -269,17 +411,36 @@ fn run_with_executor(
                     };
                     if let Some(request) = follow.take() {
                         if !book.tasks.contains(&request.task) {
-                            request.finish(Err("所选任务已修改或删除，请重新确认".into()));
+                            request.task_changed();
                             continue;
                         }
                         follow = Some(request);
                     }
+                    if let Some(ids) = &startup_batch {
+                        // A task can have changed between opening the app and binding.
+                        let mut views = RUNTIME.write();
+                        for id in ids {
+                            if !book
+                                .tasks
+                                .iter()
+                                .any(|task| task.id == *id && task.auto_start())
+                            {
+                                views.remove(id);
+                            }
+                        }
+                    }
                     for mut task in book.tasks {
                         let selected = match command {
+                            AppCommand::StartWorkflow if startup_batch.is_some() => {
+                                task.auto_start()
+                                    && startup_batch
+                                        .as_ref()
+                                        .is_some_and(|ids| ids.contains(&task.id))
+                            }
                             AppCommand::StartWorkflow => task.enabled,
                             AppCommand::StartTask(id)
+                            | AppCommand::StartTaskShortcut(id, _)
                             | AppCommand::RunTaskOnce(id)
-                            | AppCommand::RunNavigationTask(id, _)
                             | AppCommand::RunWorkflowStep(id, _) => task.id == id,
                             _ => false,
                         };
@@ -305,41 +466,48 @@ fn run_with_executor(
                         let name = task.name.clone();
                         let once = matches!(
                             command,
-                            AppCommand::RunTaskOnce(_)
-                                | AppCommand::RunNavigationTask(..)
-                                | AppCommand::RunWorkflowStep(..)
+                            AppCommand::RunTaskOnce(_) | AppCommand::RunWorkflowStep(..)
                         );
                         match queue.add(task, once) {
                             Ok(true) => {
+                                let scheduled = queue.tasks.last_mut().unwrap();
                                 if let Some(request) = follow.take() {
-                                    queue.tasks.last_mut().unwrap().round.follow = Some(request);
+                                    if let Some(minimum) = keyboard_handoff(&scheduled.workflow) {
+                                        scheduled.due =
+                                            scheduled.due.max(request.submitted + minimum);
+                                        crate::logging::log_event("workflow_keyboard", &format!("event=handoff nav_run={} minimum_ms={} remaining_ms={}", request.run, minimum.as_millis(), scheduled.due.saturating_duration_since(Instant::now()).as_millis()));
+                                    }
+                                    scheduled.round.follow = Some(request);
                                 }
                                 let mut views = RUNTIME.write();
                                 let view = views.entry(id).or_default();
                                 *view = TaskStatus::default();
                                 view.profile = profile.clone();
                                 view.name = name.clone();
-                                view.total_runs = queue
-                                    .tasks
-                                    .iter()
-                                    .find(|t| t.id == id)
-                                    .and_then(|t| t.remaining);
+                                view.source = source;
+                                view.total_runs = scheduled.remaining;
                                 view.phase = "启动等待".into();
                                 view.active = true;
-                                view.next_due =
-                                    queue.tasks.iter().find(|t| t.id == id).map(|t| t.due);
+                                view.next_due = Some(scheduled.due);
                                 view.message = "等待第 1 轮".into();
+                                drop(views);
                                 crate::logging::log_event(
                                     "workflow_task",
                                     &format!(
-                                        "task_id={id} event=scheduled mode={} {schedule_details}",
-                                        if once { "once" } else { "configured" }
+                                        "task_id={id} event=scheduled source={source} mode={} effective_runs={} {schedule_details}",
+                                        if once { "once" } else { "configured" },
+                                        scheduled.remaining.unwrap_or(0)
                                     ),
                                 );
                             }
                             Ok(false) => {
+                                crate::logging::log_event("workflow_task", &format!("task_id={id} event=ignored source={source} reason=already_running"));
                                 if let Some(request) = follow.take() {
-                                    request.finish(Err("所选任务已在运行，未重复启动".into()));
+                                    crate::logging::navigation(
+                                        "nav_follow",
+                                        "skipped=already_running",
+                                    );
+                                    request.finish(Ok(()));
                                 }
                             }
                             Err(e) => {
@@ -360,9 +528,9 @@ fn run_with_executor(
                         }
                     }
                 }
-                AppCommand::ToggleTask(_) => unreachable!(),
+                AppCommand::ToggleTask(_) | AppCommand::RunNavigationTask(..) => unreachable!(),
                 AppCommand::BindingChanged
-                | AppCommand::StartTaskShortcut(..)
+                | AppCommand::ResumeAutomatic { .. }
                 | AppCommand::StartAutomaticShortcut(_)
                 | AppCommand::Start
                 | AppCommand::StopAutomatic
@@ -394,7 +562,7 @@ fn run_with_executor(
                         .follow
                         .take()
                         .unwrap()
-                        .finish(Err(error.to_string()));
+                        .cancel(error.to_string());
                     return false;
                 }
             }
@@ -406,7 +574,7 @@ fn run_with_executor(
             match commands
                 .recv_timeout((queue.tasks[index].due - now).min(Duration::from_millis(100)))
             {
-                Ok(command) => pending.push_back(command),
+                Ok(command) => pending.push_back(command.into()),
                 Err(RecvTimeoutError::Disconnected) => {
                     exit = true;
                     break;
@@ -418,10 +586,10 @@ fn run_with_executor(
         let task = &mut queue.tasks[index];
         let id = task.id;
         let _log_context = crate::logging::task_step(id, 0);
-        let run_number = RUNTIME
+        let (run_number, source) = RUNTIME
             .read()
             .get(&id)
-            .map_or(1, |s| s.finished_rounds() + 1);
+            .map_or((1, Source::Manual), |s| (s.finished_rounds() + 1, s.source));
         if !task.round.is_waiting() {
             if let Some(view) = RUNTIME.write().get_mut(&id) {
                 view.message = format!("正在执行第 {} 轮", view.finished_rounds() + 1);
@@ -432,7 +600,7 @@ fn run_with_executor(
             }
             crate::logging::log_event(
                 "workflow_task",
-                &format!("task_id={id} event=run_started round={run_number}"),
+                &format!("task_id={id} event=run_started source={source} round={run_number}"),
             );
         }
         let outcome = execute(
@@ -453,7 +621,7 @@ fn run_with_executor(
         if let Ok(Progress::Waiting(due)) = &outcome.result {
             if !cancelled {
                 queue.park(index, *due);
-                pending.extend(outcome.pending);
+                pending.extend(outcome.pending.into_iter().map(Pending::from));
                 continue;
             }
         }
@@ -476,13 +644,16 @@ fn run_with_executor(
                             .filter(|task| {
                                 task.enabled && !queue.tasks.iter().any(|t| t.id == task.id)
                             })
-                            .map(|task| AppCommand::StartTask(task.id)),
+                            .map(|task| Pending {
+                                command: AppCommand::StartTask(task.id),
+                                source: Source::StartAll,
+                            }),
                     );
                 }
             } else if !matches!(command,
-                AppCommand::StartTask(queued) | AppCommand::RunTaskOnce(queued) | AppCommand::RunWorkflowStep(queued, _) if queued == id)
+                AppCommand::StartTask(queued) | AppCommand::StartTaskShortcut(queued, _) | AppCommand::RunTaskOnce(queued) | AppCommand::RunWorkflowStep(queued, _) if queued == id)
             {
-                pending_commands.push(command);
+                pending_commands.push(Pending::from(command));
             }
         }
         // Explicit cancellation stops the schedule. An ordinary step error only
@@ -492,7 +663,8 @@ fn run_with_executor(
         } else {
             queue.finish(id, Instant::now());
         }
-        let active = queue.tasks.iter().any(|t| t.id == id);
+        let next = queue.tasks.iter().find(|t| t.id == id);
+        let active = next.is_some();
         let message = match &outcome.result {
             Err(e) if cancelled => format!("第 {run_number} 轮已停止：{e:#}"),
             Ok(_) if cancelled => format!("第 {run_number} 轮已停止"),
@@ -514,8 +686,9 @@ fn run_with_executor(
         crate::logging::log_event(
             "workflow_task",
             &format!(
-                "task_id={id} event=run_finished round={run_number} success={} skipped={} cancelled={cancelled} active={active}",
-                outcome.result.is_ok(), outcome.result.is_err() && !cancelled
+                "task_id={id} event=run_finished source={source} round={run_number} success={} skipped={} cancelled={cancelled} active={active} next_delay_ms={}",
+                outcome.result.is_ok() && !cancelled, outcome.result.is_err() && !cancelled,
+                next.map_or(0, |t| t.interval_ms)
             ),
         );
         {
@@ -530,6 +703,7 @@ fn run_with_executor(
                 } else if !cancelled {
                     view.skipped += 1;
                 }
+                view.last_skipped = !cancelled && outcome.result.is_err();
                 view.active = active;
                 view.deadline = None;
                 view.phase = if active && outcome.result.is_err() {
@@ -540,17 +714,16 @@ fn run_with_executor(
                     "已结束"
                 }
                 .into();
-                view.next_due = queue.tasks.iter().find(|t| t.id == id).map(|t| t.due);
+                view.next_due = next.map(|t| t.due);
                 view.message = message;
             }
         }
         if let Some(request) = continuation {
-            let result = if cancelled {
-                Err("任务已取消".into())
+            if cancelled {
+                request.cancel(outcome.result.err().unwrap_or_else(|| "任务已取消".into()));
             } else {
-                outcome.result.map(|_| ())
-            };
-            request.finish(result);
+                request.finish(outcome.result.map(|_| ()));
+            }
         }
         pending.extend(pending_commands);
         if outcome.exit {
@@ -578,6 +751,26 @@ mod wait_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_schedule_shows_source_and_countdown_after_skipped_round() {
+        let now = Instant::now();
+        let view = TaskStatus {
+            source: Source::Shortcut,
+            active: true,
+            skipped: 1,
+            last_skipped: true,
+            total_runs: Some(2),
+            next_due: Some(now + Duration::from_secs(120)),
+            ..Default::default()
+        };
+        assert_eq!(view.activity(now), "快捷键 · 已跳过 · 下轮 120.0s");
+        assert!(view.progress().contains("剩余 1"));
+        assert_eq!(
+            Source::Navigation(256).to_string(),
+            "navigation nav_run=256"
+        );
+    }
+
     #[test]
     fn deleting_a_running_task_cancels_its_snapshot_without_restoring_status() {
         let _guard = TEST_LOCK.lock();
@@ -641,6 +834,7 @@ mod tests {
         use crate::input::tests::HiddenWindow;
         use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
         for (configured, force_once, failures, expected) in [
+            (2, false, 1, 2),
             (3, false, 1, 3),
             (3, false, 3, 3),
             (1, false, 1, 1),
@@ -689,6 +883,8 @@ mod tests {
             let mut captures = 0;
             let initial = if force_once {
                 AppCommand::RunTaskOnce(id)
+            } else if configured == 2 {
+                AppCommand::StartTaskShortcut(id, 7)
             } else {
                 AppCommand::StartTask(id)
             };
@@ -705,7 +901,12 @@ mod tests {
                     if let Some(ended) = ended {
                         assert!(Instant::now().duration_since(ended) >= Duration::from_millis(100));
                     }
-                    rounds.push(RUNTIME.read().get(&task_id).unwrap().finished_rounds() + 1);
+                    let view = RUNTIME.read()[&task_id].clone();
+                    if configured == 2 {
+                        assert_eq!(view.source, Source::Shortcut);
+                        assert_eq!(view.total_runs, Some(2));
+                    }
+                    rounds.push(view.finished_rounds() + 1);
                     let outcome = execute_with_capture(
                         workflow,
                         commands,
@@ -1010,6 +1211,7 @@ mod tests {
         }));
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(AppCommand::StartTask(id)).unwrap();
+        tx.send(AppCommand::StartTaskShortcut(id, 7)).unwrap();
         tx.send(AppCommand::RunTaskOnce(id)).unwrap();
         tx.send(AppCommand::StartWorkflow).unwrap();
         for initial in [AppCommand::StartTask(id), AppCommand::StartWorkflow] {
@@ -1170,8 +1372,10 @@ mod tests {
             &Arc::new(OutputGate::default()),
             &RwLock::new(String::new())
         ));
-        for id in [first_id, second_id] {
-            assert_eq!(RUNTIME.write().remove(&id).unwrap().runs, 1);
+        for (id, source) in [(first_id, Source::Manual), (second_id, Source::StartAll)] {
+            let view = RUNTIME.write().remove(&id).unwrap();
+            assert_eq!(view.runs, 1);
+            assert_eq!(view.source, source);
         }
         let mut message = MSG::default();
         for expected in [b'A', b'B'] {

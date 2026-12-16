@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WRITE};
 use winreg::RegKey;
 
-pub const STARTUP_LINK_NAME: &str = "AutoKey-Rust.lnk";
+pub const STARTUP_LINK_NAME: &str = "AutoKey.lnk";
 pub const STARTUP_ARGUMENT: &str = "--autostart";
 const TASK_PATH: &str = r"\";
 
@@ -27,8 +27,7 @@ const STARTUP_APPROVED_RUN32: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
 const STARTUP_APPROVED_FOLDER: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
-const CURRENT_RUN_VALUE: &str = "AutoKeyRust";
-const LEGACY_RUST_RUN_VALUE: &str = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}";
+const LEGACY_GUID_RUN_VALUE: &str = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}";
 const LEGACY_CSHARP_RUN_VALUE: &str = "AutoKey";
 
 static STATUS_CACHE: Lazy<Mutex<Option<(Instant, AutostartStatus)>>> =
@@ -285,7 +284,7 @@ impl StartupManager {
             );
         }
         if !self.isolated {
-            cleanup_previous_registry_autostart()
+            cleanup_previous_registry_autostart(&self.target_path)
                 .context("新自启状态已验证，但清理旧版注册表自启入口失败")?;
         }
         Ok(verified)
@@ -430,7 +429,7 @@ fn write_verified_shortcut(manager: &StartupManager) -> Result<()> {
     let staging = startup
         .parent()
         .context("Windows 启动文件夹缺少上一级目录")?
-        .join(format!(".autokey-startup-{:016x}", fastrand::u64(..)));
+        .join(format!(".AutoKeyStartup{:016x}", fastrand::u64(..)));
     fs::create_dir(&staging).context("无法创建启动快捷方式的临时目录")?;
     let temporary_link = staging.join(STARTUP_LINK_NAME);
     let result = (|| {
@@ -488,9 +487,9 @@ fn scheduled_task_name() -> String {
         .take(80)
         .collect::<String>();
     if identity.is_empty() {
-        "AutoKey-Rust Startup".to_owned()
+        "AutoKey Startup".to_owned()
     } else {
-        format!("AutoKey-Rust Startup - {identity}")
+        format!("AutoKey Startup - {identity}")
     }
 }
 
@@ -529,7 +528,7 @@ fn write_scheduled_task(
          $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity; \
          $principal=New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest; \
          $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; \
-         Register-ScheduledTask -TaskPath {} -TaskName {} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'AutoKey-Rust per-user startup' -ErrorAction Stop | Out-Null",
+         Register-ScheduledTask -TaskPath {} -TaskName {} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'AutoKey per-user startup' -ErrorAction Stop | Out-Null",
         ps_quote(target_path),
         ps_quote(arguments),
         ps_quote(working_dir),
@@ -675,34 +674,48 @@ fn apply_no_window_flag(command: &mut Command) {
 #[cfg(not(windows))]
 fn apply_no_window_flag(_command: &mut Command) {}
 
-fn cleanup_previous_registry_autostart() -> Result<()> {
-    let current_user = RegKey::predef(HKEY_CURRENT_USER);
-    let mut removed_legacy_csharp = false;
-    if let Ok(run_key) =
-        current_user.open_subkey_with_flags(RUN_KEY_PATH, KEY_WRITE | KEY_QUERY_VALUE)
-    {
-        delete_value_if_present(&run_key, CURRENT_RUN_VALUE)?;
-        delete_value_if_present(&run_key, LEGACY_RUST_RUN_VALUE)?;
-        if let Ok(command) = run_key.get_value::<String, _>(LEGACY_CSHARP_RUN_VALUE) {
-            if shortcut_target_from_command(&command).is_some_and(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.eq_ignore_ascii_case("AutoKey.exe")
-                            || name.eq_ignore_ascii_case("KeyScheduler.exe")
-                    })
-            }) {
-                delete_value_if_present(&run_key, LEGACY_CSHARP_RUN_VALUE)?;
-                removed_legacy_csharp = true;
-            }
-        }
+// The Run key is per user, not per installation. A registry value name
+// alone never proves that its command belongs to this copy.
+fn legacy_run_target_matches(command: &str, target: &Path) -> bool {
+    let Some(path) = shortcut_target_from_command(command) else {
+        return false;
+    };
+    if !path.is_absolute() {
+        return false;
     }
-    for path in [STARTUP_APPROVED_RUN, STARTUP_APPROVED_RUN32] {
-        if let Ok(key) = current_user.open_subkey_with_flags(path, KEY_WRITE) {
-            delete_value_if_present(&key, CURRENT_RUN_VALUE)?;
-            delete_value_if_present(&key, LEGACY_RUST_RUN_VALUE)?;
-            if removed_legacy_csharp {
-                delete_value_if_present(&key, LEGACY_CSHARP_RUN_VALUE)?;
+    if same_path(&path, target) {
+        return true;
+    }
+    ["AutoKey.exe", "KeyScheduler.exe", "AutoKeyRust.exe"]
+        .iter()
+        .any(|name| same_path(&path, &target.with_file_name(name)))
+}
+
+fn cleanup_previous_registry_autostart(target: &Path) -> Result<()> {
+    let mut split_name = LEGACY_CSHARP_RUN_VALUE.to_owned();
+    split_name.insert(4, '-');
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(run_key) =
+        current_user.open_subkey_with_flags(RUN_KEY_PATH, KEY_WRITE | KEY_QUERY_VALUE)
+    else {
+        return Ok(());
+    };
+    for name in [
+        LEGACY_CSHARP_RUN_VALUE,
+        &split_name,
+        "AutoKeyRust",
+        LEGACY_GUID_RUN_VALUE,
+    ] {
+        let Ok(command) = run_key.get_value::<String, _>(name) else {
+            continue;
+        };
+        if !legacy_run_target_matches(&command, target) {
+            continue;
+        }
+        delete_value_if_present(&run_key, name)?;
+        for path in [STARTUP_APPROVED_RUN, STARTUP_APPROVED_RUN32] {
+            if let Ok(key) = current_user.open_subkey_with_flags(path, KEY_WRITE) {
+                delete_value_if_present(&key, name)?;
             }
         }
     }
@@ -791,6 +804,26 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn legacy_run_cleanup_preserves_unrelated_installations() {
+        let target = Path::new(r"C:\Apps A\AutoKey.exe");
+        for cmd in [
+            r#""C:\Apps A\AutoKey.exe""#,
+            r#""C:\Apps A\AutoKeyRust.exe" --autostart"#,
+        ] {
+            assert!(legacy_run_target_matches(cmd, target));
+        }
+        for cmd in [
+            r"C:\Other\AutoKey.exe",
+            r#""C:\Apps A\Other.exe""#,
+            r"C:\Other\KeyScheduler.exe",
+            "AutoKey.exe",
+            "",
+        ] {
+            assert!(!legacy_run_target_matches(cmd, target));
+        }
+    }
+
+    #[test]
     fn startup_link_uses_user_startup_folder() {
         let path = startup_link_path_from_appdata(Path::new(r"C:\Users\me\AppData\Roaming"));
         assert_eq!(path.file_name().unwrap(), STARTUP_LINK_NAME);
@@ -801,11 +834,11 @@ mod tests {
     #[test]
     fn status_requires_target_arguments_and_working_directory() {
         let manager = StartupManager {
-            link_path: PathBuf::from(r"C:\Startup\AutoKey-Rust.lnk"),
-            target_path: PathBuf::from(r"C:\Apps\AutoKeyRust.exe"),
+            link_path: PathBuf::from(r"C:\Startup\AutoKey.lnk"),
+            target_path: PathBuf::from(r"C:\Apps\AutoKey.exe"),
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir: PathBuf::from(r"C:\Apps"),
-            task_name: "AutoKey-Rust Startup - test".to_owned(),
+            task_name: "AutoKey Startup - test".to_owned(),
             isolated: true,
         };
         let matching = ShortcutInfo {
@@ -844,11 +877,11 @@ mod tests {
     #[test]
     fn matching_highest_task_is_enabled() {
         let manager = StartupManager {
-            link_path: PathBuf::from(r"C:\Startup\AutoKey-Rust.lnk"),
-            target_path: PathBuf::from(r"C:\Apps\AutoKeyRust.exe"),
+            link_path: PathBuf::from(r"C:\Startup\AutoKey.lnk"),
+            target_path: PathBuf::from(r"C:\Apps\AutoKey.exe"),
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir: PathBuf::from(r"C:\Apps"),
-            task_name: "AutoKey-Rust Startup - test".to_owned(),
+            task_name: "AutoKey Startup - test".to_owned(),
             isolated: true,
         };
         let task = ScheduledTaskInfo {
@@ -903,7 +936,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("autokey-rust-开机 é-{stamp}"));
+        let root = std::env::temp_dir().join(format!("AutoKey开机 é{stamp}"));
         let working_dir = root.join("程序 '测试");
         fs::create_dir_all(&working_dir).unwrap();
         struct Cleanup(PathBuf);
@@ -920,7 +953,7 @@ mod tests {
             target_path,
             arguments: STARTUP_ARGUMENT.to_owned(),
             working_dir: working_dir.clone(),
-            task_name: "AutoKey-Rust Startup - isolated-test".to_owned(),
+            task_name: "AutoKey Startup - isolated-test".to_owned(),
             isolated: true,
         };
         assert!(manager.set_enabled(true).unwrap().enabled);

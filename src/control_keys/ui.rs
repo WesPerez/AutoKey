@@ -1,4 +1,5 @@
 use super::{Action, AppPreferences};
+use crate::gui::theme;
 use crate::{key_capture::WindowKeyCapture, profiles::ProfileHandle, workflow::TaskBook};
 use parking_lot::RwLock;
 
@@ -65,12 +66,8 @@ impl Editor {
             .resizable(false)
             .default_width(356.0)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("快捷键").strong().size(16.0));
-                ui.label(
-                    egui::RichText::new("点击按键后录制，Esc 取消录制；清除后可用界面按钮操作。")
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
+                ui.horizontal(|ui| theme::heading(ui, theme::Icon::Command, "快捷键"));
+                theme::hint(ui, "点击按键录制，Esc 取消。清除后可用界面按钮操作。");
                 ui.add_space(10.0);
                 egui::Grid::new("control_shortcut_rows")
                     .spacing([16.0, 12.0])
@@ -87,7 +84,7 @@ impl Editor {
                                     .map_or("点击录制".into(), |key| key.label())
                             };
                             if ui
-                                .add_sized([152.0, 28.0], egui::Button::new(label).selected(armed))
+                                .add_sized([192.0, 28.0], egui::Button::new(label).selected(armed))
                                 .clicked()
                                 && self.capture.arm_control(TAG)
                             {
@@ -95,7 +92,7 @@ impl Editor {
                                 self.error.clear();
                             }
                             if ui
-                                .small_button("清除")
+                                .add_sized([60., 28.], egui::Button::new("清除"))
                                 .on_hover_text(format!("清除{}快捷键", action.label()))
                                 .clicked()
                             {
@@ -135,7 +132,7 @@ impl Editor {
                     if ui
                         .add_enabled(
                             conflict.is_none() && !self.capture.external_active(TAG),
-                            egui::Button::new("保存设置"),
+                            theme::primary("保存设置"),
                         )
                         .clicked()
                     {

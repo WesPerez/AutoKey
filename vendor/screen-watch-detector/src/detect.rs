@@ -2905,6 +2905,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline local template and frame replay"]
+    fn local_profile_replay() {
+        let folder = std::path::PathBuf::from(std::env::var_os("AK_TEMPLATE_DIR").unwrap());
+        let image = image::open(std::env::var_os("AK_FRAME").unwrap())
+            .unwrap()
+            .into_rgb8();
+        let image = image::imageops::crop_imm(&image, 0, 0, 1920, 1080).to_image();
+        let frame = RgbFrame::new(1920, 1080, image.into_raw()).unwrap();
+        let targets: Vec<_> = (0..13).map(|i| {
+            let id=i.to_string();
+            serde_json::json!({"kind":"template","name":id,"id":id,"path":folder.join(format!("{id}.png")),"threshold":0.85,"scales":1.0})
+        }).collect();
+        let config: WatchConfig =
+            serde_json::from_value(serde_json::json!({"targets":targets,"template_workers":2}))
+                .unwrap();
+        let detector = PreparedDetector::from_config(&config, "").unwrap();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let result = detector.run(&frame);
+            println!(
+                "monitor {:?} hits={:?}",
+                start.elapsed(),
+                result
+                    .iter()
+                    .map(|m| (&m.target_id, m.box_xyxy, m.score))
+                    .collect::<Vec<_>>()
+            );
+        }
+        for i in 0..13 {
+            let t = RgbFrame::from_png_path(folder.join(format!("{i}.png"))).unwrap();
+            let start = std::time::Instant::now();
+            let result = detect_template_scaled(&frame, "target", None, &t, 0.85, &[1.0]);
+            println!(
+                "single {i} {}x{} {:?} hit={:?}",
+                t.width,
+                t.height,
+                start.elapsed(),
+                result.map(|m| (m.box_xyxy, m.score))
+            );
+        }
+    }
+    #[test]
     #[ignore = "pure-memory release timing"]
     fn benchmark_reliable_search() {
         for size in [22, 44, 128] {

@@ -80,6 +80,7 @@ impl Control<'_> {
                 }
                 Ok(
                     command @ (AppCommand::StartTask(_)
+                    | AppCommand::StartTaskShortcut(..)
                     | AppCommand::ToggleTask(_)
                     | AppCommand::StopTask(_)
                     | AppCommand::RunTaskOnce(_)
@@ -93,7 +94,7 @@ impl Control<'_> {
                 ),
                 Ok(
                     AppCommand::Start
-                    | AppCommand::StartTaskShortcut(..)
+                    | AppCommand::ResumeAutomatic { .. }
                     | AppCommand::StartAutomaticShortcut(_)
                     | AppCommand::StopAutomatic
                     | AppCommand::ToggleRunning,
@@ -130,6 +131,56 @@ impl Control<'_> {
             }
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
+    }
+}
+
+#[derive(Debug)]
+struct ImageTimeout;
+impl std::fmt::Display for ImageTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("识图等待超时")
+    }
+}
+impl std::error::Error for ImageTimeout {}
+
+// Only the read-only part of a timed navigation follow-up may be extended.
+// No step is replayed and a single-frame search stays single-frame.
+struct SearchWindow {
+    deadline: Instant,
+    extra: Option<Duration>,
+}
+impl SearchWindow {
+    fn new(timeout_ms: u32, follow: bool) -> Self {
+        let budget = Duration::from_millis(if timeout_ms == 0 {
+            5000
+        } else {
+            timeout_ms.into()
+        });
+        Self {
+            deadline: Instant::now() + budget,
+            extra: (follow && timeout_ms > 0).then_some(budget.min(Duration::from_secs(3))),
+        }
+    }
+    fn review(&mut self, task_id: u64, frames: u32) -> Result<()> {
+        let extra = self.extra.take().context(ImageTimeout)?;
+        self.deadline = Instant::now() + extra;
+        scheduler::phase(task_id, "识图超时 · 原地复查一次", Some(self.deadline));
+        crate::logging::log_event(
+            "workflow_image",
+            &format!(
+                "event=follow_review frames={frames} extra_ms={}",
+                extra.as_millis()
+            ),
+        );
+        Ok(())
+    }
+    fn pause(&self, poll_ms: u32) -> u32 {
+        poll_ms.min(
+            self.deadline
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u32,
+        )
     }
 }
 
@@ -504,9 +555,21 @@ pub(super) fn execute_slice(
                             "按住按键",
                             Some(Instant::now() + Duration::from_millis(u64::from(*hold_ms))),
                         );
+                        let pressed = Instant::now();
                         control.wait(*hold_ms)?;
                         for &vk in keys.iter().rev() {
                             held_keys.up(vk)?;
+                        }
+                        if let Some((request, _)) = control.follow {
+                            crate::logging::log_event(
+                                "workflow_keyboard",
+                                &format!(
+                                    "event=hold_released nav_run={} held_ms={} since_submit_ms={}",
+                                    request.run,
+                                    pressed.elapsed().as_millis(),
+                                    request.submitted.elapsed().as_millis()
+                                ),
+                            );
                         }
                     }
                 }
@@ -569,58 +632,56 @@ pub(super) fn execute_slice(
                         Some(Instant::now() + Duration::from_millis(100)),
                     );
                     control.wait(100)?;
-                    let deadline = Instant::now()
-                        + Duration::from_millis(u64::from(if *timeout_ms == 0 {
-                            5000
-                        } else {
-                            *timeout_ms
-                        }));
-                    scheduler::phase(task_id, "寻找图像", Some(deadline));
+                    let mut search = SearchWindow::new(*timeout_ms, control.follow.is_some());
+                    scheduler::phase(task_id, "寻找图像", Some(search.deadline));
                     let mut frames = 0u32;
                     crate::logging::log_event("workflow_image", &format!(
                         "event=search_started templates={} threshold={threshold} timeout_ms={timeout_ms} poll_ms={poll_ms} region={region:?}", prepared[index].as_ref().unwrap().len()
                     ));
                     loop {
+                        control.check()?;
+                        if Instant::now() >= search.deadline {
+                            search.review(task_id, frames)?;
+                        }
                         let snap = control.snapshot.clone();
-                        let captured = capture(&snap, &mut || {
+                        let mut check = || {
                             control.check()?;
                             if let Action::ImageClick { click, .. } = &step.action {
                                 platform::ensure_image_foreground(&snap, click)?;
                             }
-                            ensure!(Instant::now() <= deadline, "识图等待超时");
+                            ensure!(Instant::now() < search.deadline, ImageTimeout);
                             Ok(())
-                        })
-                        .context("识图截图阶段失败");
-                        let frame = match captured {
+                        };
+                        let frame = match capture(&snap, &mut check).context("识图截图阶段失败")
+                        {
                             Ok(frame) => frame,
                             Err(error) => {
                                 control.check()?;
-                                if *timeout_ms == 0 || Instant::now() >= deadline {
+                                if error.is::<ImageTimeout>() && search.extra.is_some() {
+                                    continue;
+                                }
+                                if *timeout_ms == 0 || Instant::now() >= search.deadline {
                                     return Err(error);
                                 }
                                 crate::logging::log_error("workflow_image_capture_retry", &error);
-                                control.wait(
-                                    (*poll_ms).min(
-                                        deadline
-                                            .saturating_duration_since(Instant::now())
-                                            .as_millis()
-                                            as u32,
-                                    ),
-                                )?;
+                                control.wait(search.pause(*poll_ms))?;
                                 continue;
                             }
                         };
                         frames += 1;
-                        let hit =
-                            locate(&frame, prepared[index].as_ref().unwrap(), *region, || {
-                                control.check()?;
-                                if let Action::ImageClick { click, .. } = &step.action {
-                                    platform::ensure_image_foreground(&snap, click)?;
-                                }
-                                ensure!(Instant::now() <= deadline, "识图等待超时");
-                                Ok(())
-                            })
-                            .context("图像匹配阶段失败")?;
+                        let hit = match locate(
+                            &frame,
+                            prepared[index].as_ref().unwrap(),
+                            *region,
+                            &mut check,
+                        )
+                        .context("图像匹配阶段失败")
+                        {
+                            Err(error) if error.is::<ImageTimeout>() && search.extra.is_some() => {
+                                continue
+                            }
+                            other => other?,
+                        };
                         if let Some(hit) = hit {
                             crate::logging::log_event("workflow_image", &format!(
                                 "event=matched frames={frames} frame={}x{} score={:.5} center={:?} ambiguous={} elapsed_ms={}",
@@ -671,17 +732,8 @@ pub(super) fn execute_slice(
                             break;
                         }
                         crate::image_match::record_miss(&frame, true);
-                        ensure!(
-                            *timeout_ms != 0 && Instant::now() < deadline,
-                            "识图未匹配，后续点击已停止"
-                        );
-                        control.wait(
-                            (*poll_ms).min(
-                                deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .as_millis() as u32,
-                            ),
-                        )?;
+                        ensure!(*timeout_ms != 0, "识图未匹配，后续点击已停止");
+                        control.wait(search.pause(*poll_ms))?;
                     }
                 }
                 Action::Click {

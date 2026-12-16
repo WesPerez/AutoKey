@@ -4,7 +4,7 @@ use crate::{config::AppPreferences, profiles::ProfileHandle};
 use std::sync::mpsc::{self, Sender};
 
 enum Command {
-    Toggle,
+    Toggle(&'static str),
     Exit,
 }
 static COMMANDS: once_cell::sync::Lazy<Mutex<Option<Sender<Command>>>> =
@@ -14,9 +14,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
-pub fn toggle() {
+pub fn toggle(source: &'static str) {
     if let Some(sender) = COMMANDS.lock().as_ref() {
-        let _ = sender.send(Command::Toggle);
+        let _ = sender.send(Command::Toggle(source));
     }
 }
 
@@ -119,13 +119,20 @@ impl Controller {
                     }
                     match receiver.recv_timeout(Duration::from_millis(500)) {
                         Ok(Command::Exit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Ok(Command::Toggle) => {
+                        Ok(Command::Toggle(source)) => {
                             {
                                 let _edit = profiles.edit_gate.lock();
                                 let mut prefs = preferences.write();
                                 prefs.image_monitor_background = !prefs.image_monitor_background;
                                 ENABLED.store(prefs.image_monitor_background, Ordering::Release);
                             }
+                            crate::logging::log_event(
+                                "background_monitor",
+                                &format!(
+                                    "event=toggle source={source} enabled={}",
+                                    self::enabled()
+                                ),
+                            );
                             profiles.request_autosave();
                             crate::window::wake_own_main_window();
                         }
@@ -206,11 +213,11 @@ mod tests {
         assert_eq!(next(), "stopped");
         assert_eq!(next(), "started:默认");
         // The tray and keyboard both call this exact toggle entrypoint.
-        toggle();
+        toggle("test");
         assert_eq!(next(), "stopped");
         assert!(!preferences.read().image_monitor_background);
         assert!(!enabled());
-        toggle();
+        toggle("test");
         assert_eq!(next(), "started:默认");
         {
             let _edit = profiles.edit_gate.lock();

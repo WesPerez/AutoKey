@@ -28,6 +28,10 @@ const TEXT_INSET: i32 = 12;
 const STATUS_GAP: i32 = 8;
 const HEADER_HEIGHT: i32 = 44;
 const VISIBLE_CARDS: usize = 3;
+use crate::control_keys::Action;
+const SHORTCUTS: [Action; 3] = [Action::Automatic, Action::Repeat, Action::Monitor];
+const TOOL_COUNT: usize = VISIBLE_CARDS + SHORTCUTS.len();
+const STATUS_TOP: i32 = 22;
 const CARD_HEIGHT: i32 = 44;
 // TOOLINFO_V2_SIZE works with both classic and themed common controls. The
 // reserved v3 field makes classic controls reject registration entirely.
@@ -58,6 +62,7 @@ pub fn set_visible(show: bool) {
 pub struct Source {
     pub binding: Arc<crate::window::WindowBinding>,
     pub running: Arc<AtomicBool>,
+    pub output: Arc<crate::output_gate::OutputGate>,
     pub preferences: Arc<RwLock<AppPreferences>>,
     pub profiles: ProfileHandle,
     #[cfg(test)]
@@ -106,21 +111,31 @@ impl Source {
             .snapshot()
             .map_or_else(|| "未绑定应用".into(), |s| s.target().title())
     }
-    fn header(&self) -> (String, String) {
-        let selected = self.preferences.read().selected_config.clone();
-        (
-            format!(
-                "按键 {}",
-                if self.running.load(Ordering::Acquire) {
-                    "运行中"
-                } else {
-                    "已停止"
-                }
-            ),
-            format!("配置：{selected}"),
-        )
+    fn header(&self) -> Header {
+        let preferences = self.preferences.read();
+        Header {
+            profile: format!("配置：{}", preferences.selected_config),
+            enabled: [
+                self.running.load(Ordering::Acquire),
+                crate::resident::master_enabled(),
+                preferences.image_monitor_background,
+                self.output.navigation_running(),
+            ],
+        }
     }
 }
+const STATUS_LABELS: [[&str; 2]; 4] = [
+    ["按键 关", "按键 开"],
+    ["连发 关", "连发 开"],
+    ["后台识图 关", "后台识图 开"],
+    ["寻路 关", "寻路 开"],
+];
+#[derive(Clone, PartialEq, Eq)]
+struct Header {
+    profile: String,
+    enabled: [bool; STATUS_LABELS.len()],
+}
+
 pub struct Overlay {
     thread: Option<JoinHandle<()>>,
 }
@@ -128,9 +143,7 @@ pub struct Overlay {
 struct WindowState {
     source: Source,
     cards: Vec<Card>,
-    header: (String, String),
-    master: bool,
-    background: bool,
+    header: Header,
     bound_title: String,
     scroll: usize,
     dpi: u32,
@@ -161,12 +174,9 @@ impl Overlay {
                         .read()
                         .overlay_position
                         .unwrap_or([40, 80]);
-                    let background = source.preferences.read().image_monitor_background;
                     let state = Box::new(WindowState {
                         cards: source.cards(),
                         header: source.header(),
-                        master: crate::resident::master_enabled(),
-                        background,
                         bound_title: source.bound_title(),
                         scroll: 0,
                         source,
@@ -293,13 +303,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Native subclassed tooltips need client mouse moves. Forward a press
+        // on the status row as a caption drag, preserving the old interaction.
+        WM_LBUTTONDOWN if ((lp.0 >> 16) as i16 as i32) < scaled(HEADER_HEIGHT, (*ptr).dpi) => {
+            dismiss_tooltip(ptr);
+            let mut point = POINT {
+                x: lp.0 as i16 as i32,
+                y: (lp.0 >> 16) as i16 as i32,
+            };
+            let _ = ClientToScreen(hwnd, &mut point);
+            let pos = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
+            DefWindowProcW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCAPTION as usize),
+                LPARAM(pos as isize),
+            )
+        }
         WM_NCHITTEST => {
             let mut point = POINT {
                 x: (lp.0 as u16 as i16) as i32,
                 y: ((lp.0 >> 16) as u16 as i16) as i32,
             };
             let _ = ScreenToClient(hwnd, &mut point);
-            LRESULT(if point.y < scaled(HEADER_HEIGHT, (*ptr).dpi) {
+            LRESULT(if point.y < scaled(STATUS_TOP, (*ptr).dpi) {
                 HTCAPTION
             } else {
                 HTCLIENT
@@ -487,19 +514,12 @@ unsafe fn refresh(hwnd: HWND, ptr: *mut WindowState) {
         let state = &mut *ptr;
         let cards = state.source.cards();
         let header = state.source.header();
-        let master = crate::resident::master_enabled();
-        let background = state.source.preferences.read().image_monitor_background;
         let bound_title = state.source.bound_title();
-        let changed = cards != state.cards
-            || header != state.header
-            || master != state.master
-            || background != state.background
-            || bound_title != state.bound_title;
+        let changed =
+            cards != state.cards || header != state.header || bound_title != state.bound_title;
         let resized = logical_height(cards.len()) != logical_height(state.cards.len());
         state.cards = cards;
         state.header = header;
-        state.master = master;
-        state.background = background;
         state.bound_title = bound_title;
         state.scroll = state
             .scroll
@@ -518,6 +538,21 @@ unsafe fn refresh(hwnd: HWND, ptr: *mut WindowState) {
 }
 
 fn task_tooltip_text(state: &WindowState, tool: usize) -> String {
+    if let Some(action) = tool
+        .checked_sub(VISIBLE_CARDS + 1)
+        .and_then(|i| SHORTCUTS.get(i))
+    {
+        let key = action
+            .key(&state.source.preferences.read())
+            .map_or_else(|| "未设置快捷键".to_owned(), |key| key.label());
+        if *action == Action::Automatic
+            && state.source.running.load(Ordering::Acquire)
+            && state.source.output.automatic_paused()
+        {
+            return format!("{} · {key} · 已开启，等待当前操作释放按键", action.label());
+        }
+        return format!("{} · {key}", action.label());
+    }
     tool.checked_sub(1)
         .filter(|index| *index < VISIBLE_CARDS)
         .and_then(|index| state.cards.get(state.scroll + index))
@@ -548,7 +583,7 @@ unsafe fn create_tooltip(owner: HWND) -> HWND {
         return HWND::default();
     };
     // Subclass only the overlay: no global mouse hook, polling or focus changes.
-    for id in 1..=VISIBLE_CARDS {
+    for id in 1..=TOOL_COUNT {
         let info = TTTOOLINFOW {
             cbSize: TOOL_INFO_SIZE,
             uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
@@ -607,13 +642,23 @@ unsafe fn layout_tooltip(owner: HWND, ptr: *mut WindowState) {
         WPARAM(0),
         LPARAM(scaled(420, dpi) as isize),
     );
-    for index in 0..VISIBLE_CARDS {
+    let layout = status_layout(dpi);
+    for index in 0..TOOL_COUNT {
         let top = HEADER_HEIGHT + index as i32 * CARD_HEIGHT;
         let info = TTTOOLINFOW {
             cbSize: TOOL_INFO_SIZE,
             hwnd: owner,
             uId: index + 1,
-            rect: if index < count {
+            rect: if index >= VISIBLE_CARDS {
+                let i = index - VISIBLE_CARDS;
+                let x = layout.left(i);
+                RECT {
+                    left: scaled(x, dpi),
+                    top: scaled(STATUS_TOP, dpi),
+                    right: scaled(x + layout.columns[i], dpi),
+                    bottom: scaled(HEADER_HEIGHT, dpi),
+                }
+            } else if index < count {
                 RECT {
                     left: scaled(8, dpi),
                     top: scaled(top, dpi),
@@ -702,40 +747,71 @@ unsafe fn text_font(size: i32, bold: bool) -> HFONT {
 }
 // Measure with the exact font and DPI transform used to draw the status row.
 // Return logical widths so the same spacing remains consistent at every DPI.
-unsafe fn status_widths(dc: HDC, labels: [&str; 3]) -> [i32; 3] {
+unsafe fn status_widths(dc: HDC) -> [i32; STATUS_LABELS.len()] {
     let font = text_font(10, true);
     let old = SelectObject(dc, font);
-    let widths = labels.map(|label| {
-        let mut chars: Vec<u16> = label.encode_utf16().collect();
-        let mut rect = RECT::default();
-        DrawTextW(
-            dc,
-            &mut chars,
-            &mut rect,
-            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
-        );
-        rect.right - rect.left
+    let widths = STATUS_LABELS.map(|choices| {
+        choices
+            .map(|label| {
+                let mut chars: Vec<u16> = label.encode_utf16().collect();
+                let mut rect = RECT::default();
+                DrawTextW(
+                    dc,
+                    &mut chars,
+                    &mut rect,
+                    DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                rect.right - rect.left
+            })
+            .into_iter()
+            .max()
+            .unwrap()
     });
     SelectObject(dc, old);
     let _ = DeleteObject(font);
     widths
 }
-fn logical_width(dpi: u32) -> i32 {
-    // Cache one measurement per DPI. Keep room for both states to avoid resizing
-    // when an engine starts/stops, but do not reserve unused fixed columns.
-    static WIDTHS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::BTreeMap<u32, i32>>> =
-        once_cell::sync::Lazy::new(Default::default);
-    *WIDTHS.lock().entry(dpi).or_insert_with(|| unsafe {
+#[derive(Clone, Copy)]
+struct StatusLayout {
+    columns: [i32; STATUS_LABELS.len()],
+    width: i32,
+}
+impl StatusLayout {
+    fn left(&self, index: usize) -> i32 {
+        let gap = (self.width - 2 * TEXT_INSET - self.columns.iter().sum::<i32>())
+            / (self.columns.len() as i32 - 1);
+        TEXT_INSET + self.columns[..index].iter().sum::<i32>() + gap * index as i32
+    }
+}
+fn status_layout(dpi: u32) -> StatusLayout {
+    // Measure both states once per DPI so toggles never move another indicator.
+    static LAYOUTS: once_cell::sync::Lazy<
+        parking_lot::Mutex<std::collections::BTreeMap<u32, StatusLayout>>,
+    > = once_cell::sync::Lazy::new(Default::default);
+    *LAYOUTS.lock().entry(dpi).or_insert_with(|| unsafe {
         let dc = CreateCompatibleDC(None);
         SetMapMode(dc, MM_ANISOTROPIC);
         let _ = SetWindowExtEx(dc, 96, 96, None);
         let _ = SetViewportExtEx(dc, dpi as i32, dpi as i32, None);
-        let on = status_widths(dc, ["按键 运行中", "组合/连发 开", "后台识图 开启"]);
-        let off = status_widths(dc, ["按键 已停止", "组合/连发 关", "后台识图 关闭"]);
+        let columns = status_widths(dc);
         let _ = DeleteDC(dc);
-        let text_width: i32 = on.into_iter().zip(off).map(|(a, b)| a.max(b)).sum();
-        (2 * TEXT_INSET + 2 * STATUS_GAP + text_width).max(MIN_WIDTH)
+        let width =
+            2 * TEXT_INSET + (columns.len() as i32 - 1) * STATUS_GAP + columns.iter().sum::<i32>();
+        StatusLayout {
+            columns,
+            width: width.max(MIN_WIDTH),
+        }
     })
+}
+fn logical_width(dpi: u32) -> i32 {
+    status_layout(dpi).width
+}
+fn status_ink(on: bool) -> COLORREF {
+    if on {
+        color(15, 125, 77)
+    } else {
+        color(191, 54, 54)
+    }
 }
 unsafe fn fill(dc: HDC, rect: RECT, ink: COLORREF) {
     let brush = CreateSolidBrush(ink);
@@ -744,7 +820,8 @@ unsafe fn fill(dc: HDC, rect: RECT, ink: COLORREF) {
 }
 unsafe fn paint(dc: HDC, state: &WindowState) {
     let height = logical_height(state.cards.len());
-    let width = logical_width(state.dpi);
+    let layout = status_layout(state.dpi);
+    let width = layout.width;
     let pixel_width = scaled(width, state.dpi);
     let pixel_height = scaled(height, state.dpi);
     let mem = CreateCompatibleDC(dc);
@@ -789,47 +866,27 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
         width - TEXT_INSET - 84,
         5,
         84,
-        &state.header.1,
+        &state.header.profile,
         11,
         false,
         color(105, 117, 137),
         DT_RIGHT,
     );
-    let labels = [
-        state.header.0.as_str(),
-        if state.master {
-            "组合/连发 开"
-        } else {
-            "组合/连发 关"
-        },
-        if state.background {
-            "后台识图 开启"
-        } else {
-            "后台识图 关闭"
-        },
-    ];
-    let inks = [
-        if state.source.running.load(Ordering::Acquire) {
-            color(41, 109, 198)
-        } else {
-            color(89, 99, 117)
-        },
-        if state.master {
-            color(31, 144, 115)
-        } else {
-            color(180, 85, 85)
-        },
-        if state.background {
-            color(31, 144, 115)
-        } else {
-            color(130, 142, 160)
-        },
-    ];
-    let widths = status_widths(mem, labels);
-    let mut x = TEXT_INSET;
-    for ((label, ink), width) in labels.into_iter().zip(inks).zip(widths) {
-        text(mem, x, 24, width, label, 10, true, ink);
-        x += width + STATUS_GAP;
+    for (i, (choices, on)) in STATUS_LABELS
+        .into_iter()
+        .zip(state.header.enabled)
+        .enumerate()
+    {
+        text(
+            mem,
+            layout.left(i),
+            24,
+            layout.columns[i],
+            choices[usize::from(on)],
+            10,
+            true,
+            status_ink(on),
+        );
     }
     if state.cards.is_empty() {
         text(
@@ -923,6 +980,133 @@ unsafe fn paint(dc: HDC, state: &WindowState) {
 mod tests {
     use super::*;
     #[test]
+    fn saved_waits_restart_once_per_binding_even_after_stop() {
+        use crate::{
+            engine::AutomationEngine,
+            input::tests::HiddenWindow,
+            workflow::{scheduler, Action, Picture, Step, Task, TaskBook},
+            AppCommand,
+        };
+        let _guard = scheduler::TEST_LOCK.lock();
+        let root = HiddenWindow::create(HWND::default());
+        let trigger = image::RgbaImage::from_fn(12, 12, |x, y| {
+            image::Rgba([(x * 21) as u8, (y * 19) as u8, (x * y * 13) as u8, 255])
+        });
+        let waiting = |name: &str| Task {
+            name: name.into(),
+            start_with_app: true,
+            start_delay_ms: 60_000,
+            steps: vec![Step::new(Action::WaitImage {
+                templates: vec![Picture::for_monitor("target".into(), &trigger).unwrap()],
+                threshold: 950,
+                poll_ms: 250,
+                region: None,
+            })],
+            ..Default::default()
+        };
+        let mut book = TaskBook {
+            tasks: vec![waiting("等待甲"), waiting("等待乙"), waiting("停用")],
+        };
+        book.tasks[1].repeat_count = 0;
+        book.tasks[2].enabled = false;
+        let first = book.tasks[0].id;
+        let second = book.tasks[1].id;
+        let saved = serde_json::to_vec(&book).unwrap();
+        let wait_for = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(4);
+            while !ready() {
+                assert!(Instant::now() < deadline, "startup wait status timed out");
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        for stop_before_binding in [true, false] {
+            let source = Source {
+                binding: Default::default(),
+                test_cards: None,
+                running: Default::default(),
+                output: Default::default(),
+                preferences: Default::default(),
+                profiles: ProfileHandle::for_layout_test("默认"),
+            };
+            assert!(!source.header().enabled[3]);
+            let navigation = source.output.navigation_started();
+            assert!(source.header().enabled[3]);
+            let pause = source.output.stop_for_navigation();
+            source.running.store(true, Ordering::Release);
+            assert!(source.header().enabled[0] && source.output.automatic_paused());
+            source.running.store(false, Ordering::Release);
+            drop(pause);
+            drop(navigation);
+            assert!(!source.header().enabled[3]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut engine = AutomationEngine::spawn(
+                rx,
+                tx.clone(),
+                Arc::new(RwLock::new(serde_json::from_slice(&saved).unwrap())),
+                Default::default(),
+                source.running.clone(),
+                Default::default(),
+                source.binding.clone(),
+                Default::default(),
+                source.preferences.clone(),
+                Default::default(),
+                source.output.clone(),
+            )
+            .unwrap();
+            let running = engine.workflow_running();
+            wait_for(&|| running.load(Ordering::Acquire));
+            let cards = || {
+                source
+                    .cards()
+                    .into_iter()
+                    .filter(|c| c.title.starts_with("等待甲") || c.title == "等待乙")
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(cards().len(), 2);
+            assert!(cards()
+                .iter()
+                .all(|c| c.active && c.detail == "等待绑定窗口"));
+            assert!(cards().iter().any(|c| c.progress == "完成0轮 · ∞"));
+            assert!(!scheduler::RUNTIME.read().contains_key(&book.tasks[2].id));
+            assert!(!source.output.automatic_paused());
+            tx.send(AppCommand::StopTask(first)).unwrap();
+            wait_for(&|| !scheduler::RUNTIME.read()[&first].active);
+            assert!(running.load(Ordering::Acquire));
+            if stop_before_binding {
+                tx.send(AppCommand::StopWorkflow).unwrap();
+                wait_for(&|| !running.load(Ordering::Acquire));
+            }
+            source.binding.bind_hidden_for_test(root.0);
+            tx.send(AppCommand::BindingChanged).unwrap();
+            for round in 0..2 {
+                if round == 1 {
+                    source.binding.bind_hidden_for_test(root.0);
+                    tx.send(AppCommand::BindingChanged).unwrap();
+                }
+                wait_for(&|| {
+                    [first, second]
+                        .iter()
+                        .all(|id| scheduler::RUNTIME.read()[id].next_due.is_some())
+                });
+                assert_eq!(cards().iter().filter(|c| c.active).count(), 2);
+                assert!(cards()
+                    .iter()
+                    .any(|c| c.title == "等待乙" && c.detail.starts_with("启动等待")));
+                tx.send(AppCommand::StopWorkflow).unwrap();
+                wait_for(&|| !running.load(Ordering::Acquire));
+                tx.send(AppCommand::BindingChanged).unwrap();
+            }
+            engine.join();
+            assert!(cards().iter().all(|c| !c.active && c.detail == "已停止"));
+            assert!(root.key_message().is_none());
+            let mut views = scheduler::RUNTIME.write();
+            for task in &book.tasks {
+                views.remove(&task.id);
+            }
+        }
+    }
+
+    #[test]
     fn status_card_renders_offscreen_without_creating_a_window() {
         unsafe {
             for dpi in [96, 120, 144, 168, 192] {
@@ -949,6 +1133,7 @@ mod tests {
                     binding: Arc::new(crate::window::WindowBinding::default()),
                     test_cards: None,
                     running: Arc::new(AtomicBool::new(true)),
+                    output: Default::default(),
                     preferences: Arc::new(RwLock::new(AppPreferences::default())),
                     profiles: ProfileHandle::for_layout_test("日常"),
                 };
@@ -958,11 +1143,12 @@ mod tests {
                     tooltip: HWND::default(),
                     tooltip_text: Vec::new(),
                     source,
-                    master: true,
-                    background: true,
                     bound_title: "示例应用 · 多个任务".into(),
                     scroll: 0,
-                    header: ("按键 运行中".into(), "配置：日常".into()),
+                    header: Header {
+                        profile: "配置：日常".into(),
+                        enabled: [true, false, false, true],
+                    },
                     cards: vec![
                         Card {
                             title: "领取奖励".into(),
@@ -972,8 +1158,8 @@ mod tests {
                         },
                         Card {
                             title: "定时补充".into(),
-                            detail: "轮次间隔 · 18.2s".into(),
-                            progress: "完成6轮 · ∞".into(),
+                            detail: "等待绑定窗口".into(),
+                            progress: "完成0轮 · ∞".into(),
                             active: true,
                         },
                     ],
@@ -994,6 +1180,23 @@ mod tests {
                     .unwrap();
                 if dpi == 96 {
                     image.save(path.join("status-overlay.png")).unwrap();
+                }
+                let mut left = TEXT_INSET;
+                let layout = status_layout(dpi);
+                let gap = (layout.width - 2 * TEXT_INSET - layout.columns.iter().sum::<i32>()) / 3;
+                for (w, enabled) in layout.columns.into_iter().zip(state.header.enabled) {
+                    let ink = (scaled(left, dpi)..scaled(left + w, dpi)).any(|x| {
+                        (scaled(24, dpi)..scaled(42, dpi)).any(|y| {
+                            let [r, g, _, _] = image.get_pixel(x as u32, y as u32).0;
+                            if enabled {
+                                g.saturating_sub(r) > 50
+                            } else {
+                                r.saturating_sub(g) > 50
+                            }
+                        })
+                    });
+                    assert!(ink, "missing status at {left} on {dpi} DPI");
+                    left += w + gap;
                 }
                 // Check the far edge and the lower card: the canvas must extend
                 // across the full physical canvas on high-DPI screens.
@@ -1049,6 +1252,7 @@ mod tests {
                     .collect(),
             ),
             running: Arc::new(AtomicBool::new(false)),
+            output: Default::default(),
             preferences: Arc::new(RwLock::new(AppPreferences::default())),
             profiles: ProfileHandle::for_layout_test("默认"),
         };
@@ -1069,7 +1273,7 @@ mod tests {
             );
             assert_eq!(
                 SendMessageW(tooltip, TTM_GETTOOLCOUNT, WPARAM(0), LPARAM(0)).0,
-                VISIBLE_CARDS as isize
+                TOOL_COUNT as isize
             );
             assert!(!IsWindowVisible(hwnd).as_bool());
             assert_ne!(
@@ -1117,6 +1321,36 @@ mod tests {
                     scaled(HEADER_HEIGHT + CARD_HEIGHT - 3, dpi)
                 );
                 assert!(tool.uFlags.contains(TTF_SUBCLASS));
+                for i in 0..SHORTCUTS.len() {
+                    tool.uId = VISIBLE_CARDS + 1 + i;
+                    assert_ne!(
+                        SendMessageW(
+                            tooltip,
+                            TTM_GETTOOLINFOW,
+                            WPARAM(0),
+                            LPARAM(&mut tool as *mut _ as isize)
+                        )
+                        .0,
+                        0
+                    );
+                    let layout = status_layout(dpi);
+                    assert_eq!(tool.rect.left, scaled(layout.left(i), dpi));
+                    assert_eq!(
+                        tool.rect.right,
+                        scaled(layout.left(i) + layout.columns[i], dpi)
+                    );
+                    assert_eq!(tool.rect.bottom, scaled(HEADER_HEIGHT, dpi));
+                    let mut point = POINT {
+                        x: tool.rect.left + 1,
+                        y: tool.rect.top + 1,
+                    };
+                    assert!(ClientToScreen(hwnd, &mut point).as_bool());
+                    let pos = point.x as u16 as u32 | ((point.y as u16 as u32) << 16);
+                    assert_eq!(
+                        SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(pos as isize)).0,
+                        HTCLIENT as isize
+                    );
+                }
                 SendMessageW(hwnd, WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0));
                 SendMessageW(hwnd, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
                 SendMessageW(hwnd, WM_TIMER, WPARAM(1), LPARAM(0));
@@ -1145,6 +1379,31 @@ mod tests {
             assert_eq!((*state).scroll, 3);
             SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(120usize << 16), LPARAM(0));
             assert_eq!((*state).scroll, 2);
+            for (i, expected) in ["左 Alt", "Ctrl+Shift+Z", "未设置快捷键", "Ctrl+Z"]
+                .into_iter()
+                .enumerate()
+            {
+                if i == 3 {
+                    let mut prefs = preferences.write();
+                    prefs.image_monitor_shortcut = prefs.profile_shortcut;
+                }
+                let id = VISIBLE_CARDS + 1 + i.min(2);
+                let mut info = NMTTDISPINFOW {
+                    hdr: NMHDR {
+                        hwndFrom: tooltip,
+                        idFrom: id,
+                        code: TTN_GETDISPINFOW,
+                    },
+                    ..Default::default()
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_NOTIFY,
+                    WPARAM(id),
+                    LPARAM(&mut info as *mut _ as isize),
+                );
+                assert!(info.lpszText.to_string().unwrap().ends_with(expected));
+            }
             // Request the real notification without moving a pointer or showing
             // the tooltip; long text must come from stable storage, not szText.
             for id in 1..=VISIBLE_CARDS {

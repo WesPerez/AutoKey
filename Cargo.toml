@@ -1,8 +1,12 @@
 [package]
-name = "AutoKeyRust"
+name = "AutoKey"
 version = "0.2.1"
 edition = "2021"
 authors = ["System"]
+
+[[bin]]
+name = "AutoKey"
+path = "src/main.rs"
 
 [workspace]
 members = ["vendor/screen-watch-detector"]
@@ -12,6 +16,7 @@ resolver = "2"
 winres = "0.1"
 
 [dependencies]
+lucide-icons = "1.91.0"
 screen-watch-detector = { path = "vendor/screen-watch-detector" }
 windows = { version = "0.58", features = [
     "Win32_Foundation",

@@ -64,27 +64,30 @@ const CHINESE_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\simsun.ttc",
 ];
 
-const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(24, 99, 169);
-const ACCENT_BLUE_DARK: egui::Color32 = egui::Color32::from_rgb(17, 75, 135);
-const ACCENT_BLUE_SOFT: egui::Color32 = egui::Color32::from_rgb(225, 241, 255);
-const APP_BG: egui::Color32 = egui::Color32::WHITE;
-const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(246, 251, 255);
-const CARD_BG: egui::Color32 = egui::Color32::WHITE;
-const CONTROL_BG: egui::Color32 = egui::Color32::from_rgb(242, 249, 255);
-const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(235, 246, 255);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(199, 222, 240);
-const CONTROL_EDGE: egui::Color32 = egui::Color32::from_rgb(104, 139, 171);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(24, 52, 79);
-const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(60, 91, 119);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(84, 111, 134);
-const MINT: egui::Color32 = egui::Color32::from_rgb(20, 109, 95);
-const MINT_SOFT: egui::Color32 = egui::Color32::from_rgb(222, 246, 238);
-const IRIS: egui::Color32 = egui::Color32::from_rgb(103, 82, 160);
-const STOP_RED: egui::Color32 = egui::Color32::from_rgb(162, 58, 64);
-const WARNING_ORANGE: egui::Color32 = egui::Color32::from_rgb(138, 75, 16);
+pub(crate) mod order;
+pub(crate) mod theme;
+use theme::*;
 
 // Keep one vertical list. Only the surrounding controls and row spacing adapt.
 fn key_table_widths(available: f32) -> ([f32; 9], f32) {
+    if available < 812. {
+        let gap = 3.;
+        let extra = ((available - 500.) / 4.).max(0.).floor();
+        return (
+            [
+                24.,
+                68. + extra,
+                82. + extra,
+                75. + extra,
+                75. + extra,
+                38.,
+                38.,
+                38.,
+                33.,
+            ],
+            gap,
+        );
+    }
     let gap = 6.0;
     let usable = available - gap * 8.0 - 3.0;
     let shares = [0.045, 0.15, 0.18, 0.15, 0.15, 0.085, 0.085, 0.085, 0.07];
@@ -139,6 +142,7 @@ fn combo_sequence(prefix: &[u16], trigger: u16) -> String {
 }
 
 struct ComboEdit {
+    order: order::OrderEditor,
     row: usize,
     trigger: u16,
     keys: Vec<u16>,
@@ -180,7 +184,23 @@ fn settings_trigger(ui: &mut egui::Ui, pane: SettingsPane) {
         .ctx()
         .data(|data| data.get_temp::<(SettingsPane, egui::Rect)>(id))
         .is_some_and(|(open, _)| open == pane);
-    let response = ui.add(egui::Button::new(pane.name()).selected(selected));
+    let response = if ui.ctx().screen_rect().height() < 590. {
+        ui.add(egui::Button::new(pane.name()).selected(selected))
+    } else {
+        let (icon, width) = match pane {
+            SettingsPane::Run => (Icon::SlidersHorizontal, 104.),
+            SettingsPane::Target => (Icon::AppWindow, 104.),
+            SettingsPane::Profile => (Icon::Layers, 92.),
+        };
+        tool_button(
+            ui,
+            icon,
+            pane.name(),
+            width,
+            if selected { ACCENT_BLUE } else { TEXT_PRIMARY },
+            if selected { ACCENT_BLUE_SOFT } else { CARD_BG },
+        )
+    };
     if response.clicked() {
         ui.ctx().data_mut(|data| {
             if selected {
@@ -201,10 +221,12 @@ fn create_window_icon(status: IconStatus) -> egui::IconData {
     }
 }
 
-fn install_chinese_font_fallback(ctx: &egui::Context) {
+pub(crate) fn install_ui_fonts(ctx: &egui::Context) {
     // egui 0.29 clones owned font bytes for each DPI and again for the parser.
     // One process-lifetime allocation lets all contexts/parsers borrow the same font.
     static FONT: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
+    let mut fonts = egui::FontDefinitions::default();
+    add_icons(&mut fonts);
     let Some(bytes) = FONT
         .get_or_init(|| {
             CHINESE_FONT_CANDIDATES
@@ -218,10 +240,9 @@ fn install_chinese_font_fallback(ctx: &egui::Context) {
             "font",
             &anyhow::anyhow!("未找到可用中文字体，界面中文可能显示异常"),
         );
+        ctx.set_fonts(fonts);
         return;
     };
-
-    let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "chinese_fallback".to_owned(),
         egui::FontData::from_static(bytes),
@@ -260,7 +281,7 @@ fn setup_visuals(ctx: &egui::Context) {
         ),
         (
             &mut visuals.widgets.active,
-            egui::Color32::from_rgb(204, 232, 255),
+            egui::Color32::from_rgb(210, 222, 255),
             ACCENT_BLUE,
             ACCENT_BLUE_DARK,
             2.0,
@@ -284,6 +305,15 @@ fn setup_visuals(ctx: &egui::Context) {
     visuals.selection.stroke = egui::Stroke::new(1.5, ACCENT_BLUE);
     visuals.panel_fill = APP_BG;
     visuals.window_fill = CARD_BG;
+    visuals.hyperlink_color = ACCENT_BLUE;
+    visuals.warn_fg_color = WARNING_ORANGE;
+    visuals.error_fg_color = STOP_RED;
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0., 6.),
+        blur: 24.,
+        spread: 1.,
+        color: egui::Color32::from_black_alpha(28),
+    };
     visuals.window_stroke = egui::Stroke::new(1.0, BORDER);
     visuals.window_rounding = egui::Rounding::same(10.0);
     visuals.menu_rounding = egui::Rounding::same(7.0);
@@ -291,6 +321,8 @@ fn setup_visuals(ctx: &egui::Context) {
     visuals.extreme_bg_color = CARD_BG;
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
+        style.visuals.striped = false;
+        style.spacing.window_margin = egui::Margin::same(12.);
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(9.0, 3.0);
         style.spacing.interact_size = egui::vec2(36.0, 25.0);
@@ -298,11 +330,7 @@ fn setup_visuals(ctx: &egui::Context) {
 }
 
 fn settings_panel_frame() -> egui::Frame {
-    egui::Frame::none()
-        .fill(PANEL_BG)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .rounding(egui::Rounding::same(10.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+    card().inner_margin(egui::Margin::symmetric(12.0, 7.0))
 }
 
 fn subtle_button(text: &str) -> egui::Button<'_> {
@@ -336,7 +364,9 @@ fn keycap(
                 CARD_BG
             } else if key.vk_code != 0 {
                 widgets.inactive.weak_bg_fill = ACCENT_BLUE_SOFT;
-                widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(207, 232, 253);
+                widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1., egui::Color32::from_rgb(198, 212, 250));
+                widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(210, 222, 255);
                 ACCENT_BLUE_DARK
             } else {
                 TEXT_SECONDARY
@@ -372,10 +402,10 @@ fn mode_check(
             ] {
                 state.rounding = egui::Rounding::same(4.0);
                 if *checked {
-                    state.bg_fill = if emphasized { ink } else { tint };
+                    state.bg_fill = if emphasized { tint } else { ink };
                     state.bg_stroke.color = ink;
                     state.fg_stroke =
-                        egui::Stroke::new(2.0, if emphasized { CARD_BG } else { ink });
+                        egui::Stroke::new(2.0, if emphasized { ink } else { CARD_BG });
                 }
             }
             ui.checkbox(checked, "")
@@ -385,28 +415,12 @@ fn mode_check(
 }
 
 fn action_button(ui: &mut egui::Ui, running: bool) -> egui::Response {
-    let (label, base, hover) = if running {
-        ("停止", STOP_RED, egui::Color32::from_rgb(136, 40, 51))
+    let (label, symbol, base) = if running {
+        ("停止", Icon::Square, STOP_RED)
     } else {
-        ("启动", ACCENT_BLUE, ACCENT_BLUE_DARK)
+        ("启动", Icon::Play, ACCENT_BLUE)
     };
-    ui.scope(|ui| {
-        let widgets = &mut ui.visuals_mut().widgets;
-        for (state, fill) in [
-            (&mut widgets.inactive, base),
-            (&mut widgets.hovered, hover),
-            (&mut widgets.active, hover),
-        ] {
-            state.weak_bg_fill = fill;
-            state.bg_stroke = egui::Stroke::new(1.0, fill);
-        }
-        ui.add(
-            egui::Button::new(egui::RichText::new(label).strong().color(CARD_BG))
-                .min_size(egui::vec2(76.0, ui.spacing().interact_size.y))
-                .rounding(egui::Rounding::same(8.0)),
-        )
-    })
-    .inner
+    tool_button(ui, symbol, label, 86., CARD_BG, base)
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, accent: egui::Color32, hint: Option<&str>) {
@@ -420,19 +434,13 @@ fn section_title(ui: &mut egui::Ui, title: &str, accent: egui::Color32, hint: Op
                 .color(TEXT_PRIMARY),
         );
         if let Some(hint) = hint {
-            ui.label(egui::RichText::new(hint).size(11.0).color(TEXT_SECONDARY));
+            ui.add(
+                egui::Label::new(egui::RichText::new(hint).size(11.0).color(TEXT_SECONDARY))
+                    .truncate(),
+            )
+            .on_hover_text(hint);
         }
     });
-}
-
-fn status_chip(ui: &mut egui::Ui, text: &str, ink: egui::Color32, fill: egui::Color32) {
-    egui::Frame::none()
-        .fill(fill)
-        .rounding(egui::Rounding::same(12.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(12.0).strong().color(ink));
-        });
 }
 
 struct ActivationWake {
@@ -548,7 +556,7 @@ impl TrayIconStateSync {
         } else {
             "自动已停止"
         };
-        let tooltip = format!("{} - {config_name} - {automatic}", crate::obfstr!("调度器"));
+        let tooltip = format!("AutoKey - {config_name} - {automatic}");
         if let Some(id) = publish(self.hwnd, self.notify_id, hicon, &tooltip) {
             self.notify_id = Some(id);
         }
@@ -783,7 +791,7 @@ impl TrayExitWatcher {
                             crate::overlay::toggle();
                         } else if id_str == "image-monitor" {
                             last_monitor_state = None;
-                            crate::monitor::background::toggle();
+                            crate::monitor::background::toggle("panel");
                         } else if id_str == "autostart" && autostart_job.is_none() {
                             last_autostart_state = None;
                             let status = status.clone();
@@ -887,7 +895,7 @@ pub struct AutoKeyApp {
 
 impl Drop for AutoKeyApp {
     fn drop(&mut self) {
-        self.navigation.stop();
+        self.navigation.shutdown();
         crate::logging::log_event("shutdown_stage", "gui_workers begin");
         crate::window::clear_own_main_window();
         self.key_capture.cancel();
@@ -1017,11 +1025,14 @@ impl AutoKeyApp {
         self.key_capture.cancel();
     }
 
-    fn sync_background_profile(&mut self) {
+    fn sync_background_profile(&mut self, ctx: &egui::Context) {
         let revision = self.profiles.revision();
         if revision != self.profile_revision {
             self.profile_revision = revision;
             self.profile_name_edit = self.preferences.read().selected_config.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title(
+                &self.profile_name_edit,
+            )));
             self.combo_edit = None;
             // Task drafts are independent of the automatic-key profile.
             self.cancel_capture();
@@ -1068,44 +1079,56 @@ impl AutoKeyApp {
 
     fn render_header(&mut self, ctx: &egui::Context) {
         let short = ctx.screen_rect().height() < 590.0;
+        let compact = short && ctx.screen_rect().width() < 1120.;
         egui::TopBottomPanel::top("header")
-            .exact_height(if short { 33.0 } else { 43.0 })
-            .frame(
-                egui::Frame::none()
-                    .fill(HEADER_BG)
-                    .inner_margin(egui::Margin::symmetric(12.0, 3.0)),
-            )
+            .exact_height(if short { 34. } else { 52. })
+            .frame(egui::Frame::none().fill(CARD_BG)
+                .inner_margin(egui::Margin::symmetric(if compact { 6. } else { 14. }, 3.)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (mark, _) = ui.allocate_exact_size(
-                        egui::Vec2::splat(if short { 23.0 } else { 29.0 }),
-                        egui::Sense::hover(),
-                    );
-                    let p = ui.painter();
-                    p.rect_filled(mark, 7.0, ACCENT_BLUE);
-                    let face = egui::Rect::from_center_size(mark.center(), egui::vec2(17.0, 12.0));
-                    p.rect_stroke(face, 2.5, egui::Stroke::new(1.4, CARD_BG));
-                    for dx in [-4.5, 0.0, 4.5] {
-                        p.circle_filled(mark.center() + egui::vec2(dx, -2.0), 1.0, CARD_BG);
+                    ui.spacing_mut().interact_size.y = if short { 25. } else { 32. };
+                    if compact {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        ui.spacing_mut().button_padding.x = 5.;
+                    } else {
+                        let edge = if short { 26. } else { 34. };
+                        let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(edge),egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(mark, 9., ACCENT_BLUE);
+                        let at = |x, y| mark.min + egui::vec2(x, y) * edge;
+                        p.line_segment([at(0.26,0.7),at(0.5,0.46)],(edge*0.095,CARD_BG));
+                        p.line_segment([at(0.5,0.46),at(0.78,0.46)],(edge*0.095,CARD_BG));
+                        let aqua = egui::Color32::from_rgb(117, 249, 207);
+                        for y in [0.29,0.63] {
+                            p.line_segment([at(0.62,y),at(0.79,0.46)],(edge*0.09,aqua));
+                        }
+                        p.circle_filled(at(0.26,0.70),edge*0.105,aqua);
+                        ui.label(egui::RichText::new("AutoKey").size(19.).strong().color(TEXT_PRIMARY));
+                        ui.add_space(if short {4.} else {18.});
                     }
-                    p.line_segment(
-                        [
-                            mark.center() + egui::vec2(-4.0, 2.4),
-                            mark.center() + egui::vec2(4.0, 2.4),
-                        ],
-                        egui::Stroke::new(1.3, CARD_BG),
-                    );
-                    for (tab, label, running, shortcut) in [
-                        (Page::Automatic, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
-                        (Page::Navigation, "识图寻路", self.navigation.running(), "当前页按钮"),
-                        (Page::Workflow, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
+                    for (tab, symbol, label, running, shortcut) in [
+                        (Page::Automatic, Icon::Keyboard, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
+                        (Page::Navigation, Icon::Route, "识图寻路", self.navigation.running(), "当前页按钮"),
+                        (Page::Workflow, Icon::Workflow, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
                     ] {
                         let selected = self.page == tab;
-                        let button = egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
-                            .fill(if running { ACCENT_BLUE_SOFT } else { egui::Color32::WHITE })
-                            .stroke(egui::Stroke::new(if selected { 1.5 } else { 1.0 },
-                                if selected { ACCENT_BLUE } else { BORDER }));
-                        if ui.add(button).on_hover_text(format!("{shortcut} 启停；{}", if running { "正在运行" } else { "未运行" })).clicked() {
+                        let ink = if selected { ACCENT_BLUE } else { TEXT_SECONDARY };
+                        let fill = if running { ACCENT_BLUE_SOFT } else { CARD_BG };
+                        let response = if compact {
+                            ui.add(egui::Button::new(egui::RichText::new(label).color(ink))
+                                .fill(fill).stroke(egui::Stroke::NONE))
+                        } else {
+                            tool_button(ui, symbol, label, 104., ink, fill)
+                        };
+                        if selected {
+                            let rect = response.rect;
+                            let y = rect.bottom() + if short {1.} else {5.};
+                            ui.painter().hline(rect.x_range().shrink(6.), y, (2.5, ACCENT_BLUE));
+                        }
+                        if running {
+                            ui.painter().circle_filled(response.rect.right_top() + egui::vec2(-4., 4.), 3., MINT);
+                        }
+                        if response.on_hover_text(format!("{shortcut} 启停 · {}", if running { "正在运行" } else { "未运行" })).clicked() {
                             if tab != Page::Workflow { self.workflow_editor.suspend(); }
                             self.cancel_capture();
                             self.page = tab;
@@ -1120,7 +1143,10 @@ impl AutoKeyApp {
                             else { self.is_running.load(Ordering::Acquire) };
                         if ui
                             .add_enabled_ui(running || self.page != Page::Workflow || !self.workflow_editor.busy(), |ui| {
-                                action_button(ui, running)
+                                if self.page == Page::Navigation {
+                                    if running { tool_button(ui, Icon::Square, "停止寻路", 108., CARD_BG, STOP_RED) }
+                                    else { tool_button(ui, Icon::Play, "开启寻路", 108., CARD_BG, ACCENT_BLUE) }
+                                } else { action_button(ui, running) }
                             })
                             .inner
                             .on_hover_text(
@@ -1139,7 +1165,12 @@ impl AutoKeyApp {
                                 });
                             }
                         }
-                        if ui.add(subtle_button("设置")).on_hover_text("设置控制快捷键").clicked() {
+                        let settings = if compact {
+                            ui.add(subtle_button("设置"))
+                        } else {
+                            tool_button(ui, Icon::Settings, "设置", 78., TEXT_SECONDARY, PANEL_BG)
+                        };
+                        if settings.on_hover_text("设置控制快捷键").clicked() {
                             self.control_editor = Some(crate::control_keys::ui::Editor::new(&self.preferences.read(), &self.key_capture));
                         }
                     });
@@ -1168,9 +1199,12 @@ impl AutoKeyApp {
     }
 
     fn settings_strip(&mut self, ui: &mut egui::Ui, short: bool) {
+        if self.page != Page::Automatic {
+            ui.spacing_mut().item_spacing.x = 9.;
+        }
         if self.page == Page::Navigation {
             settings_trigger(ui, SettingsPane::Target);
-            ui.label("共用绑定窗口 · Esc 停止寻路");
+            ui.label("共用绑定窗口 · 执行中 Esc 停止寻路");
             return;
         }
         if self.page == Page::Workflow {
@@ -1223,12 +1257,29 @@ impl AutoKeyApp {
         }
         ui.separator();
         settings_trigger(ui, SettingsPane::Profile);
-        self.profile_selector(ui, if short { 114.0 } else { 134.0 });
-        ui.label(
-            egui::RichText::new(self.control_hint())
-                .size(11.0)
-                .color(TEXT_SECONDARY),
-        );
+        self.profile_selector(ui, if short { 108.0 } else { 150.0 });
+        if short && ui.ctx().screen_rect().width() < 1040. {
+            return;
+        }
+        let hint = self.control_hint();
+        // The single-row header still needs room for Settings and Start.
+        let reserve = if short {
+            86. + if ui.ctx().screen_rect().width() < 1120. {
+                46.
+            } else {
+                78.
+            } + 2. * ui.spacing().item_spacing.x
+        } else {
+            0.
+        };
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - reserve).max(0.));
+            ui.add(
+                egui::Label::new(egui::RichText::new(&hint).size(11.).color(TEXT_SECONDARY))
+                    .truncate(),
+            )
+            .on_hover_text(hint);
+        });
     }
 
     fn render_settings(&mut self, ctx: &egui::Context) {
@@ -1249,6 +1300,7 @@ impl AutoKeyApp {
                         ] {
                             settings_panel_frame().show(&mut cols[column], |ui| {
                                 ui.set_width(ui.available_width());
+                                ui.set_min_height(171.);
                                 section_title(
                                     ui,
                                     pane.name(),
@@ -1262,7 +1314,7 @@ impl AutoKeyApp {
                                     SettingsPane::Profile => {
                                         self.render_profile_settings(ui);
                                         ui.horizontal(|ui| {
-                                            ui.label("切换配置:");
+                                            field_label(ui, 52., "切换配置");
                                             self.profile_selector(ui, ui.available_width() - 2.0);
                                         });
                                     }
@@ -1344,9 +1396,10 @@ impl AutoKeyApp {
         ui.checkbox(&mut config.independent_loop, "独立循环模式")
             .on_hover_text("开启后每个自动按键独立循环，关闭后按顺序逐键执行");
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("最大循环次数:").color(TEXT_SECONDARY));
+            field_label(ui, 80., "最大循环次数");
             crate::gui::normal_numeric_cursor(
-                ui.add(
+                ui.add_sized(
+                    [84., 25.],
                     egui::DragValue::new(&mut config.max_loops)
                         .range(-1..=1_000_000)
                         .speed(1),
@@ -1359,9 +1412,10 @@ impl AutoKeyApp {
             );
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("全局随机延迟:").color(TEXT_SECONDARY));
+            field_label(ui, 80., "全局随机延迟");
             crate::gui::normal_numeric_cursor(
-                ui.add(
+                ui.add_sized(
+                    [84., 25.],
                     egui::DragValue::new(&mut config.global_random_delay)
                         .range(0..=5000)
                         .speed(10),
@@ -1370,9 +1424,10 @@ impl AutoKeyApp {
             ui.label(egui::RichText::new("ms").size(11.0).color(TEXT_MUTED));
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("连发间隔:").color(TEXT_SECONDARY));
+            field_label(ui, 80., "连发间隔");
             if crate::gui::normal_numeric_cursor(
-                ui.add(
+                ui.add_sized(
+                    [84., 25.],
                     egui::DragValue::new(&mut config.rapid_interval_ms)
                         .range(MIN_DELAY_MS..=MAX_DELAY_MS)
                         .speed(1),
@@ -1386,8 +1441,9 @@ impl AutoKeyApp {
             ui.label(egui::RichText::new("ms").size(11.0).color(TEXT_MUTED));
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("时序变化级别:").color(TEXT_SECONDARY));
+            field_label(ui, 80., "时序变化级别");
             egui::ComboBox::from_id_salt("timing_level")
+                .width(84.)
                 .selected_text(match config.timing_variation_level {
                     0 => "0 - 基础",
                     1 => "1 - 标准",
@@ -1453,16 +1509,28 @@ impl AutoKeyApp {
             egui::Window::new("选择目标窗口")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
+                    ui.set_width((ctx.screen_rect().width() - 96.).min(610.));
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .show(ui, |ui| {
                             for window in &self.available_windows {
-                                if ui.add(subtle_button(&window.title)).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.],
+                                        subtle_button(&window.title).truncate(),
+                                    )
+                                    .on_hover_text(&window.title)
+                                    .clicked()
+                                {
                                     match self.bound_window.bind_candidate(window.hwnd) {
-                                        Ok(snapshot) => {
-                                            let _ =
-                                                self.command_tx.send(AppCommand::BindingChanged);
+                                        Ok((snapshot, changed)) => {
+                                            if changed {
+                                                let _ = self
+                                                    .command_tx
+                                                    .send(AppCommand::BindingChanged);
+                                            }
                                             *self.status.write() = format!(
                                                 "\u{5df2}\u{7ed1}\u{5b9a}: {}",
                                                 snapshot.target().title()
@@ -1487,14 +1555,16 @@ impl AutoKeyApp {
 
     fn render_profile_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("名称:").color(TEXT_SECONDARY));
-            ui.add(
+            field_label(ui, 52., "名称");
+            ui.add_sized(
+                [ui.available_width(), 26.],
                 egui::TextEdit::singleline(&mut self.profile_name_edit)
-                    .desired_width(ui.available_width()),
+                    .vertical_align(egui::Align::Center)
+                    .desired_width(ui.available_width() - 10.),
             );
         });
         ui.horizontal(|ui| {
-            if ui.add(subtle_button("保存")).clicked() {
+            if ui.add(primary("保存")).clicked() {
                 self.cancel_capture();
                 self.profiles.save_as(self.profile_name_edit.clone());
             }
@@ -1517,17 +1587,22 @@ impl AutoKeyApp {
     fn profile_selector(&mut self, ui: &mut egui::Ui, width: f32) {
         let current = self.preferences.read().selected_config.clone();
         let mut selected = current.clone();
-        egui::ComboBox::from_id_salt("config_selector")
-            .width(width)
-            .truncate()
-            .selected_text(&current)
-            .show_ui(ui, |ui| {
-                for name in self.profiles.names() {
-                    ui.selectable_value(&mut selected, name.clone(), name);
-                }
-            })
-            .response
-            .on_hover_text(&current);
+        // ComboBox::width is only a minimum in egui. Constrain the parent
+        // as well so long names cannot push the run button off the window.
+        ui.scope(|ui| {
+            ui.set_max_width(width);
+            egui::ComboBox::from_id_salt("config_selector")
+                .width(width)
+                .truncate()
+                .selected_text(&current)
+                .show_ui(ui, |ui| {
+                    for name in self.profiles.names() {
+                        ui.selectable_value(&mut selected, name.clone(), name);
+                    }
+                })
+                .response
+                .on_hover_text(&current);
+        });
         if selected != current {
             self.cancel_capture();
             self.combo_edit = None;
@@ -1566,112 +1641,214 @@ impl AutoKeyApp {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
+        let cancel_position =
+            edit.order.editing() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Window::new(format!("{} 键的组合", combo_key_token(edit.trigger)))
             .id(egui::Id::new("combo_editor"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 86.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(300.0);
-                ui.label("前置键（按下顺序）");
-                ui.small("点击添加或某个按键，再按一次要录入的键。上下箭头调整顺序。");
-                let mut remove = None;
-                let mut move_key = None;
-                for (index, key) in edit.keys.iter().copied().enumerate() {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}.", index + 1));
-                            let recording = self.key_capture.external_active(tag) && edit.capture_index == Some(index);
-                            if ui.button(if recording { "请按一个键…".into() } else { crate::hotkey::key_display_name(key) }).clicked()
-                                && self.key_capture.arm_external(tag) {
-                                    edit.capture_index = Some(index);
-                                    edit.error.clear();
-                            }
-                            if ui.add_enabled(index > 0, subtle_button("↑")).clicked() {
-                                move_key = Some((index, index - 1));
-                            }
-                            if ui.add_enabled(index + 1 < edit.keys.len(), subtle_button("↓")).clicked() {
-                                move_key = Some((index, index + 1));
-                            }
-                            if ui.add(subtle_button("删除")).clicked() {
-                                remove = Some(index);
-                            }
-                        });
-                    });
-                }
-                if let Some(index) = remove {
-                    self.key_capture.cancel_external(tag);
-                    edit.capture_index = None;
-                    edit.keys.remove(index);
-                }
-                if let Some((from, to)) = move_key {
-                    self.key_capture.cancel_external(tag);
-                    edit.capture_index = None;
-                    edit.keys.swap(from, to);
-                }
+                let compact = ctx.screen_rect().height() < 550.;
+                let row_height = if compact { 22. } else { 26. };
+                ui.set_width(416.);
+                ui.spacing_mut().item_spacing = egui::vec2(8., if compact { 4. } else { 6. });
                 ui.horizontal(|ui| {
-                    let recording = self.key_capture.external_active(tag) && edit.capture_index == Some(edit.keys.len());
-                    if ui.add_enabled(edit.keys.len() < MAX_COMBO_KEYS, subtle_button(if recording { "请按一个键…" } else { "＋ 添加按键" })).clicked()
-                        && self.key_capture.arm_external(tag) {
-                            edit.capture_index = Some(edit.keys.len());
-                            edit.error.clear();
+                    heading(ui, Icon::Keyboard, "前置键");
+                    status_chip(
+                        ui,
+                        &format!("{} / {MAX_COMBO_KEYS}", edit.keys.len()),
+                        TEXT_SECONDARY,
+                        HEADER_BG,
+                    );
+                    let armed = self.key_capture.external_active(tag);
+                    let adding = armed && edit.capture_index == Some(edit.keys.len());
+                    if ui
+                        .add_enabled(
+                            edit.keys.len() < MAX_COMBO_KEYS,
+                            soft_button(if adding {
+                                "请按一个键…"
+                            } else {
+                                "＋ 添加按键"
+                            }),
+                        )
+                        .clicked()
+                        && self.key_capture.arm_external(tag)
+                    {
+                        edit.capture_index = Some(edit.keys.len());
+                        edit.error.clear();
                     }
-                    if self.key_capture.external_active(tag) && ui.add(subtle_button("取消录制")).clicked() {
+                    if armed && ui.button("取消录制").clicked() {
                         self.key_capture.cancel_external(tag);
                         edit.capture_index = None;
                     }
                 });
+                hint(ui, "点击序号调整顺序，点击按键重新录制。主键始终在最后。");
+                let mut remove = None;
+                let mut move_key = None;
+                if !edit.keys.is_empty() {
+                    ui.separator();
+                    let error_height = if edit.error.is_empty() { 0. } else { 22. };
+                    let mut render_row = |ui: &mut egui::Ui, index: usize, vk: u16| {
+                        let trigger = index == edit.keys.len();
+                        let armed = self.key_capture.external_active(tag);
+                        ui.push_id(vk, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().button_padding.y = 2.;
+                                if trigger {
+                                    ui.add_sized(
+                                        [42., row_height],
+                                        egui::Label::new(
+                                            egui::RichText::new("主键").color(TEXT_MUTED),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [132., row_height],
+                                        egui::Label::new(
+                                            egui::RichText::new(combo_key_token(vk)).strong(),
+                                        ),
+                                    );
+                                } else {
+                                    if let Some(to) = ui
+                                        .add_enabled_ui(!armed, |ui| {
+                                            edit.order.show(ui, index, edit.keys.len())
+                                        })
+                                        .inner
+                                    {
+                                        move_key = Some((index, to));
+                                    }
+                                    let label = if armed && edit.capture_index == Some(index) {
+                                        "请按一个键…".into()
+                                    } else {
+                                        combo_key_token(vk)
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            [132., row_height],
+                                            soft_button(&label).truncate(),
+                                        )
+                                        .clicked()
+                                        && self.key_capture.arm_external(tag)
+                                    {
+                                        edit.capture_index = Some(index);
+                                        edit.error.clear();
+                                    }
+                                }
+                                let interval = edit.min_intervals_ms.entry(vk).or_default();
+                                normal_numeric_cursor(
+                                    ui.add_sized(
+                                        [134., row_height],
+                                        egui::DragValue::from_get_set(|seconds| {
+                                            if let Some(seconds) = seconds {
+                                                *interval = (seconds * 1000.0).round() as u32;
+                                            }
+                                            f64::from(*interval) / 1000.0
+                                        })
+                                        .range(0.0..=f64::from(MAX_DELAY_MS) / 1000.0)
+                                        .speed(0.1)
+                                        .custom_formatter(|seconds, _| {
+                                            format!("{seconds:.3}")
+                                                .trim_end_matches('0')
+                                                .trim_end_matches('.')
+                                                .to_owned()
+                                        }),
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "距离上次按下不足此间隔时，本轮跳过该键。0 表示不限。",
+                                );
+                                if !trigger
+                                    && ui
+                                        .add_sized(
+                                            [68., row_height],
+                                            egui::Button::new(
+                                                egui::RichText::new("移除").color(STOP_RED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                            });
+                        });
+                    };
+                    ui.horizontal(|ui| {
+                        for (text, width) in
+                            [("顺序", 42.), ("按键", 132.), ("最短间隔（秒）", 134.)]
+                        {
+                            ui.add_sized(
+                                [width, 18.],
+                                egui::Label::new(
+                                    egui::RichText::new(text).size(12.).color(TEXT_SECONDARY),
+                                ),
+                            );
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("combo-keys", tag))
+                        .max_height((ctx.screen_rect().height() - 233. - error_height).max(120.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = row_height;
+                            for (index, vk) in edit
+                                .keys
+                                .iter()
+                                .copied()
+                                .chain(Some(edit.trigger))
+                                .enumerate()
+                            {
+                                render_row(ui, index, vk);
+                            }
+                        });
+                }
+                if let Some(index) = remove {
+                    self.key_capture.cancel_external(tag);
+                    edit.capture_index = None;
+                    edit.order.clear();
+                    edit.keys.remove(index);
+                } else if let Some((from, to)) = move_key {
+                    order::move_item(&mut edit.keys, from, to);
+                }
+                ui.separator();
                 if !edit.error.is_empty() {
                     ui.colored_label(STOP_RED, &edit.error);
                 }
-                if !edit.keys.is_empty() {
-                        ui.label(combo_sequence(&edit.keys, edit.trigger));
-                        egui::Grid::new("combo_min_intervals")
-                            .num_columns(2)
-                            .min_col_width(100.0)
-                            .show(ui, |ui| {
-                                ui.label("按键");
-                                ui.label("最短间隔（秒）").on_hover_text(
-                                    "距离上次按下不足此间隔时，本轮组合跳过该键。其他成员和独立行照常发送。0 表示不限。",
-                                );
-                                ui.end_row();
-                                for vk in edit.keys.iter().copied().chain(Some(edit.trigger)) {
-                                    ui.label(combo_key_token(vk));
-                                    ui.push_id(vk, |ui| {
-                                        let interval = edit.min_intervals_ms.entry(vk).or_default();
-                                        crate::gui::normal_numeric_cursor(ui.add(
-                                            egui::DragValue::from_get_set(|seconds| {
-                                                if let Some(seconds) = seconds {
-                                                    *interval = (seconds * 1000.0).round() as u32;
-                                                }
-                                                f64::from(*interval) / 1000.0
-                                            })
-                                            .range(0.0..=f64::from(MAX_DELAY_MS) / 1000.0)
-                                            .speed(0.1)
-                                            .custom_formatter(|seconds, _| {
-                                                format!("{seconds:.3}")
-                                                    .trim_end_matches('0')
-                                                    .trim_end_matches('.')
-                                                    .to_owned()
-                                            }),
-                                        ));
-                                    });
-                                    ui.end_row();
-                                }
-                            });
+                let summary = if edit.keys.is_empty() {
+                    format!("仅 {}", combo_key_token(edit.trigger))
                 } else {
-                        ui.label(format!("仅 {}", combo_key_token(edit.trigger)));
-                }
+                    combo_sequence(&edit.keys, edit.trigger)
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&summary)
+                            .strong()
+                            .color(ACCENT_BLUE_DARK),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(summary);
                 ui.horizontal(|ui| {
-                    save = ui.add_enabled(!self.key_capture.external_active(tag), subtle_button("保存组合")).clicked();
-                    if ui.add(subtle_button("清空")).clicked() {
-                        self.key_capture.cancel_external(tag);
-                        edit.capture_index = None;
-                        edit.keys.clear();
-                        edit.min_intervals_ms.clear();
-                    }
-                    cancel = ui.add(subtle_button("取消")).clicked();
+                    save = ui
+                        .add_enabled(!self.key_capture.external_active(tag), primary("保存组合"))
+                        .clicked();
+                    cancel = ui.button("取消").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !edit.keys.is_empty(),
+                                egui::Button::new(egui::RichText::new("清空").color(STOP_RED)),
+                            )
+                            .clicked()
+                        {
+                            self.key_capture.cancel_external(tag);
+                            edit.capture_index = None;
+                            edit.order.clear();
+                            edit.keys.clear();
+                            edit.min_intervals_ms.clear();
+                        }
+                    });
                 });
             });
         if save {
@@ -1692,7 +1869,10 @@ impl AutoKeyApp {
                 row.sanitize_combo();
                 crate::resident::settings_changed();
             }
-        } else if open && !cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        } else if open
+            && !cancel
+            && (cancel_position || !ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+        {
             self.combo_edit = Some(edit);
         } else {
             self.key_capture.cancel_external(tag);
@@ -1722,7 +1902,7 @@ impl AutoKeyApp {
                     4.0
                 });
                 egui::ScrollArea::horizontal().id_salt("automatic_table_horizontal").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_min_width(850.0);
+                    ui.set_min_width(500.0);
                     let (enabled_count, rapid_count) = {
                         let config = self.config.read();
                         (
@@ -1746,17 +1926,13 @@ impl AutoKeyApp {
                         ui.spacing_mut().button_padding.y = 1.0;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("按键调度")
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("{KEY_SLOT_COUNT} 个槽位"))
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
+                        let narrow = ui.available_width() < 720.;
+                        heading(ui, Icon::Keyboard, "按键调度");
+                        if !narrow {
+                            ui.label(egui::RichText::new(format!("{KEY_SLOT_COUNT} 个槽位"))
+                                .size(12.).color(TEXT_MUTED));
+                        }
+                        ui.separator();
                         let master = crate::resident::master_enabled();
                         let label = if master {
                             "连发与组合：开"
@@ -1775,11 +1951,11 @@ impl AutoKeyApp {
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                         );
-                        ui.label(
-                            egui::RichText::new(format!("{rapid_count} 个手动键"))
+                        if !narrow {
+                            ui.label(egui::RichText::new(format!("{rapid_count} 个手动键"))
                                 .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
+                                .color(TEXT_MUTED));
+                        }
                         status_chip(
                             ui,
                             &format!("自动 {enabled_count}"),
@@ -1826,17 +2002,23 @@ impl AutoKeyApp {
                     let mut edits = Vec::new();
                     let mut combo_edit = None;
                     let (widths, column_gap) = key_table_widths(ui.available_width());
+                    let narrow = ui.available_width() < 812.;
                     let headers = [
                         "#",
                         "按键",
                         "组合设置",
-                        "基础延迟(ms)",
-                        "随机范围(ms)",
+                        if narrow { "延迟(ms)" } else { "基础延迟(ms)" },
+                        if narrow { "随机(ms)" } else { "随机范围(ms)" },
                         "组合",
                         "连发",
                         "启用",
                         "状态",
                     ];
+                    // Quiet borders keep the entire row readable; hover/focus exposes editable cells.
+                    let inactive = &mut ui.visuals_mut().widgets.inactive;
+                    inactive.bg_stroke = egui::Stroke::new(1., BORDER);
+                    inactive.weak_bg_fill = CARD_BG;
+                    inactive.rounding = egui::Rounding::same(4.);
                     let capturing = self.key_capture.active_slot();
                     egui::Grid::new("key_table")
                         .with_row_color(move |row, _| {
@@ -1847,7 +2029,7 @@ impl AutoKeyApp {
                             } else if row % 2 == 0 {
                                 Some(PANEL_BG)
                             } else {
-                                None
+                                Some(CARD_BG)
                             }
                         })
                         .min_col_width(0.0)
@@ -1902,7 +2084,11 @@ impl AutoKeyApp {
                                 } else {
                                     combo_sequence(&key.combo_prefix, key.vk_code)
                                 };
-                                let combo_button = subtle_button(&combo_text).truncate();
+                                let combo_button = if key.combo_prefix.is_empty() {
+                                    egui::Button::new(egui::RichText::new(&combo_text).color(TEXT_MUTED)).frame(false)
+                                } else {
+                                    egui::Button::new(egui::RichText::new(&combo_text).color(IRIS))
+                                }.truncate();
                                 if ui
                                     .add_sized([widths[2], row_height], |ui: &mut egui::Ui| {
                                         ui.add_enabled(key.vk_code != 0, combo_button)
@@ -1920,6 +2106,7 @@ impl AutoKeyApp {
                                 {
                                     self.cancel_capture();
                                     combo_edit = Some(ComboEdit {
+                                        order: Default::default(),
                                         row: index,
                                         trigger: key.vk_code,
                                         min_intervals_ms: key.combo_min_interval_ms.clone(),
@@ -2065,8 +2252,17 @@ impl AutoKeyApp {
                     }
                     if self.page == Page::Navigation {
                         let message = self.navigation.status();
-                        ui.add(egui::Label::new(&message).truncate())
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&message)
+                                        .size(12.)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
                             .on_hover_text(message);
+                        });
                         return;
                     }
                     let active_profile = if self.page == Page::Workflow {
@@ -2108,7 +2304,8 @@ impl eframe::App for AutoKeyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let edit_gate = self.profiles.edit_gate.clone();
         let _edit = edit_gate.lock();
-        self.sync_background_profile();
+        self.navigation.sync_binding();
+        self.sync_background_profile(ctx);
         if !self.placement_checked {
             self.placement_checked = crate::window::check_own_window_placement();
         }
@@ -2225,8 +2422,8 @@ impl eframe::App for AutoKeyApp {
                 let hide = tray_ready && !self.exit_requested.load(Ordering::Acquire);
                 if !hide {
                     let _ = self.command_tx.send(AppCommand::Stop);
+                    self.navigation.shutdown();
                 }
-                self.navigation.stop();
                 self.close_save = Some((hide, self.profiles.flush()));
                 crate::logging::log_event(
                     "close_save",
@@ -2242,6 +2439,7 @@ impl eframe::App for AutoKeyApp {
         self.render_header(ctx);
         self.render_status_bar(ctx);
         if self.page != Page::Navigation || self.close_save.is_some() {
+            self.navigation.flush_settings();
             crate::navigation::suspend_paste();
         }
         if self.close_save.is_none() {
@@ -2281,6 +2479,23 @@ impl eframe::App for AutoKeyApp {
     }
 }
 
+fn window_title(profile: &str) -> String {
+    format!("AutoKey - {profile}")
+}
+
+fn main_viewport(prefs: &AppPreferences) -> egui::ViewportBuilder {
+    // eframe clamps the restored size to the monitor at window creation.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([prefs.window_width, prefs.window_height])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
+        .with_title(window_title(&prefs.selected_config))
+        .with_app_id(crate::APP_USER_MODEL_ID);
+    if prefs.window_x.is_finite() && prefs.window_y.is_finite() {
+        viewport = viewport.with_position([prefs.window_x, prefs.window_y]);
+    }
+    viewport
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_gui(
     output: Arc<crate::output_gate::OutputGate>,
@@ -2300,41 +2515,17 @@ pub fn run_gui(
     started_by_autostart: bool,
     profiles: ProfileHandle,
 ) -> Result<(), eframe::Error> {
-    let title = format!(
-        "{} - {}",
-        crate::obfstr!("调度器"),
-        preferences.read().selected_config
-    );
-    let (width, height, pos_x, pos_y) = {
-        let prefs = preferences.read();
-        (
-            prefs.window_width,
-            prefs.window_height,
-            prefs.window_x,
-            prefs.window_y,
-        )
-    };
-
     let icon = Arc::new(create_window_icon(IconStatus {
         running: false,
         repeat_enabled: crate::resident::master_enabled(),
     }));
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([width, height.min(700.0)])
-        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
-        .with_title(title)
-        .with_app_id(crate::APP_USER_MODEL_ID)
-        .with_icon(icon);
+    let mut viewport = main_viewport(&preferences.read()).with_icon(icon);
     // Explicit isolated smoke runs must never activate or expose a desktop window.
     if crate::background_smoke() {
         viewport = viewport.with_active(false).with_visible(false);
     }
 
-    // Restore window position if previously saved
-    if pos_x.is_finite() && pos_y.is_finite() {
-        viewport = viewport.with_position([pos_x, pos_y]);
-    }
     let key_capture = WindowKeyCapture::default();
     let window_messages = key_capture.clone();
     let options = eframe::NativeOptions {
@@ -2359,7 +2550,7 @@ pub fn run_gui(
     };
 
     eframe::run_native(
-        &crate::obfstr!("调度器"),
+        "AutoKey",
         options,
         Box::new(move |cc| {
             let window_handle = cc.window_handle()?;
@@ -2373,7 +2564,7 @@ pub fn run_gui(
             }
             crate::logging::log_event("renderer", "active=glow");
             setup_visuals(&cc.egui_ctx);
-            install_chinese_font_fallback(&cc.egui_ctx);
+            install_ui_fonts(&cc.egui_ctx);
             let app = AutoKeyApp::new(
                 output,
                 tasks,

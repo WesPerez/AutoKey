@@ -462,7 +462,7 @@ fn monitor_import_enforces_total_pixels_before_accepting_new_template() {
 fn ocr_file_loader_and_monitor_adapter_return_identical_scores_boxes_and_order() {
     use screen_watch_detector::{config::WatchConfig, detect::PreparedDetector};
     let directory = std::env::temp_dir().join(format!(
-        "autokey-detector-parity-{}-{}",
+        "AutoKeyDetectorParity{}-{}",
         std::process::id(),
         fastrand::u64(..)
     ));

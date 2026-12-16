@@ -29,9 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut res = winres::WindowsResource::new();
     res.set_icon(ico_path.to_string_lossy().as_ref());
-    res.set("FileDescription", "AutoKey-Rust Windows 按键调度器");
-    res.set("ProductName", "AutoKey-Rust");
-    res.set("OriginalFilename", "AutoKeyRust.exe");
+    res.set("FileDescription", "AutoKey Windows 按键调度器");
+    res.set("ProductName", "AutoKey");
+    res.set("OriginalFilename", "AutoKey.exe");
     res.compile()?;
 
     let git_hash = Command::new("git")

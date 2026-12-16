@@ -1,6 +1,7 @@
 use super::*;
 mod lab;
 pub(super) mod photos;
+mod recovery;
 mod series;
 mod workshop;
 impl Scene {
@@ -24,7 +25,11 @@ fn replay() {
     let sample = v.read(&original).unwrap();
     println!("original {sample:?} {:?}", sample.route());
     assert_eq!(sample.pair(), Some(((241, 60), (269, 111))));
-    assert!(sample.route().unwrap().iter().any(|m| m.drop));
+    assert!(sample
+        .route()
+        .unwrap()
+        .iter()
+        .any(|m| matches!(m.action, Action::Edge(_) | Action::JumpDown)));
     let second = image::open(std::env::var_os("NAV_SECOND").unwrap())
         .unwrap()
         .into_rgba8();
@@ -35,7 +40,12 @@ fn replay() {
     let (landing, path) = s.preview_path(&[]).unwrap();
     println!("projected {landing:?} {path:?}");
     assert_eq!(landing, Some((197, 84)));
-    assert_eq!(path.iter().filter(|m| m.drop).count(), 2);
+    assert_eq!(
+        path.iter()
+            .filter(|m| matches!(m.action, Action::Edge(_) | Action::JumpDown))
+            .count(),
+        2
+    );
     assert!(s.plan(&[]).is_none(), "airborne marker cannot start input");
     for orig in [&original, &second] {
         let before = v.read(orig).unwrap();
@@ -85,7 +95,7 @@ fn replay() {
         let (x, y) = s.player.unwrap();
         let (nx, ny) = next.player.unwrap();
         assert_eq!(
-            m.key,
+            m.action.key(),
             if x > nx {
                 37
             } else if x < nx {
@@ -121,6 +131,45 @@ fn replay() {
 use image::{Rgba, RgbaImage};
 use std::cell::RefCell;
 const BG: Rgba<u8> = Rgba([12, 39, 65, 255]);
+#[test]
+#[ignore = "two original compact client map crops"]
+fn compact_map_replay() {
+    for (name, goal) in [("SMALL_MAP", false), ("SMALL_GOAL", true)] {
+        let im = image::open(std::env::var_os(name).unwrap())
+            .unwrap()
+            .into_rgba8();
+        let mut screen = RgbaImage::from_pixel(800, 480, Rgba([37, 24, 31, 255]));
+        image::imageops::replace(&mut screen, &im, 0, 72);
+        let mut v = Vision::default();
+        let s = v
+            .read(&screen)
+            .unwrap_or_else(|| panic!("{name} {}", v.miss(&screen)));
+        println!(
+            "{name} frame={:?} player={:?} goal={:?} shelves={} route={:?}",
+            s.frame,
+            s.player,
+            s.goal,
+            s.terrain.shelves.len(),
+            s.route()
+        );
+        assert!(s.terrain.anchored && !s.ambiguous);
+        let player = s.player.unwrap();
+        assert!(s.terrain.on(player).is_some());
+        if goal {
+            assert!(near(player, (177, 54)) && near(s.goal.unwrap(), (121, 53)));
+            assert_eq!(s.route().unwrap()[0].action, Action::Walk(keys::LEFT));
+        } else {
+            assert!(near(player, (22, 91)) && s.goal.is_none() && s.route().is_none());
+        }
+        let [x, y, w, h] = s.frame;
+        let crop = image::imageops::crop_imm(&screen, x, y, w, h).to_image();
+        let again = v.read(&crop).expect("locked crop");
+        assert_eq!(again.frame, [0, 0, w, h]);
+        assert_eq!((again.player, again.goal), (s.player, s.goal));
+        assert!(again.terrain.consistent_with(&s.terrain));
+    }
+}
+
 fn mark(im: &mut RgbaImage, (x, y): Point, player: bool) {
     for i in -13i32..=13 {
         for j in -13i32..=13 {
@@ -141,7 +190,7 @@ fn frame(w: u32, h: u32) -> RgbaImage {
         }
     })
 }
-fn map(player: Point, goal: Option<Point>) -> RgbaImage {
+pub(super) fn map(player: Point, goal: Option<Point>) -> RgbaImage {
     let mut im = frame(220, 150);
     for y in [44, 124] {
         for x in 19..201 {
@@ -172,11 +221,11 @@ fn rank_by_total_cost_and_failures() {
     let mut s = sample();
     assert_eq!(s.terrain.ropes.len(), 2);
     let first = s.route().unwrap()[0];
-    assert_eq!(first.key, keys::UP);
+    assert_eq!(first.action.key(), keys::UP);
     assert_eq!(first.to, (60, 32));
     let alternative = s.plan(&[first]).unwrap();
     assert_eq!(alternative[0].to, (116, 112));
-    assert_eq!(alternative[1].key, keys::UP);
+    assert_eq!(alternative[1].action.key(), keys::UP);
     s.terrain.ropes[0].score = 38;
     assert_eq!(s.route().unwrap(), alternative);
     s.terrain.ropes.truncate(1);
@@ -220,10 +269,13 @@ fn split_platform_must_drop_to_first_support_then_climb() {
         score: 90,
     }];
     let path = s.route().unwrap();
-    let drop = path.iter().find(|m| m.drop).unwrap();
+    let drop = path
+        .iter()
+        .find(|m| matches!(m.action, Action::Edge(_) | Action::JumpDown))
+        .unwrap();
     assert_eq!(drop.to, (88, 72));
     assert_eq!(
-        path.iter().find(|m| m.key == keys::UP).unwrap().to,
+        path.iter().find(|m| m.action.key() == keys::UP).unwrap().to,
         (144, 32)
     );
     assert!(s.plan(&[*drop]).is_none());
@@ -282,6 +334,8 @@ struct Sim {
     climbs: Vec<(i32, Duration)>,
     on_top: bool,
     disappear: bool,
+    lose_crop: bool,
+    busy_once: bool,
     hide_goal_on_frame: Option<u32>,
     cancel: Option<Arc<AtomicBool>>,
     collection: Option<series::Prompt>,
@@ -306,6 +360,10 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
         if let Some(stage) = s.workshop.as_mut() {
             return stage.observe(key, up);
         }
+        if std::mem::take(&mut s.busy_once) {
+            assert!(!up && s.held.is_empty());
+            return Err(keys::InputBusy(key).into());
+        }
         assert!(s.frames >= 5, "issued input before goal confirmation");
         s.events.push((key, up));
         if let Some(slow) = &mut s.slow {
@@ -324,7 +382,10 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
         }
         if let Some(prompt) = s.collection.as_mut() {
             if prompt.started || key == prompt.collect {
-                assert!(s.on_top && s.x == 88, "collect before arrival");
+                assert!(
+                    s.on_top && s.x == if prompt.second_round() { 130 } else { 88 },
+                    "collect before arrival"
+                );
                 assert!(
                     prompt.gate.automatic_paused(),
                     "sent without output ownership"
@@ -348,7 +409,18 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
         } else {
             assert!(!s.held.contains(&key));
             match key {
-                k if k == jump => (),
+                82 => {
+                    s.on_top = true;
+                }
+                keys::DOWN => (),
+                k if k == jump => {
+                    if s.held.contains(&keys::DOWN) {
+                        s.on_top = false;
+                        if let Some(cancel) = &s.cancel {
+                            cancel.store(true, Ordering::Release);
+                        }
+                    }
+                }
                 keys::UP => {
                     assert!(s.held.contains(&jump));
                     s.climbing = Some(Instant::now());
@@ -392,6 +464,9 @@ pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
                 s.x += 14;
             }
         }
+        if let Some(prompt) = &mut s.collection {
+            prompt.advance_round(s.events.len(), &mut s.x);
+        }
         let mut y = 112;
         if let Some(start) = s.climbing {
             assert!(s.held.contains(&keys::UP));
@@ -414,10 +489,27 @@ pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
         let goal = (s.frames > 1
             && s.hide_goal_on_frame != Some(s.frames)
             && !(s.disappear && s.climbing.is_some()))
-        .then_some((88, 32));
+        .then_some((
+            if s.collection
+                .as_ref()
+                .is_some_and(series::Prompt::second_round)
+            {
+                130
+            } else {
+                88
+            },
+            32,
+        ));
         let im = map((s.x, y), goal);
         if let Some(r) = region {
             assert_eq!(r, [0, 0, 220, 150]);
+            if s.lose_crop {
+                return Ok(RgbaImage::from_pixel(
+                    220,
+                    150,
+                    image::Rgba([20, 30, 40, 255]),
+                ));
+            }
         }
         Ok(im)
     })
@@ -435,14 +527,16 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             *s = Sim {
                 x: 60,
                 disappear: scenario == 1,
+                lose_crop: scenario == 0,
                 cancel: (scenario == 2).then_some(cancel.clone()),
                 ..Default::default()
             }
         });
+        let (commands, _rx) = std::sync::mpsc::channel();
         let mut worker = Worker {
             tasks: Tasks {
                 book: Default::default(),
-                commands: std::sync::mpsc::channel().0,
+                commands,
             },
             run_id: keys::owner(),
             frames: 0,
@@ -458,14 +552,19 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             binding: binding.clone(),
             cancel,
             epoch: 0,
-            escape: crate::hook::escape_epoch(),
+            escape: None,
             state: Default::default(),
             vision: Default::default(),
             roi: None,
+            wide_capture: false,
             last_preview: None,
-            step_px: None,
             target: None,
         };
+        // A stale Esc event cannot end idle monitoring. Once armed, it must stop immediately.
+        assert!(worker.check(false).is_ok());
+        worker.escape = Some(crate::hook::escape_epoch().wrapping_sub(1));
+        assert!(worker.check(false).unwrap_err().to_string().contains("Esc"));
+        worker.escape = None;
         let result = worker.run(false);
         println!(
             "scenario={scenario} result={result:?} frames={}",
@@ -480,6 +579,7 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
                 &[(67, false), (38, false), (67, true), (38, true)]
             );
             if scenario == 0 {
+                assert!(worker.wide_capture);
                 assert!(result.unwrap().contains("已到达"));
                 assert_eq!(s.x, 88);
                 assert!(s.on_top);
@@ -495,11 +595,58 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             }
         });
     }
+    {
+        SIM.with_borrow_mut(|s| {
+            *s = Sim {
+                x: 88,
+                ..Default::default()
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (commands, _rx) = std::sync::mpsc::channel();
+        let mut worker = Worker {
+            tasks: Tasks {
+                book: Default::default(),
+                commands,
+            },
+            run_id: keys::owner(),
+            frames: 0,
+            options: Options {
+                idle: 100,
+                moving: 25,
+                tap: 20,
+                timeout: 850,
+                ..Default::default()
+            },
+            gate: Default::default(),
+            snap: binding.snapshot().unwrap(),
+            binding: binding.clone(),
+            cancel,
+            epoch: 0,
+            escape: None,
+            state: Default::default(),
+            vision: Default::default(),
+            roi: None,
+            wide_capture: false,
+            last_preview: None,
+            target: None,
+        };
+
+        worker.options.rope = Some(82);
+        worker.options.jump = None;
+        assert!(worker.run(false).unwrap().contains("已到达"));
+        SIM.with_borrow(|s| {
+            assert_eq!(s.events, vec![(82, false), (82, true)]);
+            assert!(s.held.is_empty());
+        });
+        assert!(!keys::unreleased());
+    }
     for (ignore, late, expected_ms) in [
         (0, true, &[55, 55][..]),
         (1, false, &[55, 83, 83]),
         (2, true, &[55, 83, 120, 120]),
-        (usize::MAX, false, &[55, 83, 120]),
+        (3, false, &[55, 83, 120, 55, 55]),
+        (usize::MAX, false, &[55, 83, 120, 55, 83, 120]),
     ] {
         SIM.with_borrow_mut(|s| {
             *s = Sim {
@@ -513,10 +660,11 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
                 ..Default::default()
             };
         });
+        let (commands, _rx) = std::sync::mpsc::channel();
         let mut worker = Worker {
             tasks: Tasks {
                 book: Default::default(),
-                commands: std::sync::mpsc::channel().0,
+                commands,
             },
             run_id: keys::owner(),
             frames: 0,
@@ -530,12 +678,12 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             binding: binding.clone(),
             cancel: Default::default(),
             epoch: 0,
-            escape: crate::hook::escape_epoch(),
+            escape: None,
             state: Default::default(),
             vision: Default::default(),
             roi: None,
+            wide_capture: false,
             last_preview: None,
-            step_px: None,
             target: None,
         };
         let result = worker.run(false);
@@ -559,6 +707,68 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
                 assert_eq!(s.x, 88);
             }
         });
+    }
+    // Verify the actual output sequence and the cancellation path during
+    // overlap with a remapped jump key. No desktop events are emitted.
+    for (interrupt, unexpected) in [(false, false), (true, false), (false, true)] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        SIM.with_borrow_mut(|s| {
+            *s = Sim {
+                x: 60,
+                on_top: true,
+                frames: 5,
+                jump: Some(88),
+                cancel: interrupt.then_some(cancel.clone()),
+                ..Default::default()
+            }
+        });
+        let (commands, _rx) = std::sync::mpsc::channel();
+        let mut worker = Worker {
+            tasks: Tasks {
+                book: Default::default(),
+                commands,
+            },
+            run_id: keys::owner(),
+            frames: 0,
+            options: Options {
+                jump: Some(88),
+                ..Default::default()
+            },
+            gate: Default::default(),
+            snap: binding.snapshot().unwrap(),
+            binding: binding.clone(),
+            cancel,
+            epoch: 0,
+            escape: None,
+            state: Default::default(),
+            vision: Default::default(),
+            roi: None,
+            wide_capture: false,
+            last_preview: None,
+            target: None,
+        };
+        let mut scene = sample();
+        scene.player = Some((60, 32));
+        let result = worker.act(
+            Move {
+                action: Action::JumpDown,
+                to: if unexpected { (60, 72) } else { (60, 112) },
+            },
+            (60, 32),
+            (88, 32),
+            &scene,
+            0,
+        );
+        if interrupt {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap(), !unexpected);
+        }
+        SIM.with_borrow(|s| {
+            assert_eq!(s.events, [(40, false), (88, false), (88, true), (40, true)]);
+            assert!(s.held.is_empty());
+        });
+        assert!(!keys::unreleased());
     }
     series::exercise();
     crate::logging::flush_navigation();
@@ -655,6 +865,30 @@ fn blocked_or_overlapping_goal_cannot_trigger_false_arrival() {
     let old = changed.terrain.clone();
     changed.terrain.shelves[0].l += 20;
     assert!(!old.consistent_with(&changed.terrain));
+}
+
+#[test]
+fn slow_final_approach_survives_logged_occlusion_but_still_expires() {
+    let mut scene = sample();
+    scene.frame = [11, 102, 277, 117];
+    scene.terrain.anchored = true;
+    scene.goal = Some((213, 72));
+    let mut tracker = tracking::Target::begin(&scene, (213, 72), (205, 52)).unwrap();
+    let now = Instant::now();
+    for (ms, x) in [
+        (0, 205),
+        (780, 208),
+        (1090, 209),
+        (1340, 211),
+        (1500, 211),
+        (2401, 211),
+    ] {
+        scene.player = Some((x, 73));
+        scene.goal = None;
+        scene.tracked = false;
+        tracker.observe(&mut scene, now + Duration::from_millis(ms));
+        assert_eq!(scene.tracked, ms <= 1500);
+    }
 }
 
 #[test]
@@ -821,4 +1055,213 @@ fn player_and_adjacent_diamond_may_jointly_cover_an_old_ledge_only() {
         v.forget_terrain();
         assert_eq!(v.read(&crossing).unwrap().terrain.shelves.len(), 3);
     }
+}
+
+#[test]
+#[ignore = "local NAV_COMPACT_RUINS screenshot"]
+fn compact_ruins_windows_search_and_lock() {
+    let im = image::open(std::env::var_os("NAV_COMPACT_RUINS").unwrap())
+        .unwrap()
+        .into_rgba8();
+    for percent in [100, 125, 150, 200] {
+        let scale = |v: u32| (v * percent + 50) / 100;
+        let map = image::imageops::resize(
+            &im,
+            scale(im.width()),
+            scale(im.height()),
+            image::imageops::FilterType::Triangle,
+        );
+        let mut screen = RgbaImage::from_pixel(800, 480, Rgba([37, 24, 31, 255]));
+        image::imageops::replace(&mut screen, &map, 0, 72);
+        let mut v = Vision::default();
+        let s = v.read(&screen).unwrap();
+        let [x, y, w, h] = s.frame;
+        let (p, g) = s.pair().unwrap();
+        let route = s.route().expect("reachable upper platform");
+        assert!(
+            matches!(
+                route.as_slice(),
+                [
+                    Move {
+                        action: Action::Walk(keys::RIGHT),
+                        ..
+                    },
+                    Move {
+                        action: Action::Climb,
+                        ..
+                    },
+                    Move {
+                        action: Action::Walk(keys::RIGHT),
+                        ..
+                    },
+                ]
+            ),
+            "{percent}% {route:?}"
+        );
+        for ((px, py), cx, cy) in [(p, 91, 120), (g, 148, 102)] {
+            assert!((x + px as u32).abs_diff(scale(cx)) <= 2);
+            assert!((y + py as u32).abs_diff(72 + scale(cy)) <= 2);
+        }
+        let crop = image::imageops::crop_imm(&screen, x, y, w, h).to_image();
+        assert_eq!(v.read(&crop).unwrap().pair(), s.pair());
+    }
+}
+
+#[test]
+#[ignore = "local NAV_IMAGE screenshot"]
+fn map_crop_replay() {
+    let original = image::open(std::env::var_os("NAV_IMAGE").unwrap())
+        .unwrap()
+        .into_rgba8();
+    for im in [
+        original.clone(),
+        image::imageops::resize(&original, 298, 145, image::imageops::FilterType::Triangle),
+    ] {
+        let mut v = Vision::default();
+        let s = v.read(&im).unwrap();
+        let [x, y, w, h] = s.frame;
+        println!("frame={:?} dots={:?}", s.frame, s.pair());
+        assert!(s.pair().is_some());
+        let crop = image::imageops::crop_imm(&im, x, y, w, h).to_image();
+        for _ in 0..5 {
+            let next = v.read(&crop).unwrap();
+            assert_eq!(next.pair(), s.pair());
+        }
+    }
+}
+
+#[test]
+#[ignore = "local ruins NAV_IMAGE"]
+fn ruins_route() {
+    let original = image::open(std::env::var_os("NAV_IMAGE").unwrap())
+        .unwrap()
+        .into_rgba8();
+    for im in [
+        original.clone(),
+        image::imageops::resize(&original, 294, 215, image::imageops::FilterType::Triangle),
+    ] {
+        let mut v = Vision::default();
+        let scene = v.read(&im).unwrap();
+        println!("{:?} {:?}", scene, scene.route());
+        assert!(scene
+            .route()
+            .is_some_and(|r| r.first().is_some_and(|m| m.action.key() == keys::RIGHT)
+                && r.iter().any(|m| m.action.key() == keys::UP)));
+        let [x, y, w, h] = scene.frame;
+        let crop = image::imageops::crop_imm(&im, x, y, w, h).to_image();
+        assert!(v.read(&crop).unwrap().route().is_some());
+    }
+}
+
+#[test]
+#[ignore = "local NAV_SET screenshots"]
+fn ruins_batch() {
+    for (i, file) in std::env::var("NAV_SET").unwrap().split(';').enumerate() {
+        let im = image::open(file).unwrap().into_rgba8();
+        let mut images = vec![im.clone()];
+        if im.width() >= 400 {
+            images.push(image::imageops::resize(
+                &im,
+                im.width() * 2 / 3,
+                im.height() * 2 / 3,
+                image::imageops::FilterType::Triangle,
+            ));
+        }
+        for image in images {
+            let mut v = Vision::default();
+            let s = v
+                .read(&image)
+                .or_else(|| v.clipped_sample(&image))
+                .unwrap_or_else(|| panic!("sample {i} {}", v.miss(&image)));
+            assert!(s.terrain.anchored, "sample {i}");
+            assert_eq!(s.terrain.shelves.len(), 10);
+            assert!(s.terrain.ropes.len() >= 6);
+            assert!(
+                s.player.and_then(|p| s.terrain.on(p)).is_some(),
+                "sample {i}"
+            );
+            if matches!(i, 0 | 1 | 6) {
+                assert!(s.route().is_some(), "sample {i}");
+                assert!(s.plan_with_jump(&[], true, Some(82)).is_some());
+            } else {
+                assert!(
+                    s.goal.is_none() && s.route().is_none(),
+                    "red marker counted as goal"
+                );
+            }
+            println!(
+                "sample {i} frame={:?} player={:?} goal={:?} ropes={}",
+                s.frame,
+                s.player,
+                s.goal,
+                s.terrain.ropes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn rope_skill_goes_only_to_top_and_never_retries_failed_lift() {
+    let mut scene = sample();
+    scene.terrain.shelves = (0..4)
+        .map(|n| plan::Shelf {
+            l: 20,
+            r: 190,
+            y: 30 + n * 26,
+        })
+        .collect();
+    scene.terrain.ropes.clear();
+    scene.goal = Some((97, 30));
+    for level in 1..=3 {
+        scene.player = Some((97, 30 + 26 * level));
+        assert!(scene.plan_with_jump(&[], true, None).is_none());
+        let moves = scene.plan_with_jump(&[], false, Some(82)).unwrap();
+        assert_eq!(
+            moves,
+            vec![Move {
+                action: Action::Lift(82),
+                to: (97, 30),
+            }]
+        );
+        assert!(scene.plan_with_jump(&moves, false, Some(82)).is_none());
+    }
+    scene.goal = Some((97, 56));
+    assert!(scene.plan_with_jump(&[], false, Some(82)).is_none());
+    scene.player = Some((90, 30));
+    scene.goal = Some((150, 30));
+    let moves = scene.plan_with_jump(&[], true, Some(82)).unwrap();
+    assert!(moves.iter().all(|m| m.action.key() == keys::RIGHT));
+    scene.player = Some((165, 108));
+    scene.terrain.shelves[0].r = 120;
+    scene.goal = Some((100, 30));
+    let moves = scene.plan_with_jump(&[], false, Some(82)).unwrap();
+    assert_eq!(moves[0].action.key(), keys::LEFT);
+    assert_eq!(moves[1].action.key(), 82);
+    assert_eq!(moves[0].to.0, moves[1].to.0);
+}
+
+#[test]
+fn probe_needs_stable_position_space_and_has_a_fixed_budget() {
+    let mut s = sample();
+    s.terrain.anchored = true;
+    s.terrain.ropes.clear();
+    let (p, q) = s.pair().unwrap();
+    assert!(s.route().is_none());
+    let mut probe = Probe::default();
+    for _ in 0..3 {
+        assert_eq!(probe.observe(&s, p, q), ProbeAction::Review);
+        let ProbeAction::Move(m) = probe.observe(&s, p, q) else {
+            panic!()
+        };
+        assert_eq!(m.action.key(), keys::RIGHT);
+        probe.start(p, m);
+    }
+    assert_eq!(probe.observe(&s, p, q), ProbeAction::Wait);
+    s.terrain.anchored = false;
+    assert_eq!(Probe::default().observe(&s, p, q), ProbeAction::Wait);
+    s.terrain.anchored = true;
+    let i = s.terrain.on(p).unwrap();
+    s.terrain.shelves[i].l = p.0 - 4;
+    s.terrain.shelves[i].r = p.0 + 4;
+    assert_eq!(Probe::default().observe(&s, p, q), ProbeAction::Wait);
 }

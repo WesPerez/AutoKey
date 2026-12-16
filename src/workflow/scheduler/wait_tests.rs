@@ -55,7 +55,7 @@ fn navigation_follow_wait_resumes_once_and_cancellation_discards_parked_output()
         let output = Arc::new(OutputGate::default());
         let task = Task {
             steps: vec![tap(65), wait_step(250), tap(66)],
-            repeat_count: 0,
+            repeat_count: 1,
             ..Default::default()
         };
         let id = task.id;
@@ -123,6 +123,9 @@ fn navigation_follow_wait_resumes_once_and_cancellation_discards_parked_output()
         let view = RUNTIME.write().remove(&id).unwrap();
         assert!(!view.active && view.next_due.is_none());
         assert_eq!(view.total_runs, Some(1));
+        assert!(
+            matches!((view.source, command), (Source::Navigation(run), AppCommand::RunNavigationTask(_, expected)) if run == expected)
+        );
         assert_eq!(view.finished_rounds(), u64::from(success));
         assert_eq!(
             captures,
@@ -133,6 +136,199 @@ fn navigation_follow_wait_resumes_once_and_cancellation_discards_parked_output()
             }
         );
         assert_keys(&root, if success { b"AB" } else { b"A" });
+    }
+}
+
+#[test]
+fn handoff_only_considers_the_first_enabled_keyboard_step() {
+    let mut disabled = tap(65);
+    disabled.enabled = false;
+    let mut workflow = Workflow {
+        steps: vec![disabled, wait_step(100), tap(66)],
+    };
+    assert_eq!(keyboard_handoff(&workflow), None);
+    workflow.steps[1].action = Action::Keys {
+        value: "A".into(),
+        text: true,
+        interval_ms: 0,
+    };
+    assert_eq!(keyboard_handoff(&workflow), None);
+    workflow.steps[1].enabled = false;
+    assert_eq!(
+        keyboard_handoff(&workflow),
+        Some(Duration::from_millis(500))
+    );
+}
+
+#[test]
+fn navigation_first_hold_waits_for_transition_and_keeps_the_configured_duration() {
+    let _guard = TEST_LOCK.lock();
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let gate = Arc::new(OutputGate::default());
+    let mut step = tap(65);
+    step.action = Action::KeySequence {
+        keys: vec![65],
+        mode: KeyMode::Hold,
+        interval_ms: 10,
+        hold_ms: 200,
+    };
+    let task = Task {
+        steps: vec![step],
+        ..Default::default()
+    };
+    let id = task.id;
+    let before = Instant::now();
+    let (command, reply) =
+        crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &gate);
+    let (_tx, rx) = mpsc::channel();
+    assert!(!run_with_executor(
+        command,
+        &rx,
+        &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
+        &Default::default(),
+        &Default::default(),
+        &binding,
+        &gate,
+        &Default::default(),
+        |flow, round, commands, binding, snapshot, output, status, current| {
+            assert!(before.elapsed() >= Duration::from_millis(500));
+            let start = Instant::now();
+            let result = execute_slice(
+                flow,
+                round,
+                commands,
+                binding,
+                snapshot,
+                output,
+                status,
+                current,
+                |_, _| unreachable!(),
+            );
+            assert!(start.elapsed() >= Duration::from_millis(200));
+            result
+        }
+    ));
+    reply.try_recv().unwrap().unwrap();
+    assert_keys(&root, b"A");
+    RUNTIME.write().remove(&id);
+}
+
+#[test]
+fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let _guard = TEST_LOCK.lock();
+    for case in [
+        "late_hit",
+        "timeout_during_capture",
+        "timeout",
+        "cancel",
+        "standalone",
+        "single_frame",
+    ] {
+        let root = HiddenWindow::create(HWND::default());
+        let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+        let output = Arc::new(OutputGate::default());
+        let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
+        let mut frame = RgbaImage::from_pixel(size.0, size.1, image::Rgba([60, 60, 60, 255]));
+        let task = Task {
+            steps: vec![
+                tap(65),
+                Step::new(Action::ImageClick {
+                    click: ClickOptions::background_test(),
+                    templates: vec![Picture::from_image("target".into(), &target()).unwrap()],
+                    threshold: 980,
+                    timeout_ms: if case == "single_frame" { 0 } else { 180 },
+                    poll_ms: 250,
+                    region: None,
+                }),
+                tap(66),
+            ],
+            ..Default::default()
+        };
+        let id = task.id;
+        let (command, reply) = if case == "standalone" {
+            (AppCommand::RunTaskOnce(id), None)
+        } else {
+            let (c, r) =
+                crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &output);
+            (c, Some(r))
+        };
+        let (_tx, rx) = mpsc::channel();
+        let mut captures = 0;
+        platform::accessibility::with_busy_provider(|| {
+            assert!(!run_with_executor(
+                command,
+                &rx,
+                &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
+                &Arc::new(RwLock::new(AppPreferences::default())),
+                &Arc::new(Mutex::new(())),
+                &binding,
+                &output,
+                &RwLock::new(String::new()),
+                |workflow, round, commands, binding, snapshot, gate, status, current| {
+                    execute_slice(
+                        workflow,
+                        round,
+                        commands,
+                        binding,
+                        snapshot,
+                        gate,
+                        status,
+                        current,
+                        |_, check| {
+                            check()?;
+                            captures += 1;
+                            if case == "timeout_during_capture" && captures == 1 {
+                                std::thread::sleep(Duration::from_millis(200));
+                                check()?;
+                                panic!("overdue capture must not count as a match");
+                            }
+                            if captures == 2 {
+                                if case == "cancel" {
+                                    gate.cancel_navigation();
+                                }
+                                if case != "timeout" {
+                                    image::imageops::replace(&mut frame, &target(), 10, 10);
+                                }
+                            }
+                            assert!(captures <= 2);
+                            Ok(frame.clone())
+                        },
+                    )
+                }
+            ));
+        });
+        let hit = matches!(case, "late_hit" | "timeout_during_capture");
+        if let Some(rx) = reply {
+            let result = rx.recv().unwrap();
+            assert_eq!(result.is_ok(), hit, "{case} {result:?}");
+        }
+        assert_eq!(
+            captures,
+            if matches!(case, "standalone" | "single_frame") {
+                1
+            } else {
+                2
+            },
+            "{case}"
+        );
+        assert_keys(&root, if hit { b"AB" } else { b"A" });
+        let mut messages = Vec::new();
+        let mut msg = MSG::default();
+        while unsafe {
+            PeekMessageW(&mut msg, root.0, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE).as_bool()
+        } {
+            messages.push(msg.message);
+        }
+        if hit {
+            assert_eq!(messages, [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        } else {
+            assert!(messages.is_empty(), "{case}");
+        }
+        let view = RUNTIME.write().remove(&id).unwrap();
+        assert_eq!(view.skipped, u64::from(!hit && case != "cancel"), "{case}");
+        assert!(!output.automatic_paused());
     }
 }
 
@@ -221,7 +417,7 @@ fn mid_round_wait_yields_to_siblings_and_resumes_after_identical_misses() {
     assert_keys(&root, b"ACB");
 }
 
-fn persistent_image(interval_ms: u32, repeat_count: u32) {
+fn persistent_image(interval_ms: u32, repeat_count: u32, navigation: bool) {
     let _guard = TEST_LOCK.lock();
     let root = HiddenWindow::create(HWND::default());
     let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
@@ -238,16 +434,30 @@ fn persistent_image(interval_ms: u32, repeat_count: u32) {
     let mut captures = 0;
     let mut ended: Option<Instant> = None;
     let status = RwLock::new(String::new());
+    let gate = Arc::new(OutputGate::default());
+    let (initial, reply) = if navigation {
+        let (cmd, result) =
+            crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &gate);
+        (cmd, Some(result))
+    } else {
+        (AppCommand::StartTask(id), None)
+    };
     assert!(!run_with_executor(
-        AppCommand::StartTask(id),
+        initial,
         &rx,
         &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
         &Arc::new(RwLock::new(AppPreferences::default())),
         &Arc::new(Mutex::new(())),
         &binding,
-        &Arc::new(OutputGate::default()),
+        &gate,
         &status,
         |workflow, round, commands, binding, snapshot, output, status, current| {
+            if let Some(reply) = &reply {
+                assert_eq!(round.follow.is_some(), captures == 0);
+                if captures == 1 {
+                    reply.try_recv().unwrap().unwrap();
+                }
+            }
             let outcome = execute_slice(
                 workflow,
                 round,
@@ -283,6 +493,8 @@ fn persistent_image(interval_ms: u32, repeat_count: u32) {
     ));
     let v = RUNTIME.write().remove(&id).unwrap();
     assert_eq!((captures, v.runs, v.skipped), (2, 2, 0));
+    assert_eq!(v.total_runs, (repeat_count != 0).then_some(repeat_count));
+    assert_eq!(matches!(v.source, Source::Navigation(_)), navigation);
     assert!(!v.active && v.next_due.is_none());
     if repeat_count == 0 {
         assert!(status.read().contains("已停止"));
@@ -292,13 +504,23 @@ fn persistent_image(interval_ms: u32, repeat_count: u32) {
 
 #[test]
 fn same_image_can_trigger_each_round_after_final_action() {
-    persistent_image(100, 2);
-    persistent_image(100, 0);
+    persistent_image(100, 2, false);
+    persistent_image(100, 0, false);
+}
+#[test]
+fn navigation_uses_configured_repeats_and_releases_after_first_round() {
+    persistent_image(100, 2, true);
+    persistent_image(100, 0, true);
+}
+#[test]
+#[ignore = "replay the logged two-minute navigation follow-up"]
+fn navigation_two_minute_schedule() {
+    persistent_image(120_000, 2, true);
 }
 #[test]
 #[ignore = "real ten-second round interval"]
 fn persistent_image_ten_second_cooldown() {
-    persistent_image(10_000, 0);
+    persistent_image(10_000, 0, false);
 }
 
 #[test]
@@ -541,4 +763,60 @@ fn consecutive_waits_advance_once_and_preflight_invalid_late_images_before_keys(
         .unwrap_err()
         .contains("第 4 步"));
     assert_keys(&root, b"");
+}
+
+#[test]
+fn startup_rechecks_first_wait_and_only_runs_saved_enabled_tasks() {
+    let _guard = TEST_LOCK.lock();
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let make = || Task {
+        start_with_app: true,
+        steps: vec![wait_step(250), tap(65)],
+        ..Default::default()
+    };
+    let mut tasks: Vec<_> = (0..6).map(|_| make()).collect();
+    let ids = tasks[..5].iter().map(|t| t.id).collect();
+    tasks[1].enabled = false;
+    tasks[2].steps.swap(0, 1);
+    tasks[3].steps[0].enabled = false;
+    tasks[4].start_with_app = false;
+    let id = tasks[0].id;
+    let (_tx, rx) = mpsc::channel();
+    let mut captures = 0;
+    assert!(!run_with_executor(
+        Launch::Startup(ids),
+        &rx,
+        &Arc::new(RwLock::new(TaskBook { tasks })),
+        &Arc::new(RwLock::new(AppPreferences::default())),
+        &Arc::new(Mutex::new(())),
+        &binding,
+        &Arc::new(OutputGate::default()),
+        &RwLock::new(String::new()),
+        |workflow, round, commands, binding, snapshot, output, status, current| {
+            assert_eq!(id, current);
+            execute_slice(
+                workflow,
+                round,
+                commands,
+                binding,
+                snapshot,
+                output,
+                status,
+                current,
+                |_, check| {
+                    check()?;
+                    captures += 1;
+                    if captures == 1 {
+                        Ok(blank())
+                    } else {
+                        Ok(target())
+                    }
+                },
+            )
+        }
+    ));
+    assert_eq!(captures, 2);
+    assert_keys(&root, b"A");
+    assert_eq!(RUNTIME.write().remove(&id).unwrap().source, Source::Binding);
 }
