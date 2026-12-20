@@ -1,4 +1,4 @@
-use super::plan::Terrain;
+use super::plan::{Action, Move, Terrain};
 use image::RgbaImage;
 pub type Point = (i32, i32);
 pub type Rect = [u32; 4];
@@ -16,6 +16,21 @@ fn edge(p: [u8; 4]) -> bool {
     a > 0 && r >= 168 && g >= 177 && b >= 181 && r.abs_diff(b) < 46
 }
 
+// Skip empty spans in both marker and arrow masks. Each flood fill clears
+// bits, so inspect the current mask again before starting the next component.
+#[inline]
+pub(super) fn next_component(mask: &[u8], mut at: usize, bit: u8) -> Option<usize> {
+    let bits = u64::from_ne_bytes([bit; 8]);
+    while at + 8 <= mask.len() {
+        let word = u64::from_le_bytes(mask[at..at + 8].try_into().unwrap()) & bits;
+        if word != 0 {
+            return Some(at + word.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    (at..mask.len()).find(|&i| mask[i] & bit != 0)
+}
+
 #[derive(Default)]
 struct Markers {
     player: Option<Point>,
@@ -31,6 +46,59 @@ impl Markers {
         } else {
             self.goal = Some(point);
         }
+    }
+}
+
+// A player can cut one tip off a hollow diamond. The bounding box then
+// moves away from the player. Use the axis through the two opposite tips
+// only when a third tip and the remaining outline support that centre.
+fn diamond_center(pixels: &[usize], stride: usize, bounds: [usize; 4], center: Point) -> Point {
+    let [l, t, r, b] = bounds;
+    let horizontal = r - l > b - t;
+    let (start, end, axis, mid) = if horizontal {
+        (l, r, center.0, center.1)
+    } else {
+        (t, b, center.1, center.0)
+    };
+    let radius = (end - start) as i32 / 2;
+    let coords = |k: usize| {
+        let (x, y) = (k % stride, k / stride);
+        if horizontal {
+            (x, y as i32)
+        } else {
+            (y, x as i32)
+        }
+    };
+    // Both extremes exist by construction, as the bounds came from this component.
+    let mut low = i32::MAX;
+    let mut high = i32::MIN;
+    for &k in pixels {
+        let (a, c) = coords(k);
+        if a == start || a == end {
+            low = low.min(c);
+            high = high.max(c);
+        }
+    }
+    let cross = (low + high + 1) / 2;
+    if high - low > 2 || cross == mid {
+        return center;
+    }
+    let mut third = false;
+    for &k in pixels {
+        let (a, c) = coords(k);
+        let offset = (a as i32 - axis).abs();
+        let depth = (c - cross).abs();
+        if !(radius * 3 / 4..=radius + 1).contains(&(offset + depth)) {
+            return center;
+        }
+        third |= offset <= 1 && depth >= radius - 1;
+    }
+    if !third {
+        center
+    } else if horizontal {
+        (axis, cross)
+    } else {
+        (cross, axis)
     }
 }
 
@@ -180,6 +248,31 @@ impl Vision {
     pub fn forget_terrain(&mut self) {
         self.previous = None;
     }
+
+    // A full search after releasing a stalled key must not erase the
+    // strand the player just covered. Preserve only that connection. The
+    // next frame still needs the same registered ledges and marker overlap.
+    pub(super) fn review_transition(&mut self, step: Move, last: &Scene) {
+        let strand = last.pair().and_then(|(p, _)| {
+            let r = last.terrain.hanging_rope(p)?;
+            let end = match step.action {
+                Action::Climb | Action::Ascend => r.upper,
+                Action::Descend => r.lower,
+                _ => return None,
+            };
+            (!last.tracked && r.x.abs_diff(step.to.0) <= 1 && last.terrain.on(step.to) == Some(end))
+                .then_some(r)
+        });
+        self.retain_strand(strand);
+    }
+
+    pub(super) fn retain_strand(&mut self, strand: Option<super::plan::Rope>) {
+        if let (Some(r), Some((_, _, map))) = (strand, self.previous.as_mut()) {
+            map.ropes.retain(|&old| old == r);
+        } else {
+            self.forget_terrain();
+        }
+    }
     // A pasted crop may be missing the left margin. Require the three
     // remaining edges plus registered terrain. Never use this for live input.
     pub(super) fn clipped_sample(&mut self, im: &RgbaImage) -> Option<Scene> {
@@ -271,6 +364,11 @@ impl Vision {
                     // only while a marker overlaps its column and vertical span.
                     let radius = (w as i32 * 14 / 414).max(6);
                     for r in &old.ropes {
+                        if old.shelves[r.upper] != s.terrain.shelves[r.upper]
+                            || old.shelves[r.lower] != s.terrain.shelves[r.lower]
+                        {
+                            continue;
+                        }
                         if s.terrain.ropes.iter().any(|a| {
                             a.upper == r.upper && a.lower == r.lower && (a.x - r.x).abs() <= 3
                         }) {
@@ -296,7 +394,7 @@ impl Vision {
                 }
             }
         }
-        self.previous = Some((w, h, s.terrain.clone()));
+        self.previous = (!s.ambiguous).then(|| (w, h, s.terrain.clone()));
         Some(s)
     }
     fn read_region(
@@ -313,36 +411,40 @@ impl Vision {
         let stride = w as usize;
         let mut all = Markers::default();
         let mut workshop = Markers::default();
+        let mut small_goal = Markers::default();
         self.mask.resize((w * h) as usize, 0);
-        self.mask.fill(0);
-        for j in 0..h {
-            for i in 0..w {
-                let [r, g, b, a] = im[(x + i, y + j)].0;
-                if a == 0 {
-                    return None;
-                }
-                if i < 4 || j < 4 || i + 4 >= w || j + 4 >= h || r < 172 {
-                    continue;
-                }
-                let k = (j * w + i) as usize;
-                self.mask[k] = if g > 164 && b < 80 && r - b.min(r) > 110 {
-                    1
-                } else if b >= 193
-                    && g < 157
-                    && b.saturating_sub(g) > 75
-                    && r.saturating_sub(g) > 58
-                {
-                    2
-                } else {
-                    0
-                };
+        for (j, line) in self.mask.chunks_exact_mut(stride).enumerate() {
+            let offset = ((y as usize + j) * im.width() as usize + x as usize) * 4;
+            let row = &im.as_raw()[offset..offset + stride * 4];
+            // Even a masked border invalidates the frame. Test alpha separately
+            // so that the colour classification loop has no early exits.
+            if row.chunks_exact(4).any(|pixel| pixel[3] == 0) {
+                return None;
             }
-        }
-        for first in 0..self.mask.len() {
-            let kind = self.mask[first];
-            if kind == 0 {
+            if j < 4 || j + 4 >= h as usize {
+                line.fill(0);
                 continue;
             }
+            line[..4].fill(0);
+            line[stride - 4..].fill(0);
+            for (out, pixel) in line[4..stride - 4]
+                .iter_mut()
+                .zip(row[16..].chunks_exact(4))
+            {
+                let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+                let yellow = (r >= 172) & (g > 164) & (b < 80) & (r.saturating_sub(b) > 110);
+                let purple = (r >= 172)
+                    & (b >= 193)
+                    & (g < 157)
+                    & (b.saturating_sub(g) > 75)
+                    & (r.saturating_sub(g) > 58);
+                *out = u8::from(yellow) | (u8::from(purple) << 1);
+            }
+        }
+        let mut at = 0;
+        while let Some(first) = next_component(&self.mask, at, 3) {
+            at = first + 1;
+            let kind = self.mask[first];
             let mut l = stride;
             let mut r = 0;
             let mut t = h as usize;
@@ -369,7 +471,14 @@ impl Vision {
                 }
             }
             let (dx, dy) = (r - l + 1, b - t + 1);
-            if idx < 22 || dx.min(dy) < 6 || dx.max(dy) > 42 || dx.max(dy) * 10 > 17 * dx.min(dy) {
+            // Resampling a small diamond can leave just 20-21 colour pixels.
+            // Only the outlined, registered-map pass can accept that footprint.
+            let small_diamond = kind == 2 && dx == 6 && dy == 6 && idx >= 20;
+            if (idx < 22 && !small_diamond)
+                || dx.min(dy) < 6
+                || dx.max(dy) > 42
+                || dx.max(dy) * 10 > 17 * dx.min(dy)
+            {
                 continue;
             }
             let pt = (((l + r).div_ceil(2)) as i32, ((t + b).div_ceil(2)) as i32);
@@ -377,9 +486,20 @@ impl Vision {
             if (kind == 1 && (56..=95).contains(&fill) && dx.max(dy) <= 30)
                 || (kind == 2 && (13..80).contains(&fill))
             {
-                all.add(kind, pt);
-                if !workshop.ambiguous && outlined(im, frame, pt, kind, dx.max(dy)) {
-                    workshop.add(kind, pt);
+                if idx < 22 {
+                    if outlined(im, frame, pt, kind, dx.max(dy)) {
+                        small_goal.add(kind, pt);
+                    }
+                    continue;
+                }
+                let point = if kind == 2 && dx != dy && fill < 40 {
+                    diamond_center(&self.queue, stride, [l, t, r, b], pt)
+                } else {
+                    pt
+                };
+                all.add(kind, point);
+                if !workshop.ambiguous && outlined(im, frame, point, kind, dx.max(dy)) {
+                    workshop.add(kind, point);
                 }
             }
         }
@@ -389,6 +509,13 @@ impl Vision {
             .zip(prior)
             .map(|(player, old)| (player, all.goal, old));
         s.terrain = Terrain::detect(im, frame, [workshop.player, workshop.goal], crossing);
+        // A weak candidate must not establish the terrain or hide a portal.
+        if s.terrain.marker_overlap > 0 {
+            if let Some(pt) = small_goal.goal {
+                workshop.add(2, pt);
+                workshop.ambiguous |= small_goal.ambiguous;
+            }
+        }
         let chosen = if s.terrain.anchored { workshop } else { all };
         s.player = chosen.player;
         s.goal = chosen.goal;

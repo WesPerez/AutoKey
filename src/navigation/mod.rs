@@ -2,14 +2,19 @@ mod arrows;
 mod collection;
 mod follow;
 pub(crate) use follow::Continuation;
-use follow::Tasks;
+use follow::{FollowOutcome, Tasks};
 mod execution;
+use execution::MoveOutcome;
+mod support;
+use support::{Contact, Footing, Landing, Rest};
 mod motion;
 mod plan;
 use motion::{Corridor, Feedback, Motion};
 mod registration;
 mod samples;
+mod supervisor;
 mod tracking;
+use tracking::Retry;
 mod ui;
 mod vision;
 #[cfg(not(test))]
@@ -141,7 +146,7 @@ impl Probe {
     // platform edge, chase a moving dot, or sweep back and forth.
     fn observe(&mut self, s: &Scene, p: Point, q: Point) -> ProbeAction {
         let t = &s.terrain;
-        let Some(i) = t.on(p) else {
+        let Some(i) = t.footing(p) else {
             return ProbeAction::Wait;
         };
         if !t.anchored || s.tracked || s.ambiguous || t.on(q).is_none() || self.pulses >= 3 {
@@ -152,7 +157,7 @@ impl Probe {
         let dx = if let Some((origin, m)) = self.origin {
             let sign = if m.action.key() == keys::LEFT { -1 } else { 1 };
             let moved = (p.0 - origin.0) * sign;
-            if t.on(origin) != Some(i) || moved < 0 || moved >= radius {
+            if t.footing(origin) != Some(i) || moved < 0 || moved >= radius {
                 return ProbeAction::Wait;
             }
             sign
@@ -213,6 +218,14 @@ impl Held {
     }
     fn press(&mut self, w: &Worker, vk: u16) -> Result<()> {
         w.check(true)?;
+        // Do not fight a held opposite arrow. Keep this check local to
+        // navigation so it cannot change manual chords or background keys.
+        if let Some(other) = opposite_arrow(vk) {
+            ensure!(
+                cfg!(test) || !crate::hook::key_is_down(other),
+                keys::InputBusy(other)
+            );
+        }
         ensure!(
             w.binding
                 .with_current_target(&w.snap, |b| keys::down(self.owner, b, vk, true))?,
@@ -237,13 +250,71 @@ impl Drop for Held {
     }
 }
 
+fn opposite_arrow(vk: u16) -> Option<u16> {
+    match vk {
+        keys::LEFT => Some(keys::RIGHT),
+        keys::RIGHT => Some(keys::LEFT),
+        keys::UP => Some(keys::DOWN),
+        keys::DOWN => Some(keys::UP),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapRead {
+    Preview,
+    Search,
+    Moving,
+    Arrival,
+    // While holding a key or verifying a collection retry, fail immediately.
+    Strict,
+}
+
+// Keep one snapshot across observation, release and a possible retry. Taking
+// a new baseline at timeout would miss manual input during the last frame.
+#[derive(Clone, Copy, PartialEq)]
+struct ManualInput {
+    collect: Option<u64>,
+    automatic: u64,
+    escape: u64,
+}
+impl ManualInput {
+    fn read(options: Options) -> Self {
+        Self {
+            collect: options
+                .collect
+                .map(crate::release_recovery::passed_input_stamp),
+            automatic: crate::control_keys::start_epoch(),
+            escape: crate::hook::escape_epoch(),
+        }
+    }
+    fn changed(self, options: Options) -> bool {
+        self.collect.is_some_and(|v| v & 1 != 0) || self != Self::read(options)
+    }
+}
+
 #[derive(Default)]
 struct RoundInput {
-    automatic: Option<(u64, crate::output_gate::NavigationPause)>,
-    resume_requested: bool,
+    automatic: Option<(ManualInput, crate::output_gate::NavigationPause)>,
     goal: Option<Point>,
+    retry: Option<supervisor::Attempt>,
+    progress: supervisor::Progress,
     stage: Stage,
     started: Option<Instant>,
+    recovery: support::Recovery,
+}
+
+impl RoundInput {
+    fn check_manual(&self, options: Options) -> Result<()> {
+        ensure!(
+            !self
+                .automatic
+                .as_ref()
+                .is_some_and(|(input, _)| input.changed(options)),
+            collection::CollectionStopped::Stop("检测到手动采集或开关变化，本轮不再发键".into())
+        );
+        Ok(())
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -253,6 +324,24 @@ enum Stage {
     Collecting,
     Answered,
 }
+
+#[derive(Debug)]
+struct HandoffTimeout;
+impl std::fmt::Display for HandoffTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("首次移动前未确认落脚点，已松键")
+    }
+}
+impl std::error::Error for HandoffTimeout {}
+
+#[derive(Debug)]
+struct NoDisplacement;
+impl std::fmt::Display for NoDisplacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("连续三次无位移，复核后无其他安全路线，请检查方向键或步长")
+    }
+}
+impl std::error::Error for NoDisplacement {}
 
 #[derive(Debug)]
 struct RouteExhausted(&'static str);
@@ -274,42 +363,6 @@ impl std::error::Error for SceneLost {}
 
 fn near(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() <= 5 && (a.1 - b.1).abs() <= 4
-}
-fn landed(m: Move, p: Point) -> bool {
-    (p.1 - m.to.1).abs() <= 3 && (p.0 - m.to.0).abs() <= 6
-}
-// Do not count a sequence of small advances as being at rest. The most
-// advanced height is allowed to jitter back by one pixel, but any further
-// progress restarts the full observation interval.
-struct Landing {
-    height: i32,
-    since: Instant,
-    confirmations: u32,
-}
-impl Landing {
-    fn at(height: i32, since: Instant) -> Self {
-        Self {
-            height,
-            since,
-            confirmations: 0,
-        }
-    }
-    fn observe(&mut self, y: i32, rising: bool, now: Instant) {
-        let advancing = if rising {
-            y < self.height
-        } else {
-            y > self.height
-        };
-        if advancing || self.height.abs_diff(y) > 1 {
-            *self = Self::at(y, now);
-        } else {
-            self.confirmations += 1;
-        }
-    }
-    fn ready(&self, vertical: bool, now: Instant) -> bool {
-        self.confirmations >= 2
-            && (!vertical || now.duration_since(self.since) >= Duration::from_millis(160))
-    }
 }
 impl Worker {
     fn event(&self, stage: &'static str, message: impl std::fmt::Display) {
@@ -349,15 +402,38 @@ impl Worker {
             thread::park_timeout(left.min(Duration::from_millis(if active { 10 } else { 50 })));
         }
     }
-    fn read(&mut self, preview: bool) -> Result<Option<Scene>> {
-        let mut result = self.read_frame(preview);
-        // An ROI may have missed a border. Recheck once in the same cycle
-        // while stationary. During a held action, release on loss instead.
-        if matches!(result, Ok(None)) && self.roi.is_some() && !self.gate.automatic_paused() {
-            self.check(false)?;
-            self.wide_capture = true;
-            self.roi = None;
-            result = self.read_frame(preview);
+    fn read(&mut self, mode: MapRead) -> Result<Option<Scene>> {
+        let mut result = self.read_frame(mode);
+        if matches!(result, Ok(None)) {
+            let moving = matches!(mode, MapRead::Moving | MapRead::Arrival);
+            let crop = self.roi.is_some();
+            // The output gate stays closed throughout navigation, including
+            // between taps. Only retry missing frames at a key-free boundary.
+            if moving || (crop && mode != MapRead::Strict) {
+                self.wide_capture |= crop;
+                self.roi = None;
+                for attempt in 1..=if moving { 2 } else { 1 } {
+                    if moving {
+                        self.wait(self.options.moving.min(100), true)?;
+                    } else {
+                        self.check(false)?;
+                    }
+                    result = self.read_frame(mode);
+                    if moving {
+                        self.check(true)?;
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=missing_map attempt={attempt} crop={crop} found={}",
+                                matches!(result, Ok(Some(_)))
+                            ),
+                        );
+                    }
+                    if !matches!(result, Ok(None)) {
+                        break;
+                    }
+                }
+            }
         }
         if !matches!(&result, Ok(Some(_))) {
             // The frame and route are one observation. Never leave an old
@@ -372,7 +448,7 @@ impl Worker {
         }
         result
     }
-    fn read_frame(&mut self, preview: bool) -> Result<Option<Scene>> {
+    fn read_frame(&mut self, mode: MapRead) -> Result<Option<Scene>> {
         self.frames += 1;
         let started = Instant::now();
         let region = self.roi;
@@ -386,7 +462,7 @@ impl Worker {
                 self.event("nav_capture", format!("roi={region:?} error={e:#}"));
                 return Ok(None);
             }
-            Err(e) if !preview => {
+            Err(e) if mode != MapRead::Preview => {
                 self.event("nav_capture", format!("search_error={e:#}"));
                 return Ok(None);
             }
@@ -412,7 +488,7 @@ impl Worker {
         };
         let elapsed = started.elapsed();
         let vision_us = elapsed.saturating_sub(grabbed).as_micros();
-        let refresh = preview
+        let refresh = matches!(mode, MapRead::Preview | MapRead::Arrival)
             || (region.is_none() && !self.wide_capture)
             || self
                 .last_preview
@@ -528,88 +604,14 @@ impl Worker {
         Ok(())
     }
 
-    fn monitor(&mut self) -> Result<String> {
-        let mut round = RoundInput::default();
-        loop {
-            let result = self.navigate(false, &mut round);
-            self.check(false)?;
-            let message = match result {
-                Ok(message) => message,
-                Err(error)
-                    if error.is::<SceneLost>()
-                        || error.is::<FocusLost>()
-                        || error.is::<keys::InputBusy>() =>
-                {
-                    // Held keys and the workflow lease have been released.
-                    // Do not inject automatic keys between two attempts.
-                    if let Some(busy) = error.downcast_ref::<keys::InputBusy>() {
-                        self.status("等待松开按键及修饰键，随后重新识图");
-                        let start = Instant::now();
-                        while keys::input_busy(busy.0) {
-                            self.wait(40, false)?;
-                        }
-                        self.wait(100, false)?;
-                        self.event(
-                            "nav_recover",
-                            format!(
-                                "reason=input_busy waited_ms={}",
-                                start.elapsed().as_millis()
-                            ),
-                        );
-                    } else {
-                        self.status(format!("{error}，等待前台并重新识别"));
-                        self.wait(750, false)?;
-                    }
-                    while !keys::focused(self.snap.target()) {
-                        self.wait(self.options.idle, false)?;
-                    }
-                    if round.stage == Stage::Moving {
-                        self.reset_round();
-                        if self.read(false)?.and_then(|s| s.pair()).is_none() {
-                            self.resume(&mut round, false)?;
-                            self.escape = None;
-                            round = RoundInput::default();
-                        }
-                        continue;
-                    }
-                    if round.stage == Stage::Answered {
-                        self.resume(&mut round, true)?;
-                    }
-                    format!("{error}，本轮采集不重复执行")
-                }
-                Err(error) if error.is::<RouteExhausted>() => {
-                    self.resume(&mut round, false)?;
-                    error.to_string()
-                }
-                Err(error) if error.is::<collection::PromptTimeout>() => error.to_string(),
-                Err(error) => return Err(error),
-            };
-            self.escape = None;
-            self.event("nav_round", &message);
-            let last = round.goal.context("本轮目标位置丢失")?;
-            round = RoundInput::default();
-            self.target = None;
-            self.status(format!("{message} · 等待下一个紫点"));
-            let mut absent = 0;
-            loop {
-                self.wait(self.options.idle, false)?;
-                if !keys::focused(self.snap.target()) {
-                    absent = 0;
-                    continue;
-                }
-                let frame = self.read(false)?;
-                if tracking::next_target(last, frame.as_ref(), &mut absent) {
-                    break;
-                }
-            }
-            self.reset_round();
-        }
+    fn reset_round(&mut self) {
+        self.vision.forget_terrain();
+        self.reset_progress();
     }
 
-    fn reset_round(&mut self) {
+    fn reset_progress(&mut self) {
         self.target = None;
         self.roi = None;
-        self.vision = Default::default();
         self.run_id = keys::owner();
         self.frames = 0;
         let mut state = self.state.lock();
@@ -619,22 +621,7 @@ impl Worker {
         state.prompts.clear();
     }
 
-    fn resume(&self, round: &mut RoundInput, completed: bool) -> Result<()> {
-        if round.resume_requested {
-            return Ok(());
-        }
-        let Some((epoch, pause)) = round.automatic.as_ref() else {
-            return Ok(());
-        };
-        let epoch = *epoch;
-        if !completed && !pause.was_running {
-            self.event(
-                "nav_automatic",
-                "requested_start=false reason=previously_off",
-            );
-            round.automatic = None;
-            return Ok(());
-        }
+    fn resume_automatic(&self, input: ManualInput, reason: &str) -> Result<()> {
         // An old automatic worker ignores Start while draining its stop flag.
         // Keep the gate closed until that worker has relinquished the session.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -646,9 +633,21 @@ impl Worker {
             self.status("等待绑定窗口回到前台，再恢复自动按键");
             self.wait(self.options.idle, false)?;
         }
+        self.request_automatic(input, reason)
+    }
+
+    fn request_automatic(&self, input: ManualInput, reason: &str) -> Result<()> {
+        let epoch = input.automatic;
         self.check(true)?;
-        // Start the schedule now. Keep its output gated until the first
-        // workflow round returns, including the gap before the first step.
+        if input.changed(self.options) {
+            self.event(
+                "nav_automatic",
+                "requested_start=false reason=manual_override",
+            );
+            return Ok(());
+        }
+        // A scheduled follow-up has released its first round's keys. Later
+        // rounds acquire their own workflow leases just like manual tasks.
         self.tasks
             .commands
             .send(crate::AppCommand::ResumeAutomatic {
@@ -657,10 +656,9 @@ impl Worker {
                 run: self.run_id,
             })
             .context("自动按键调度线程已关闭")?;
-        round.resume_requested = true;
         self.event(
             "nav_automatic",
-            format!("requested_start=true epoch={epoch} completed={completed}"),
+            format!("requested_start=true epoch={epoch} reason={reason} handoff_complete=true"),
         );
         Ok(())
     }
@@ -684,7 +682,7 @@ impl Worker {
         let rope = self.options.rope;
         if preview {
             let s = self
-                .read(true)?
+                .read(MapRead::Preview)?
                 .context("未识别到完整的小地图边框或地图特征")?;
             self.event(
                 "nav_plan",
@@ -695,13 +693,12 @@ impl Worker {
                 preview_status(&s, can_jump, rope)
             ));
         }
-        let follow = self.tasks.selected(self.options)?;
         self.status("请切到绑定窗口，等待紫点出现");
         let mut confirmed = None;
         let mut lease = None;
         let mut motion = Motion::default();
         let mut corridor = Corridor::default();
-        let mut floating_since = None;
+        let mut footing = support::Observation::default();
         let mut last_plan = None;
         let mut failures = Vec::new();
         let mut locked = None;
@@ -726,7 +723,12 @@ impl Worker {
                 self.wait(self.options.idle, false)?;
                 continue;
             }
-            let scene = self.read(false)?;
+            let scene = self.read(if active {
+                MapRead::Moving
+            } else {
+                MapRead::Search
+            })?;
+            round.check_manual(self.options)?;
             let Some((s, (p, q))) = scene.as_ref().and_then(|s| Some((s, s.pair()?))) else {
                 if round.automatic.is_some() {
                     if scene.as_ref().is_some_and(|s| {
@@ -751,6 +753,7 @@ impl Worker {
                 continue;
             };
             if confirmed.is_none_or(|old| !near(old, q)) {
+                footing = support::Observation::default();
                 ensure!(!active, SceneLost("紫点位置改变"));
                 candidate = None;
                 probe.pending = None;
@@ -762,14 +765,25 @@ impl Worker {
             round.goal = Some(q);
             round.started.get_or_insert_with(Instant::now);
             if round.automatic.is_none() {
-                let armed = crate::hook::escape_epoch();
+                // A retry releases the output gate while waiting. Do not
+                // overwrite manual input during the two new confirmation frames.
+                round.retry = round.retry.take().filter(|retry| near(retry.goal, q));
+                let input = if let Some(retry) = &mut round.retry {
+                    if !retry.current(self.options) {
+                        self.event("nav_recover", "reason=manual_override revisit=false");
+                        return Ok("已取消原目标重试".into());
+                    }
+                    retry.input
+                } else {
+                    ManualInput::read(self.options)
+                };
                 if !cfg!(test) && crate::hook::key_is_down(27) {
                     confirmed = None;
                     self.wait(self.options.idle, false)?;
                     continue;
                 }
-                self.escape = Some(armed);
-                let epoch = crate::control_keys::start_epoch();
+                self.escape = Some(input.escape);
+                let epoch = input.automatic;
                 let pause = self.gate.stop_for_navigation();
                 self.event(
                     "nav_pause",
@@ -778,10 +792,21 @@ impl Worker {
                         pause.was_running
                     ),
                 );
-                round.automatic = Some((epoch, pause));
+                round.progress.observe(p, Instant::now());
+                round.automatic = Some((input, pause));
                 // Plan from a fresh frame after stopping the old schedule.
                 self.wait(self.options.moving, true)?;
                 continue;
+            }
+            if round
+                .progress
+                .stalled(p, Instant::now(), self.options.timeout)
+            {
+                self.event(
+                    "nav_stall",
+                    format!("reason=no_progress player={p:?} goal={q:?}"),
+                );
+                return Err(RouteExhausted("黄点持续没有进展，已松键").into());
             }
             if let Some((frame, ref terrain)) = locked {
                 ensure!(
@@ -789,39 +814,82 @@ impl Worker {
                     SceneLost("地图位置、尺寸或地标改变")
                 );
             }
-            if s.terrain.on(p).is_none() {
-                probe.pending = None;
-                candidate = None;
-                if floating_since.is_none() {
+            let recovery = match footing.observe(
+                s,
+                p,
+                active || self.target.is_some(),
+                Instant::now(),
+            )? {
+                Footing::Grounded => None,
+                Footing::Waiting { first, sampling } => {
+                    probe.pending = None;
+                    candidate = None;
+                    if first {
+                        // A horizontal tap cannot explain time or distance
+                        // spent airborne. Landing now owns the stability check.
+                        motion.end_segment();
+                        corridor = Corridor::default();
+                        let prediction = s.preview_with_jump(&failures, can_jump, rope);
+                        self.event(
+                                "nav_airborne",
+                                format!(
+                                    "observed={p:?} anchored={} player_support={:?} goal_support={:?} prediction={prediction:?}",
+                                    s.terrain.anchored, s.terrain.footing(p), s.terrain.on(q)
+                                ),
+                            );
+                        // Before acquiring the lease, only a direct fall
+                        // onto the goal justifies tracking an occluded marker.
+                        if !active
+                            && !s.tracked
+                            && self.target.is_none()
+                            && prediction
+                                .is_some_and(|(landing, path)| landing.is_some() && path.is_empty())
+                        {
+                            self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
+                            if self.target.is_some() {
+                                locked = Some((s.frame, s.terrain.clone()));
+                            }
+                        }
+                    }
+                    self.status(if s.terrain.shelves.is_empty() {
+                        "已识别标记，未识别到平台，暂不移动"
+                    } else if !s.terrain.anchored && s.terrain.on(p).is_none() {
+                        "未确认黄点所在平台，正在重新识别"
+                    } else {
+                        "等待黄点在平台落稳"
+                    });
+                    self.wait(
+                        if active || self.target.is_some() || sampling {
+                            self.options.moving
+                        } else {
+                            self.options.idle
+                        },
+                        active,
+                    )?;
+                    continue;
+                }
+                Footing::Contact(contact) => {
+                    if !active {
+                        // Reconfirm the same contact after acquiring the output lease.
+                        locked = Some((s.frame, s.terrain.clone()));
+                        lease = Some(self.acquire()?);
+                        footing.acquired(Instant::now());
+                        continue;
+                    }
+                    let step = round.recovery.take(contact, s, self.options, &failures)?;
                     self.event(
-                        "nav_airborne",
+                        "nav_recover",
                         format!(
-                            "observed={p:?} prediction={:?}",
-                            s.preview_with_jump(&failures, can_jump, rope)
+                            "reason={} at={p:?} contact={contact:?} next={step:?}",
+                            contact.reason()
                         ),
                     );
+                    motion = Motion::default();
+                    corridor = Corridor::default();
+                    footing = support::Observation::default();
+                    Some(vec![step])
                 }
-                let start = floating_since.get_or_insert_with(Instant::now);
-                ensure!(
-                    !active || start.elapsed() < Duration::from_millis(1500),
-                    RouteExhausted("未确认落脚点，已松键")
-                );
-                self.status(if s.terrain.shelves.is_empty() {
-                    "已识别标记，未识别到平台，暂不移动"
-                } else {
-                    "等待黄点落到平台"
-                });
-                self.wait(
-                    if active {
-                        self.options.moving
-                    } else {
-                        self.options.idle
-                    },
-                    active,
-                )?;
-                continue;
-            }
-            floating_since = None;
+            };
             let feedback = motion.observe(p, s.terrain.dark, Instant::now());
             ensure!(
                 feedback != Feedback::Unstable,
@@ -837,7 +905,9 @@ impl Worker {
                 self.wait(self.options.moving.max(120), true)?;
                 continue;
             }
-            let Some(route) = corridor.route(s, &failures, self.options) else {
+            let recovering = recovery.is_some();
+            let Some(route) = recovery.or_else(|| corridor.route(s, &failures, self.options))
+            else {
                 let stalled = failures
                     .last()
                     .is_some_and(|m| m.walking() && near(m.to, p));
@@ -856,7 +926,7 @@ impl Worker {
                     self.vision.forget_terrain();
                     for _ in 0..2 {
                         let check = self
-                            .read(false)?
+                            .read(MapRead::Moving)?
                             .context(SceneLost("重新寻路时地图不可见"))?;
                         let (at, goal) = check
                             .pair()
@@ -865,7 +935,7 @@ impl Worker {
                             check.frame == s.frame
                                 && check.terrain.consistent_with(&s.terrain)
                                 && near(q, goal)
-                                && check.terrain.on(at).is_some(),
+                                && check.terrain.footing(at).is_some(),
                             SceneLost("重新寻路时地图、目标或落点变化")
                         );
                         self.wait(self.options.moving, true)?;
@@ -877,13 +947,10 @@ impl Worker {
                     last_plan = None;
                     continue;
                 }
-                ensure!(
-                    !stalled,
-                    RouteExhausted("连续三次无位移，复核后无其他安全路线，请检查方向键或步长")
-                );
+                ensure!(!stalled, NoDisplacement);
                 ensure!(
                     can_jump || s.plan_with_jump(&failures, true, rope).is_none(),
-                    "路线需要跳跃，请先设置跳跃键"
+                    RouteExhausted("路线需要跳跃，请先设置跳跃键")
                 );
                 if candidate.is_some() || self.frames % 25 == 3 {
                     self.event(
@@ -910,8 +977,9 @@ impl Worker {
                         self.event("nav_probe", format!("origin={p:?} goal={q:?} search={m:?}"));
                         self.status("未找到路线，短移后重新识别");
                         self.state.lock().steps += 1;
-                        self.act(m, p, q, s, self.options.tap.min(70))?;
-                        motion.released(m, p, self.options.tap.min(70), Instant::now());
+                        let tap = motion.tap(m, p, self.options, s.terrain.dark).min(70);
+                        self.act(m, s, tap, round)?;
+                        motion.released(m, p, tap, Instant::now(), None);
                         self.wait(self.options.moving.max(80), true)?;
                     }
                     ProbeAction::Wait => {
@@ -932,7 +1000,7 @@ impl Worker {
                     continue;
                 }
                 self.wait(self.options.moving, active)?;
-                let review = self.read(true)?;
+                let review = self.read(MapRead::Arrival)?;
                 let Some((fresh, (player, goal))) = review.as_ref().and_then(|v| {
                     let pair = v.pair()?;
                     (v.frame == s.frame && v.terrain.consistent_with(&s.terrain) && near(pair.1, q))
@@ -959,6 +1027,7 @@ impl Worker {
                 };
                 if near(player, p) && fresh.plan(&failures).is_some_and(|r| r.is_empty()) {
                     self.check(true)?;
+                    round.check_manual(self.options)?;
                     self.event(
                         "nav_arrival",
                         format!(
@@ -966,33 +1035,58 @@ impl Worker {
                             s.tracked || fresh.tracked
                         ),
                     );
-                    let message = if let Some(collect) = self.options.collect {
-                        ensure!(
-                            self.tasks.selected(self.options)? == follow,
-                            "后续任务已修改，请重新确认"
-                        );
+                    let outcome = if let Some(collect) = self.options.collect {
+                        // Bind the optional task to this arrival, not the start of
+                        // an arbitrarily long wait for a marker.
+                        let follow = self.tasks.selected(self.options);
                         let pause = self.gate.collection_pause()?;
                         self.event(
                             "nav_collect",
                             format!("automatic_running={}", pause.was_running()),
                         );
                         round.goal = Some(goal);
-                        self.collect(collect, fresh, &mut round.stage)?;
+                        self.collect(collect, fresh, round)?;
                         round.stage = Stage::Answered;
                         pause.complete();
-                        self.resume(round, true)?;
                         drop(lease);
-                        if let Some(task) = follow {
-                            self.follow(task)?
-                        } else {
-                            "已到达紫点，已发送采集键和四个方向".into()
+                        match follow {
+                            Ok(Some(task)) => self.follow(task)?,
+                            Ok(None) => {
+                                FollowOutcome::Complete("已到达紫点，已发送采集键和四个方向".into())
+                            }
+                            Err(error) => {
+                                self.event(
+                                    "nav_follow",
+                                    format!(
+                                        "task_id={:?} skipped=invalid reason={error:#}",
+                                        self.options.follow
+                                    ),
+                                );
+                                FollowOutcome::Incomplete(format!(
+                                    "已发送四个方向，跳过后续任务 · {error}"
+                                ))
+                            }
                         }
                     } else {
                         drop(lease);
-                        self.resume(round, true)?;
-                        "已到达紫点，已松键".into()
+                        FollowOutcome::Complete("已到达紫点，已松键".into())
                     };
-                    round.automatic = None;
+                    let message = match outcome {
+                        FollowOutcome::Complete(message) => {
+                            let (input, _pause) =
+                                round.automatic.take().context("缺少自动按键暂停状态")?;
+                            self.resume_automatic(input, "completed")?;
+                            message
+                        }
+                        FollowOutcome::Incomplete(message) => {
+                            self.event(
+                                "nav_automatic",
+                                "requested_start=false reason=follow_incomplete",
+                            );
+                            round.automatic = None;
+                            format!("{message} · 未开启自动按键")
+                        }
+                    };
                     self.event("nav_automatic", "navigation_output_released=true");
                     return Ok(message);
                 }
@@ -1016,6 +1110,16 @@ impl Worker {
                 locked = Some((s.frame, s.terrain.clone()));
                 self.event("nav_plan", format!("initial={route:?} map={:?}", s.terrain));
                 lease = Some(self.acquire()?);
+                // Automatic input has stopped, but its motion may outlast
+                // the handoff. Reuse the released-key landing check before
+                // the first movement, then plan from the actual position.
+                if s.terrain.anchored && s.terrain.dark {
+                    footing = support::Observation::handoff(Instant::now(), p);
+                    if self.target.is_none() {
+                        self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
+                    }
+                    corridor = Corridor::default();
+                }
                 continue;
             }
             if feedback == Feedback::Oscillating && m.walking() {
@@ -1042,7 +1146,9 @@ impl Worker {
                 state.steps
             };
             let start = Instant::now();
-            let tap = if matches!(m.action, Action::Walk(_) | Action::Edge(_)) {
+            let tap = if recovering && m.walking() {
+                self.options.tap.min(70)
+            } else if matches!(m.action, Action::Walk(_) | Action::Edge(_)) {
                 motion.tap(m, p, self.options, s.terrain.dark)
             } else {
                 0
@@ -1050,7 +1156,7 @@ impl Worker {
             if self.target.is_none() {
                 self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
             }
-            let outcome = self.act(m, p, q, s, tap);
+            let outcome = self.act(m, s, tap, round);
             let released = Instant::now();
             self.event(
                 "nav_step",
@@ -1062,17 +1168,45 @@ impl Worker {
             );
             if m.walking() {
                 outcome?;
-                motion.released(m, p, tap, released);
+                if recovering {
+                    // Do not feed an uncertain contact into the speed estimator.
+                    // Require normal support and a stable landing before planning.
+                    footing = support::Observation::released(released);
+                } else {
+                    motion.released(m, p, tap, released, route.get(1).map(|step| step.action));
+                }
                 self.wait(self.options.moving, true)?;
             } else {
-                motion.clear_turns();
-                if !outcome? {
-                    self.reject(&mut failures, m, &mut corridor)?;
-                    self.status("落点与计划不符，从实际位置重新选路");
-                    self.wait(self.options.moving, true)?;
-                }
+                motion.end_segment();
+                let actual = match outcome? {
+                    MoveOutcome::Complete => continue,
+                    MoveOutcome::Missed(m) => m,
+                    MoveOutcome::Unconfirmed(m) => {
+                        footing = support::Observation::released(released);
+                        self.roi = None;
+                        m
+                    }
+                };
+                self.reject_transition(&mut failures, m, actual, &mut corridor)?;
+                self.status("落点与计划不符，从实际位置重新选路");
+                self.wait(self.options.moving, true)?;
             }
         }
+    }
+    fn reject_transition(
+        &self,
+        failures: &mut Vec<Move>,
+        planned: Move,
+        actual: Move,
+        corridor: &mut Corridor,
+    ) -> Result<()> {
+        // A failed drop can also consume an attempt on the rope. Replanning
+        // must account for both, but a repeated tap counts only once.
+        self.reject(failures, planned, corridor)?;
+        if !planned.same_passage(actual) {
+            self.reject(failures, actual, corridor)?;
+        }
+        Ok(())
     }
     fn reject(&self, failures: &mut Vec<Move>, m: Move, corridor: &mut Corridor) -> Result<()> {
         failures.push(m);

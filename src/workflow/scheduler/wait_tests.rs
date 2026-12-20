@@ -215,15 +215,278 @@ fn navigation_first_hold_waits_for_transition_and_keeps_the_configured_duration(
 }
 
 #[test]
+fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let _guard = TEST_LOCK.lock();
+    let _dpi = platform::Dpi::enter();
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let gate = Arc::new(OutputGate::default());
+    let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
+    let hold = |vk| {
+        Step::new(Action::KeySequence {
+            keys: vec![vk],
+            mode: KeyMode::Hold,
+            interval_ms: 10,
+            hold_ms: 500,
+        })
+    };
+    let click = |templates, threshold| {
+        Step::new(Action::ImageClick {
+            templates,
+            threshold,
+            timeout_ms: 2000,
+            poll_ms: 150,
+            region: None,
+            click: ClickOptions::background_test(),
+            continue_on_miss: true,
+        })
+    };
+    let a = target();
+    let b = image::imageops::rotate180(&a);
+    let first = Picture::from_image("first".into(), &a).unwrap();
+    let other = Picture::from_image("other".into(), &b).unwrap();
+    let task = Task {
+        repeat_count: 2,
+        interval_ms: 100,
+        steps: vec![
+            hold(0x74),
+            click(vec![first.clone()], 800),
+            hold(0x56),
+            click(vec![first, other], 600),
+        ],
+        ..Default::default()
+    };
+    let id = task.id;
+    let started = Instant::now();
+    let (command, reply) =
+        crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &gate);
+    let (_tx, rx) = mpsc::channel();
+    let mut rounds = 0;
+    let messages = || {
+        let mut msg = MSG::default();
+        let mut events = Vec::new();
+        while unsafe {
+            PeekMessageW(&mut msg, root.0, WM_KEYFIRST, WM_MOUSELAST, PM_REMOVE).as_bool()
+        } {
+            match msg.message {
+                WM_KEYDOWN | WM_KEYUP => events.push((msg.message, msg.wParam.0)),
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    events.push((msg.message, msg.lParam.0 as usize))
+                }
+                _ => {}
+            }
+        }
+        events
+    };
+    let mouse =
+        |x| [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP].map(|msg| (msg, (16usize << 16) | x));
+    platform::accessibility::with_busy_provider(|| {
+        assert!(!run_with_executor(
+            command,
+            &rx,
+            &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
+            &Default::default(),
+            &Default::default(),
+            &binding,
+            &gate,
+            &Default::default(),
+            |workflow, round, commands, binding, snapshot, gate, status, current| {
+                assert!(started.elapsed() >= Duration::from_millis(500));
+                rounds += 1;
+                if rounds == 2 {
+                    // The first round already released navigation and clicked B.
+                    reply.try_recv().unwrap().unwrap();
+                    assert_eq!(messages(), mouse(29));
+                }
+                let mut captures = 0;
+                execute_slice(
+                    workflow,
+                    round,
+                    commands,
+                    binding,
+                    snapshot,
+                    gate,
+                    status,
+                    current,
+                    |_, check| {
+                        check()?;
+                        captures += 1;
+                        let mut frame =
+                            RgbaImage::from_pixel(size.0, size.1, image::Rgba([60, 60, 60, 255]));
+                        let view = RUNTIME.read()[&id].clone();
+                        match view.step {
+                            2 => {
+                                if captures == 1 {
+                                    assert!(started.elapsed() >= Duration::from_millis(1000));
+                                    assert_eq!(messages(), [(WM_KEYDOWN, 0x74), (WM_KEYUP, 0x74)]);
+                                } else {
+                                    assert!(messages().is_empty(), "F5 was replayed");
+                                }
+                                if rounds == 1 {
+                                    image::imageops::replace(&mut frame, &a, 5, 10);
+                                } else if view.phase == "识图超时 · 原地复查一次" {
+                                    // Reproduce a final read crossing the shared deadline.
+                                    // Earlier frames were complete misses, so V must follow.
+                                    std::thread::sleep(
+                                        view.deadline
+                                            .unwrap()
+                                            .saturating_duration_since(Instant::now())
+                                            + Duration::from_millis(10),
+                                    );
+                                    check()?;
+                                    panic!("accepted an overdue capture");
+                                }
+                            }
+                            4 => {
+                                let mut expected = if rounds == 1 {
+                                    assert_eq!(captures, 2);
+                                    mouse(11).to_vec()
+                                } else {
+                                    assert!(captures >= 3);
+                                    vec![]
+                                };
+                                expected.extend([(WM_KEYDOWN, 0x56), (WM_KEYUP, 0x56)]);
+                                assert_eq!(messages(), expected);
+                                image::imageops::replace(&mut frame, &b, 23, 10);
+                            }
+                            _ => panic!("unexpected capture at step {}", view.step),
+                        }
+                        Ok(frame)
+                    },
+                )
+            }
+        ));
+    });
+    assert_eq!(rounds, 2);
+    assert_eq!(messages(), mouse(29));
+    let view = RUNTIME.write().remove(&id).unwrap();
+    assert_eq!((view.runs, view.skipped), (2, 0));
+}
+
+#[test]
+fn two_alternatives_click_once_or_follow_the_saved_miss_policy() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let _guard = TEST_LOCK.lock();
+    let _dpi = platform::Dpi::enter();
+    let root = HiddenWindow::create(HWND::default());
+    let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+    let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
+    let (_tx, rx) = mpsc::channel();
+    let a = target();
+    let b = image::imageops::rotate180(&a);
+    let task = Task {
+        steps: vec![
+            Step::new(Action::ImageClick {
+                templates: vec![
+                    Picture::from_image("A".into(), &a).unwrap(),
+                    Picture::from_image("B".into(), &b).unwrap(),
+                ],
+                threshold: 980,
+                timeout_ms: 0,
+                poll_ms: 150,
+                region: None,
+                click: ClickOptions::background_test(),
+                continue_on_miss: true,
+            }),
+            tap(66),
+        ],
+        ..Default::default()
+    };
+    let saved = serde_json::to_vec(&TaskBook { tasks: vec![task] }).unwrap();
+    let book: TaskBook = serde_json::from_slice(&saved).unwrap();
+    let mut workflow = book.tasks[0].workflow();
+    let Action::ImageClick {
+        click,
+        continue_on_miss,
+        templates,
+        ..
+    } = &mut workflow.steps[0].action
+    else {
+        panic!()
+    };
+    assert!(*continue_on_miss && templates.len() == 2);
+    // The production click route is never used against the desktop in tests.
+    *click = ClickOptions::background_test();
+    for (show_a, show_b, proceed, expected_x) in [
+        (true, false, true, Some(11)),
+        (false, true, true, Some(29)),
+        (true, true, true, Some(11)),
+        (false, false, true, None),
+        (true, true, false, Some(11)),
+        (false, false, false, None),
+    ] {
+        if let Action::ImageClick {
+            continue_on_miss, ..
+        } = &mut workflow.steps[0].action
+        {
+            *continue_on_miss = proceed;
+        }
+        let mut frame = RgbaImage::from_pixel(size.0, size.1, image::Rgba([60, 60, 60, 255]));
+        if show_a {
+            image::imageops::replace(&mut frame, &a, 5, 10);
+        }
+        if show_b {
+            image::imageops::replace(&mut frame, &b, 23, 10);
+        }
+        let outcome = platform::accessibility::with_busy_provider(|| {
+            execute_with_capture(
+                &workflow,
+                &rx,
+                &binding,
+                binding.snapshot().unwrap(),
+                &Arc::new(OutputGate::default()),
+                &RwLock::new(String::new()),
+                0,
+                |_, _| Ok(frame.clone()),
+            )
+        });
+        let stopped = expected_x.is_none() && !proceed;
+        assert_eq!(outcome.result.is_err(), stopped, "{:?}", outcome.result);
+        assert_keys(&root, if stopped { b"" } else { b"B" });
+        let mut msg = MSG::default();
+        let mut clicks = vec![];
+        while unsafe {
+            PeekMessageW(&mut msg, root.0, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE).as_bool()
+        } {
+            if msg.message == WM_LBUTTONDOWN {
+                clicks.push(msg.lParam.0);
+            }
+        }
+        assert_eq!(
+            clicks,
+            expected_x
+                .map(|x| (16 << 16) | x)
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let _guard = TEST_LOCK.lock();
     for case in [
         "late_hit",
         "timeout_during_capture",
+        "optional_timeout",
+        "optional_once",
+        "capture_error",
+        "capture_errors_timed",
+        "miss_then_capture_error",
+        "miss_then_hidden",
+        "timeout_both_captures",
+        "miss_then_capture_deadline",
+        "optional_miss_then_capture_deadline",
+        "optional_miss_then_match_deadline",
+        "capture_error_then_hit",
+        "blank_click",
+        "ambiguous",
         "timeout",
         "cancel",
         "standalone",
+        "standalone_optional_deadline",
         "single_frame",
     ] {
         let root = HiddenWindow::create(HWND::default());
@@ -231,23 +494,64 @@ fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
         let output = Arc::new(OutputGate::default());
         let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
         let mut frame = RgbaImage::from_pixel(size.0, size.1, image::Rgba([60, 60, 60, 255]));
+        let single = matches!(
+            case,
+            "single_frame" | "optional_once" | "capture_error" | "ambiguous" | "blank_click"
+        );
+        let picture = if case == "blank_click" {
+            RgbaImage::from_fn(12, 12, |x, y| {
+                let v = if (4..8).contains(&x) && (4..8).contains(&y) {
+                    25
+                } else {
+                    60
+                };
+                image::Rgba([v, v, v, 255])
+            })
+        } else {
+            target()
+        };
         let task = Task {
             steps: vec![
                 tap(65),
                 Step::new(Action::ImageClick {
+                    continue_on_miss: matches!(
+                        case,
+                        "optional_timeout"
+                            | "optional_once"
+                            | "capture_error"
+                            | "capture_errors_timed"
+                            | "miss_then_capture_error"
+                            | "miss_then_hidden"
+                            | "timeout_both_captures"
+                            | "optional_miss_then_capture_deadline"
+                            | "optional_miss_then_match_deadline"
+                            | "standalone_optional_deadline"
+                            | "ambiguous"
+                            | "cancel"
+                            | "late_hit"
+                    ),
                     click: ClickOptions::background_test(),
-                    templates: vec![Picture::from_image("target".into(), &target()).unwrap()],
-                    threshold: 980,
-                    timeout_ms: if case == "single_frame" { 0 } else { 180 },
-                    poll_ms: 250,
-                    region: None,
+                    templates: vec![Picture::from_image("target".into(), &picture).unwrap()],
+                    threshold: if case == "blank_click" { 900 } else { 980 },
+                    timeout_ms: if single { 0 } else { 180 },
+                    poll_ms: if case == "standalone_optional_deadline" {
+                        50
+                    } else {
+                        250
+                    },
+                    region: (case == "miss_then_hidden").then_some(Region {
+                        x: 0,
+                        y: 0,
+                        width: 12,
+                        height: 12,
+                    }),
                 }),
                 tap(66),
             ],
             ..Default::default()
         };
         let id = task.id;
-        let (command, reply) = if case == "standalone" {
+        let (command, reply) = if case.starts_with("standalone") {
             (AppCommand::RunTaskOnce(id), None)
         } else {
             let (c, r) =
@@ -279,16 +583,43 @@ fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
                         |_, check| {
                             check()?;
                             captures += 1;
-                            if case == "timeout_during_capture" && captures == 1 {
+                            if matches!(case, "capture_error" | "capture_errors_timed")
+                                || (case == "capture_error_then_hit" && captures == 1)
+                                || (case == "miss_then_capture_error" && captures == 2)
+                            {
+                                anyhow::bail!("read failed");
+                            }
+                            if case == "miss_then_hidden" && captures == 2 {
+                                image::imageops::replace(&mut frame, &RgbaImage::new(12, 12), 0, 0);
+                                return Ok(frame.clone());
+                            }
+                            if case == "ambiguous" {
+                                image::imageops::replace(&mut frame, &target(), 10, 10);
+                                image::imageops::replace(&mut frame, &target(), 24, 10);
+                            }
+                            if (matches!(
+                                case,
+                                "miss_then_capture_deadline"
+                                    | "optional_miss_then_capture_deadline"
+                                    | "standalone_optional_deadline"
+                            ) && captures == 2)
+                                || case == "timeout_both_captures"
+                                || (case == "timeout_during_capture" && captures == 1)
+                            {
                                 std::thread::sleep(Duration::from_millis(200));
                                 check()?;
                                 panic!("overdue capture must not count as a match");
                             }
                             if captures == 2 {
+                                if case == "optional_miss_then_match_deadline" {
+                                    // The matcher must reject this late frame even though it
+                                    // contains a target. Only the first complete miss counts.
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
                                 if case == "cancel" {
                                     gate.cancel_navigation();
                                 }
-                                if case != "timeout" {
+                                if !matches!(case, "timeout" | "optional_timeout") {
                                     image::imageops::replace(&mut frame, &target(), 10, 10);
                                 }
                             }
@@ -299,21 +630,49 @@ fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
                 }
             ));
         });
-        let hit = matches!(case, "late_hit" | "timeout_during_capture");
+        let hit = matches!(
+            case,
+            "late_hit" | "timeout_during_capture" | "capture_error_then_hit"
+        );
+        let completed = hit
+            || matches!(
+                case,
+                "optional_once"
+                    | "optional_timeout"
+                    | "ambiguous"
+                    | "optional_miss_then_capture_deadline"
+                    | "optional_miss_then_match_deadline"
+                    | "standalone_optional_deadline"
+            );
         if let Some(rx) = reply {
             let result = rx.recv().unwrap();
-            assert_eq!(result.is_ok(), hit, "{case} {result:?}");
+            if case == "miss_then_hidden" {
+                assert!(format!("{result:?}").contains("被遮挡"), "{result:?}");
+            }
+            // Only a completed search can establish a miss. The optional
+            // click proceeds, while a required click skips the round.
+            let released = completed
+                || matches!(
+                    case,
+                    "timeout" | "single_frame" | "blank_click" | "miss_then_capture_deadline"
+                );
+            assert_eq!(result.is_ok(), released, "{case} {result:?}");
+            if matches!(
+                case,
+                "capture_error" | "capture_errors_timed" | "miss_then_capture_error"
+            ) {
+                assert!(
+                    format!("{result:?}").contains("read failed"),
+                    "{case} {result:?}"
+                );
+            }
         }
         assert_eq!(
             captures,
-            if matches!(case, "standalone" | "single_frame") {
-                1
-            } else {
-                2
-            },
+            if single || case == "standalone" { 1 } else { 2 },
             "{case}"
         );
-        assert_keys(&root, if hit { b"AB" } else { b"A" });
+        assert_keys(&root, if completed { b"AB" } else { b"A" });
         let mut messages = Vec::new();
         let mut msg = MSG::default();
         while unsafe {
@@ -327,8 +686,172 @@ fn follow_review_only_repeats_capture_and_never_replays_keys_or_clicks() {
             assert!(messages.is_empty(), "{case}");
         }
         let view = RUNTIME.write().remove(&id).unwrap();
-        assert_eq!(view.skipped, u64::from(!hit && case != "cancel"), "{case}");
+        assert_eq!(
+            view.skipped,
+            u64::from(!completed && case != "cancel"),
+            "{case}"
+        );
         assert!(!output.automatic_paused());
+    }
+}
+
+#[test]
+fn navigation_hold_then_image_pauses_without_replaying_input_or_losing_rounds() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let _guard = TEST_LOCK.lock();
+    for case in [
+        "resume", "settle", "review", "twice", "expired", "cancel", "stop", "rebind",
+    ] {
+        let expected_pauses = if case == "twice" { 2 } else { 1 };
+        let first_miss = usize::from(case == "review");
+        let before_capture = usize::from(case == "settle");
+        let root = HiddenWindow::create(HWND::default());
+        let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
+        let output = Arc::new(OutputGate::default());
+        let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
+        let mut frame = RgbaImage::from_pixel(size.0, size.1, image::Rgba([60, 60, 60, 255]));
+        image::imageops::replace(&mut frame, &target(), 10, 10);
+        let task = Task {
+            repeat_count: 2,
+            interval_ms: 100,
+            steps: vec![
+                Step::new(Action::KeySequence {
+                    keys: vec![65],
+                    mode: KeyMode::Hold,
+                    interval_ms: 10,
+                    hold_ms: 200,
+                }),
+                Step::new(Action::ImageClick {
+                    continue_on_miss: false,
+                    click: ClickOptions::background_test(),
+                    templates: vec![Picture::from_image("target".into(), &target()).unwrap()],
+                    threshold: 800,
+                    timeout_ms: if case == "review" { 180 } else { 3000 },
+                    poll_ms: if case == "review" { 250 } else { 150 },
+                    region: None,
+                }),
+                tap(66),
+            ],
+            ..Default::default()
+        };
+        let id = task.id;
+        let (command, reply) =
+            crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &output);
+        let (tx, rx) = mpsc::channel();
+        let mut captures = 0;
+        let mut slices = 0;
+        platform::accessibility::with_busy_provider(|| {
+            assert!(!run_with_executor(
+                command,
+                &rx,
+                &Arc::new(RwLock::new(TaskBook { tasks: vec![task] })),
+                &Default::default(),
+                &Default::default(),
+                &binding,
+                &output,
+                &Default::default(),
+                |workflow, round, commands, binding, snapshot, gate, status, current| {
+                    slices += 1;
+                    assert!(slices <= 2 + 2 * expected_pauses, "{case}");
+                    let watcher = (case == "settle" && slices == 1).then(|| {
+                        let binding = binding.clone();
+                        std::thread::spawn(move || {
+                            let until = Instant::now() + Duration::from_secs(3);
+                            while RUNTIME.read()[&id].phase != "等待画面刷新" {
+                                assert!(Instant::now() < until, "image step never started");
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            binding.set_test_foreground(false);
+                        })
+                    });
+                    let outcome = execute_slice(
+                        workflow,
+                        round,
+                        commands,
+                        binding,
+                        snapshot,
+                        gate,
+                        status,
+                        current,
+                        |_, check| {
+                            check()?;
+                            captures += 1;
+                            if captures <= first_miss {
+                                return Ok(blank());
+                            }
+                            if captures <= first_miss + expected_pauses - before_capture {
+                                // Even a matching image must be discarded on focus loss.
+                                binding.set_test_foreground(false);
+                            }
+                            Ok(frame.clone())
+                        },
+                    );
+                    if let Some(watcher) = watcher {
+                        watcher.join().unwrap();
+                    }
+                    if slices <= 2 * expected_pauses {
+                        assert!(
+                            matches!(outcome.result, Ok(Progress::Waiting(_))),
+                            "{case} {:?}",
+                            outcome.result
+                        );
+                        assert!(round.awaiting_focus() && !gate.automatic_paused());
+                        assert_eq!(captures, first_miss + slices.div_ceil(2) - before_capture);
+                        assert!(reply.try_recv().is_err());
+                        assert_keys(&root, if slices == 1 { b"A" } else { b"" });
+                        if slices % 2 == 0 {
+                            match case {
+                                "resume" | "settle" | "review" | "twice" => {
+                                    binding.set_test_foreground(true)
+                                }
+                                "expired" => {
+                                    round.expire_focus_wait();
+                                    binding.set_test_foreground(true);
+                                }
+                                "cancel" => gate.cancel_navigation(),
+                                "stop" => tx.send(AppCommand::StopTask(id)).unwrap(),
+                                "rebind" => binding.bind_hidden_for_test(root.0),
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                    outcome
+                },
+            ));
+        });
+        let view = RUNTIME.write().remove(&id).unwrap();
+        assert!(!view.active && !output.automatic_paused());
+        assert_eq!(
+            reply.try_recv().unwrap().is_ok(),
+            matches!(case, "resume" | "settle" | "review" | "twice")
+        );
+        let expected: &[u8] = match case {
+            "resume" | "settle" | "review" | "twice" => b"BAB",
+            "expired" => b"AB",
+            _ => b"",
+        };
+        assert_keys(&root, expected);
+        let completed = expected.iter().filter(|&&key| key == b'B').count();
+        assert_eq!(
+            captures,
+            first_miss + expected_pauses - before_capture + completed
+        );
+        assert_eq!(
+            (view.runs, view.skipped),
+            (completed as u64, u64::from(case == "expired"))
+        );
+        let mut events = Vec::new();
+        let mut msg = MSG::default();
+        while unsafe {
+            PeekMessageW(&mut msg, root.0, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE).as_bool()
+        } {
+            events.push(msg.message);
+        }
+        assert_eq!(
+            events,
+            [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP].repeat(completed),
+            "{case}"
+        );
     }
 }
 
@@ -432,6 +955,11 @@ fn persistent_image(interval_ms: u32, repeat_count: u32, navigation: bool) {
     let id = task.id;
     let (tx, rx) = mpsc::channel();
     let mut captures = 0;
+    let expected = if repeat_count == 0 {
+        2
+    } else {
+        repeat_count as usize
+    };
     let mut ended: Option<Instant> = None;
     let status = RwLock::new(String::new());
     let gate = Arc::new(OutputGate::default());
@@ -453,9 +981,20 @@ fn persistent_image(interval_ms: u32, repeat_count: u32, navigation: bool) {
         &status,
         |workflow, round, commands, binding, snapshot, output, status, current| {
             if let Some(reply) = &reply {
-                assert_eq!(round.follow.is_some(), captures == 0);
-                if captures == 1 {
-                    reply.try_recv().unwrap().unwrap();
+                assert!(round.follow.is_some());
+                if captures == 0 {
+                    assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                } else if captures == 1 {
+                    reply
+                        .try_recv()
+                        .expect("first round must have replied")
+                        .unwrap();
+                    assert_eq!(RUNTIME.read()[&id].finished_rounds(), 1);
+                } else {
+                    assert!(matches!(
+                        reply.try_recv(),
+                        Err(mpsc::TryRecvError::Disconnected)
+                    ));
                 }
             }
             let outcome = execute_slice(
@@ -470,7 +1009,7 @@ fn persistent_image(interval_ms: u32, repeat_count: u32, navigation: bool) {
                 |_, check| {
                     check()?;
                     captures += 1;
-                    assert!(captures <= 2);
+                    assert!(captures <= expected);
                     if let Some(end) = ended {
                         let elapsed = end.elapsed();
                         eprintln!("end of final action to next capture: {elapsed:?}");
@@ -492,14 +1031,23 @@ fn persistent_image(interval_ms: u32, repeat_count: u32, navigation: bool) {
         }
     ));
     let v = RUNTIME.write().remove(&id).unwrap();
-    assert_eq!((captures, v.runs, v.skipped), (2, 2, 0));
+    if let Some(reply) = reply {
+        assert!(matches!(
+            reply.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    assert_eq!(
+        (captures, v.runs, v.skipped),
+        (expected, expected as u64, 0)
+    );
     assert_eq!(v.total_runs, (repeat_count != 0).then_some(repeat_count));
     assert_eq!(matches!(v.source, Source::Navigation(_)), navigation);
     assert!(!v.active && v.next_due.is_none());
     if repeat_count == 0 {
         assert!(status.read().contains("已停止"));
     }
-    assert_keys(&root, b"ABAB");
+    assert_keys(&root, &b"AB".repeat(expected));
 }
 
 #[test]
@@ -508,8 +1056,9 @@ fn same_image_can_trigger_each_round_after_final_action() {
     persistent_image(100, 0, false);
 }
 #[test]
-fn navigation_uses_configured_repeats_and_releases_after_first_round() {
+fn navigation_replies_once_after_first_round_even_for_continuous_tasks() {
     persistent_image(100, 2, true);
+    persistent_image(100, 10, true);
     persistent_image(100, 0, true);
 }
 #[test]

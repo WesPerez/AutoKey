@@ -16,6 +16,7 @@ use std::{
 use thiserror::Error;
 
 mod bounded;
+mod correlation;
 use bounded::{find_template_above_threshold, BoundedSamples};
 
 thread_local! { static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) }; }
@@ -68,15 +69,12 @@ const LARGE_TEXTURED_COARSE_CANDIDATES: usize = 3;
 const TEXTURED_COARSE_CANDIDATES: usize = 5;
 const COARSE_CANDIDATE_POOL_MULTIPLIER: usize = 8;
 const LARGE_COARSE_TEMPLATE_AREA: u64 = 1024;
-const COARSE_REFINE_MIN_THRESHOLD: f32 = 0.75;
-const COARSE_REFINE_SCORE_FLOOR: f32 = 0.55;
-const COARSE_REFINE_SCORE_MARGIN: f32 = 0.35;
 const SPARSE_REFINE_TEMPLATE_AREA: u64 = 1024;
 const SPARSE_REFINE_CANDIDATES: usize = 32;
 const REFINE_MARGIN: u32 = 16;
 const EXACT_GRAY_MAX_POSITIONS: u64 = 100_000;
 const EXACT_INDEX_MAX_BUCKET_POSITIONS: usize = 250_000;
-const PERFECT_SCORE_THRESHOLD: f32 = 1.0 - 1e-6;
+const PERFECT_SCORE_THRESHOLD: f32 = 1.0;
 const MAX_PREPARED_SCALE_BYTES: usize = 32 * 1024 * 1024;
 // Separate from the retained-scale budget: a cache miss must not turn a
 // user-provided scale into a multi-gigabyte temporary allocation.
@@ -369,6 +367,14 @@ enum PreparedTarget {
 }
 
 impl RgbFrame {
+    /// Click templates need variation in the same channel the matcher sees.
+    pub fn has_luminance_detail(&self) -> bool {
+        let mut values = self.pixels.chunks_exact(3).map(luminance);
+        values
+            .next()
+            .is_some_and(|first| values.any(|v| v != first))
+    }
+
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, String> {
         let expected = width as usize * height as usize * 3;
         if pixels.len() != expected {
@@ -604,19 +610,18 @@ impl PreparedDetector {
             .iter()
             .filter(|target| matches!(target, PreparedTarget::Template { .. }))
             .count();
-        let pool_workers = template_worker_count(template_workers, template_job_count);
+        // Large templates can share the same pool across horizontal bands.
+        let tiled = targets.iter().any(|target| {
+            matches!(target,
+            PreparedTarget::Template { template,.. } if template.pixels.len() >= 1024
+                && template.width.max(template.height) <= 128 && !template.is_flat())
+        });
+        let pool_workers = template_worker_count(
+            template_workers,
+            template_job_count.max(if tiled { 4 } else { 0 }),
+        );
         let template_pool = (pool_workers > 1)
-            .then(|| {
-                ThreadPoolBuilder::new()
-                    .num_threads(pool_workers)
-                    .thread_name(|index| format!("screen-watch-template-{index}"))
-                    .start_handler(|_| enter_background_work_mode())
-                    .build()
-                    .map(Arc::new)
-                    .map_err(|err| DetectError::TemplateWorkerPool {
-                        message: err.to_string(),
-                    })
-            })
+            .then(|| template_pool(pool_workers))
             .transpose()?;
         Ok(Self {
             targets,
@@ -625,23 +630,106 @@ impl PreparedDetector {
         })
     }
 
+    /// Convert a visible rectangle directly to the immutable scan format.
+    pub fn rgba_region(&self, frame: &image::RgbaImage, bounds: [u32; 4]) -> GrayFrameCache {
+        let mut cache = GrayFrameCache::from_rgba_region(frame, bounds);
+        cache.pool.clone_from(&self.template_pool);
+        cache
+    }
+
     pub fn run(&self, frame: &RgbFrame) -> Vec<Match> {
-        self.run_with_optional_ocr_rows(frame, None, &[])
+        self.run_with_optional_ocr_rows(frame, None, &[], None)
+    }
+
+    /// A workflow needs just the highest-scoring template. A perfect match
+    /// rules out all later alternatives, but an earlier image can still tie
+    /// after normalization (for example after a brightness shift).
+    pub fn best_alternative(&self, cache: &GrayFrameCache) -> Option<Match> {
+        let jobs: Vec<_> = self
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, PreparedTarget::Template { .. }))
+            .collect();
+        for (i, &(_, target)) in jobs.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
+            let PreparedTarget::Template {
+                template,
+                scales,
+                name,
+                id,
+                ..
+            } = target
+            else {
+                continue;
+            };
+            if !scales.iter().any(|s| is_identity_scale(s.scale))
+                || !should_try_exact_gray(cache.full(), template)
+            {
+                continue;
+            }
+            if let Some(hit) = find_template_exact_gray_bounded(cache.full(), template, u64::MAX) {
+                for &(_, earlier) in &jobs[..i] {
+                    if let Some(tie) = detect_prepared_template(cache, None, earlier, 1.0) {
+                        return Some(tie);
+                    }
+                }
+                return Some(template_match(name, id.as_deref(), hit));
+            }
+        }
+        run_template_jobs(
+            cache,
+            &jobs,
+            self.template_workers,
+            self.template_pool.as_deref(),
+            true,
+        )
+        .into_iter()
+        .filter_map(|(_, hit)| hit)
+        .reduce(|a, b| if b.score > a.score { b } else { a })
     }
 
     /// Monitoring needs one current match per template, even across overlapping
     /// visible regions. Do not repeatedly search already validated targets.
     pub fn run_excluding(&self, frame: &RgbFrame, matched: &[&str]) -> Vec<Match> {
-        self.run_with_optional_ocr_rows(frame, None, matched)
+        self.run_with_optional_ocr_rows(frame, None, matched, None)
+    }
+
+    pub fn templates_excluding(&self, cache: &GrayFrameCache, matched: &[&str]) -> Vec<Match> {
+        let jobs: Vec<_> = self
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| {
+                matches!(target, PreparedTarget::Template { name, id, .. }
+                if !matched.contains(&id.as_deref().unwrap_or(name)))
+            })
+            .collect();
+        run_template_jobs(
+            cache,
+            &jobs,
+            self.template_workers,
+            self.template_pool.as_deref(),
+            false,
+        )
+        .into_iter()
+        .filter_map(|(_, hit)| hit)
+        .collect()
     }
 
     /// Revalidate prior locations against CURRENT pixels with the same scoring.
     /// Useful for stationary targets while unrelated animation changes the frame.
     pub fn run_at_previous(&self, frame: &RgbFrame, previous: &[Match]) -> Vec<Match> {
+        self.templates_at_previous(&GrayFrameCache::from_rgb(frame), previous)
+    }
+
+    pub fn templates_at_previous(&self, frame: &GrayFrameCache, previous: &[Match]) -> Vec<Match> {
         if previous.is_empty() {
             return Vec::new();
         }
-        let gray = GrayFrame::from_rgb(frame);
+        let gray = frame.full();
         let mut hits = Vec::new();
         for target in &self.targets {
             let PreparedTarget::Template {
@@ -685,15 +773,21 @@ impl PreparedDetector {
                 {
                     continue;
                 }
-                let score = score_template_at(
-                    &gray,
-                    template,
-                    template.is_flat(),
-                    template.mean_and_energy(),
-                    x,
-                    y,
-                    None,
-                );
+                // Preserve the full-search score at an unchanged location,
+                // including for a threshold of exactly 1.0.
+                let score = if gray_template_matches_at(gray, template, x, y) {
+                    1.0
+                } else {
+                    score_template_at(
+                        gray,
+                        template,
+                        template.is_flat(),
+                        template.mean_and_energy(),
+                        x,
+                        y,
+                        None,
+                    )
+                };
                 if score >= *threshold {
                     let mut hit = old.clone();
                     hit.score = score;
@@ -712,15 +806,36 @@ impl PreparedDetector {
             .count()
     }
 
+    /// Whether at least one enabled template can be searched in a visible ROI.
+    /// OCR and pixel targets do not count because the image workflow uses templates only.
+    pub fn any_template_fits_in(&self, width: u32, height: u32) -> bool {
+        self.targets.iter().any(|target| {
+            let PreparedTarget::Template {
+                template, scales, ..
+            } = target
+            else {
+                return false;
+            };
+            scales
+                .iter()
+                .any(|scale| scaled_template_fits(width, height, template, scale.scale))
+        })
+    }
+
     /// AutoKey click adapter: the primary result is exactly `run`. Only clicks
     /// additionally reject a comparable, spatially separate copy of the target.
     /// Both consumers use the same pixels, prepared templates and scoring.
     pub fn run_for_click(&self, frame: &RgbFrame) -> Vec<(Match, bool)> {
-        let hits = self.run(frame);
-        if hits.is_empty() {
-            return Vec::new();
-        }
-        let gray = GrayFrame::from_rgb(frame);
+        let cache = GrayFrameCache::from_rgb(frame);
+        let hits = self.run_with_optional_ocr_rows(frame, None, &[], Some(&cache));
+        self.check_clicks(&cache, hits)
+    }
+
+    pub fn click_templates(&self, cache: &GrayFrameCache) -> Vec<(Match, bool)> {
+        self.check_clicks(cache, self.templates_excluding(cache, &[]))
+    }
+
+    fn check_clicks(&self, cache: &GrayFrameCache, hits: Vec<Match>) -> Vec<(Match, bool)> {
         hits.into_iter()
             .map(|hit| {
                 let ambiguous = self.targets.iter().any(|target| {
@@ -750,7 +865,7 @@ impl PreparedDetector {
                                 &owned
                             }
                         };
-                        has_separate_peak(&gray, template, &hit)
+                        has_separate_peak(cache, template, &hit)
                     })
                 });
                 (hit, ambiguous)
@@ -759,7 +874,7 @@ impl PreparedDetector {
     }
 
     pub fn run_with_ocr_rows(&self, frame: &RgbFrame, ocr_rows: &[OcrTextRow]) -> Vec<Match> {
-        self.run_with_optional_ocr_rows(frame, Some(ocr_rows), &[])
+        self.run_with_optional_ocr_rows(frame, Some(ocr_rows), &[], None)
     }
 
     fn run_with_optional_ocr_rows(
@@ -767,6 +882,7 @@ impl PreparedDetector {
         frame: &RgbFrame,
         ocr_rows: Option<&[OcrTextRow]>,
         matched: &[&str],
+        cache: Option<&GrayFrameCache>,
     ) -> Vec<Match> {
         let mut hits = vec![None; self.targets.len()];
         let mut template_jobs = Vec::new();
@@ -809,11 +925,22 @@ impl PreparedDetector {
             }
         }
 
+        if template_jobs.is_empty() {
+            return hits.into_iter().flatten().collect();
+        }
+        let owned;
+        let cache = if let Some(cache) = cache {
+            cache
+        } else {
+            owned = GrayFrameCache::from_rgb(frame);
+            &owned
+        };
         for (index, hit) in run_template_jobs(
-            frame,
+            cache,
             &template_jobs,
             self.template_workers,
             self.template_pool.as_deref(),
+            false,
         ) {
             hits[index] = hit;
         }
@@ -1007,7 +1134,8 @@ fn find_template_scaled_with_cache(
 ) -> Option<TemplateMatch> {
     let mut best: Option<TemplateMatch> = None;
     for scale in scales {
-        if !scaled_template_fits(frame_cache.full(), base_template, *scale) {
+        let frame = frame_cache.full();
+        if !scaled_template_fits(frame.width, frame.height, base_template, *scale) {
             continue;
         }
         let owned_template;
@@ -1104,16 +1232,20 @@ fn flatten_ocr_box(points: &[[f32; 2]]) -> Option<[u32; 4]> {
 }
 
 fn run_template_jobs(
-    frame: &RgbFrame,
+    frame_cache: &GrayFrameCache,
     jobs: &[(usize, &PreparedTarget)],
     template_workers: usize,
     template_pool: Option<&ThreadPool>,
+    exact_checked: bool,
 ) -> Vec<(usize, Option<Match>)> {
     if jobs.is_empty() {
         return Vec::new();
     }
-    let frame_cache = GrayFrameCache::from_rgb(frame);
-    let exact_index = ExactGrayIndex::for_jobs(frame_cache.full(), jobs);
+    let exact_index = if exact_checked {
+        None
+    } else {
+        ExactGrayIndex::for_jobs(frame_cache.full(), jobs)
+    };
     let worker_count = template_worker_count(template_workers, jobs.len());
     if worker_count <= 1 {
         return jobs
@@ -1121,13 +1253,12 @@ fn run_template_jobs(
             .map(|(index, target)| {
                 (
                     *index,
-                    detect_prepared_template(&frame_cache, exact_index.as_ref(), target),
+                    detect_prepared_template(frame_cache, exact_index.as_ref(), target, 0.0),
                 )
             })
             .collect();
     }
 
-    let frame_cache = &frame_cache;
     let exact_index = exact_index.as_ref();
     let cancellation = CANCEL.with(|slot| slot.borrow().clone());
     let pool = template_pool.expect("parallel template work requires a worker pool");
@@ -1138,7 +1269,7 @@ fn run_template_jobs(
                 let work = || {
                     (
                         *index,
-                        detect_prepared_template(frame_cache, exact_index, target),
+                        detect_prepared_template(frame_cache, exact_index, target, 0.0),
                     )
                 };
                 if let Some(flag) = &cancellation {
@@ -1149,6 +1280,36 @@ fn run_template_jobs(
             })
             .collect()
     })
+}
+
+// AutoKey serializes frame scans, including all parked image waits. Share
+// each bounded pool across their detectors and retire it with the last user.
+fn template_pool(workers: usize) -> Result<Arc<ThreadPool>, DetectError> {
+    use std::sync::{Mutex, Weak};
+    static SHARED: [Mutex<Weak<ThreadPool>>; 3] = [const { Mutex::new(Weak::new()) }; 3];
+    let build = || {
+        ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|index| format!("screen-watch-template-{index}"))
+            .start_handler(|_| enter_background_work_mode())
+            .build()
+            .map(Arc::new)
+            .map_err(|err| DetectError::TemplateWorkerPool {
+                message: err.to_string(),
+            })
+    };
+    if !(2..=4).contains(&workers) {
+        return build();
+    }
+    let mut weak = SHARED[workers - 2]
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(pool) = weak.upgrade() {
+        return Ok(pool);
+    }
+    let pool = build()?;
+    *weak = Arc::downgrade(&pool);
+    Ok(pool)
 }
 
 fn template_worker_count(template_workers: usize, template_job_count: usize) -> usize {
@@ -1165,6 +1326,7 @@ fn detect_prepared_template(
     frame_cache: &GrayFrameCache,
     exact_index: Option<&ExactGrayIndex>,
     target: &PreparedTarget,
+    minimum: f32,
 ) -> Option<Match> {
     let PreparedTarget::Template {
         name,
@@ -1176,13 +1338,14 @@ fn detect_prepared_template(
     else {
         return None;
     };
+    let threshold = threshold.max(minimum);
     let trace = std::env::var_os("SCREENWATCH_TEMPLATE_TRACE").is_some();
     let started = trace.then(Instant::now);
     let hit = find_prepared_template_scaled_with_cache(
         frame_cache,
         template,
         scales,
-        Some(*threshold),
+        Some(threshold),
         exact_index,
     );
     if let Some(started) = started {
@@ -1196,18 +1359,19 @@ fn detect_prepared_template(
         );
     }
     let hit = hit?;
-    if hit.score < *threshold {
-        return None;
-    }
-    Some(Match {
+    (hit.score >= threshold).then(|| template_match(name, id.as_deref(), hit))
+}
+
+fn template_match(name: &str, id: Option<&str>, hit: TemplateMatch) -> Match {
+    Match {
         target: name.to_string(),
-        target_id: id.as_deref().unwrap_or(name).to_string(),
+        target_id: id.unwrap_or(name).to_string(),
         kind: "template".to_string(),
         score: hit.score,
         box_xyxy: hit.box_xyxy,
         scale: Some(hit.scale),
         text: None,
-    })
+    }
 }
 
 fn find_prepared_template_scaled_with_cache(
@@ -1219,7 +1383,8 @@ fn find_prepared_template_scaled_with_cache(
 ) -> Option<TemplateMatch> {
     let mut best: Option<TemplateMatch> = None;
     for prepared in scales {
-        if !scaled_template_fits(frame_cache.full(), base_template, prepared.scale) {
+        let frame = frame_cache.full();
+        if !scaled_template_fits(frame.width, frame.height, base_template, prepared.scale) {
             continue;
         }
         let owned_template;
@@ -1260,13 +1425,18 @@ fn find_prepared_template_scaled_with_cache(
     best
 }
 
-// Click-only uniqueness validation. Rolling sums use O(frame width) memory;
-// ordered deviations and a Cauchy bound reject impossible locations early.
-// Primary matching/scoring stays in the unmodified Screen Watch run path.
-fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bool {
+// Click-only uniqueness validation. Reuse the shared integral for large
+// searches. Small windows use rolling column sums and a projection bound.
+fn has_separate_peak(cache: &GrayFrameCache, template: &GrayFrame, hit: &Match) -> bool {
+    let frame = cache.full();
     let (tw, th) = (template.width, template.height);
     if tw > frame.width || th > frame.height {
         return false;
+    }
+    let cutoff = (hit.score as f64 - 0.03).max(0.0);
+    if !template.is_flat() && correlation::worthwhile(frame, template, cutoff as f32) {
+        return correlation::search(cache, template, cutoff as f32, Some(hit)).is_some()
+            || cancelled();
     }
     let count = (tw * th) as f64;
     let mean = template.pixels.iter().map(|v| *v as f64).sum::<f64>() / count;
@@ -1274,13 +1444,16 @@ fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bo
         .pixels
         .iter()
         .enumerate()
-        .map(|(i, v)| (i as u32 % tw, i as u32 / tw, *v as f64 - mean))
+        .map(|(i, v)| {
+            let offset = (i as u32 / tw * frame.width + i as u32 % tw) as usize;
+            (offset, *v as f64 - mean)
+        })
         .collect();
-    let energy = samples.iter().map(|s| s.2 * s.2).sum::<f64>();
+    let energy = samples.iter().map(|s| s.1 * s.1).sum::<f64>();
     if energy <= f32::EPSILON as f64 {
         return true;
     }
-    samples.sort_unstable_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+    samples.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
     let mut sum = vec![0.0; frame.width as usize];
     let mut square = vec![0.0; frame.width as usize];
     for y in 0..th {
@@ -1290,7 +1463,9 @@ fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bo
             square[x as usize] += v * v;
         }
     }
-    let cutoff = (hit.score as f64 - 0.03).max(0.0);
+    let filter = bounded::Projection::prepare(&samples, energy, cutoff as f32);
+    let mut stats = vec![(0.0, 0.0); (frame.width - tw + 1) as usize];
+    let mut candidates = vec![true; stats.len()];
     for y in 0..=frame.height - th {
         if cancelled() {
             return true;
@@ -1310,6 +1485,22 @@ fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bo
                 total += sum[(x + tw - 1) as usize] - sum[(x - 1) as usize];
                 sq += square[(x + tw - 1) as usize] - square[(x - 1) as usize];
             }
+            let avg = total / count;
+            stats[x as usize] = (avg, (sq - total * avg).max(0.0));
+        }
+        // Same conservative screen as the full-resolution search. Use
+        // rolling statistics to avoid allocating another full integral image.
+        if let Some(filter) = &filter {
+            filter.screen_row(frame, y, &mut candidates, |x| {
+                let (mean, energy) = stats[x as usize];
+                (mean as f32, energy as f32)
+            });
+        }
+        for (x, &(avg, frame_energy)) in stats.iter().enumerate() {
+            if !candidates[x] || frame_energy <= f32::EPSILON as f64 {
+                continue;
+            }
+            let x = x as u32;
             if x < hit.box_xyxy[2]
                 && x + tw > hit.box_xyxy[0]
                 && y < hit.box_xyxy[3]
@@ -1317,16 +1508,12 @@ fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bo
             {
                 continue;
             }
-            let avg = total / count;
-            let frame_energy = (sq - total * avg).max(0.0);
-            if frame_energy <= f32::EPSILON as f64 {
-                continue;
-            }
+            let base = (y * frame.width + x) as usize;
             let denominator = (frame_energy * energy).sqrt();
             let (mut dot, mut left_t, mut left_f) = (0.0, energy, frame_energy);
             let mut rejected = false;
-            for (i, &(tx, ty, t)) in samples.iter().enumerate() {
-                let f = frame.pixel(x + tx, y + ty) as f64 - avg;
+            for (i, &(offset, t)) in samples.iter().enumerate() {
+                let f = frame.pixels[base + offset] as f64 - avg;
                 dot += t * f;
                 left_t -= t * t;
                 left_f -= f * f;
@@ -1346,12 +1533,17 @@ fn has_separate_peak(frame: &GrayFrame, template: &GrayFrame, hit: &Match) -> bo
     false
 }
 
-fn scaled_template_fits(frame: &GrayFrame, template: &GrayFrame, scale: f64) -> bool {
+fn scaled_template_fits(
+    frame_width: u32,
+    frame_height: u32,
+    template: &GrayFrame,
+    scale: f64,
+) -> bool {
     let Some((width, height)) = scaled_dimensions(template.width, template.height, scale) else {
         return false;
     };
-    width <= frame.width
-        && height <= frame.height
+    width <= frame_width
+        && height <= frame_height
         && (is_identity_scale(scale)
             || scaled_gray_frame_bytes(template, scale)
                 .is_some_and(|bytes| bytes <= MAX_SCALED_TEMPLATE_BYTES))
@@ -1365,32 +1557,32 @@ fn find_template_best_gray_adaptive(
     if cancelled() {
         return None;
     }
-    let fast = find_template_best_gray_fast(frame_cache, template, threshold);
-    if cancelled() {
-        return None;
-    }
-    let Some(threshold) = threshold.filter(|t| t.is_finite()) else {
-        return fast;
+    let Some(cutoff) = threshold.filter(|v| v.is_finite()) else {
+        return find_template_best_gray_fast(frame_cache, template);
     };
-    if fast
-        .as_ref()
-        .is_some_and(|hit| hit.score >= threshold.max(0.95))
-        || template.is_flat()
-    {
-        return fast;
+    let frame = frame_cache.full();
+    if template.is_flat() {
+        // Constant monitor targets have no correlation. Their integral
+        // difference score is cheap to evaluate at every location.
+        return find_template_best_gray_in_region_cached(
+            frame,
+            template,
+            0,
+            0,
+            frame.width,
+            frame.height,
+            frame_cache.integral_for_factor(1.0),
+        );
     }
-    // Coarse and sparse scores rank candidates; neither is an upper bound.
-    // A failed fast search must not discard a valid full-resolution location.
-    let cutoff = fast
-        .as_ref()
-        .map_or(threshold, |hit| hit.score.max(threshold));
-    find_template_above_threshold(frame_cache, template, cutoff).or(fast)
+    // Only an exact match can win without checking other positions. A coarse
+    // candidate, even above 95%, places no bound on the full-resolution score.
+    find_template_exact_gray_bounded(frame, template, EXACT_GRAY_MAX_POSITIONS)
+        .or_else(|| find_template_above_threshold(frame_cache, template, cutoff))
 }
 
 fn find_template_best_gray_fast(
     frame_cache: &GrayFrameCache,
     template: &GrayFrame,
-    threshold: Option<f32>,
 ) -> Option<TemplateMatch> {
     let frame = frame_cache.full();
     if should_try_exact_gray(frame, template) {
@@ -1436,7 +1628,6 @@ fn find_template_best_gray_fast(
 
     let mut best: Option<TemplateMatch> = None;
     let coarse_integral = frame_cache.integral_for_factor(factor);
-    let min_refine_score = coarse_refine_min_score(threshold);
     for coarse_template in &coarse_templates {
         if coarse_template.frame.width == 0
             || coarse_template.frame.height == 0
@@ -1460,12 +1651,6 @@ fn find_template_best_gray_fast(
             candidate_limit,
             coarse_integral,
         ) {
-            if min_refine_score
-                .map(|minimum| loc.score < minimum)
-                .unwrap_or(false)
-            {
-                continue;
-            }
             if let Some(hit) = refine_template_match(
                 frame,
                 template,
@@ -1498,18 +1683,6 @@ fn should_try_exact_gray(frame: &GrayFrame, template: &GrayFrame) -> bool {
         return false;
     }
     true
-}
-
-fn coarse_refine_min_score(threshold: Option<f32>) -> Option<f32> {
-    let threshold = threshold?;
-    if !threshold.is_finite() || threshold < COARSE_REFINE_MIN_THRESHOLD {
-        return None;
-    }
-    Some(
-        (threshold - COARSE_REFINE_SCORE_MARGIN)
-            .max(COARSE_REFINE_SCORE_FLOOR)
-            .min(threshold),
-    )
 }
 
 #[cfg(test)]
@@ -1979,15 +2152,13 @@ fn refine_template_match(
     )
 }
 
+fn luminance(rgb: &[u8]) -> f32 {
+    0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2])
+}
+
 impl GrayFrame {
     fn from_rgb(frame: &RgbFrame) -> Self {
-        let pixels = frame
-            .pixels
-            .chunks_exact(3)
-            .map(|rgb| {
-                0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2])
-            })
-            .collect();
+        let pixels = frame.pixels.chunks_exact(3).map(luminance).collect();
         Self {
             width: frame.width,
             height: frame.height,
@@ -2105,9 +2276,9 @@ impl GrayFrame {
     }
 
     fn is_flat(&self) -> bool {
-        let (_, energy) = self.mean_and_energy();
-        let variance = energy / self.pixels.len().max(1) as f32;
-        variance.sqrt() < 1.0
+        // Low contrast still carries positional information. Only uniform
+        // templates are eligible for brightness-only difference matching.
+        self.constant_value().is_some()
     }
 
     fn constant_value(&self) -> Option<f32> {
@@ -2121,7 +2292,9 @@ impl GrayFrame {
     }
 }
 
-struct GrayFrameCache {
+/// An immutable frame with lazy, shared statistics for template-only scans.
+pub struct GrayFrameCache {
+    pool: Option<Arc<ThreadPool>>,
     full: GrayFrame,
     half: OnceLock<Option<GrayFrame>>,
     quarter: OnceLock<Option<GrayFrame>>,
@@ -2132,8 +2305,32 @@ struct GrayFrameCache {
 
 impl GrayFrameCache {
     fn from_rgb(frame: &RgbFrame) -> Self {
-        let full = GrayFrame::from_rgb(frame);
+        Self::new(GrayFrame::from_rgb(frame))
+    }
+
+    /// The caller has already split the frame at opaque/covered boundaries.
+    fn from_rgba_region(frame: &image::RgbaImage, [l, t, r, b]: [u32; 4]) -> Self {
+        assert!(l < r && t < b && r <= frame.width() && b <= frame.height());
+        let (width, height) = (r - l, b - t);
+        let mut pixels = vec![0.; width as usize * height as usize];
+        for (row, y) in pixels.chunks_exact_mut(width as usize).zip(t..b) {
+            let offset = (y as usize * frame.width() as usize + l as usize) * 4;
+            let input = &frame.as_raw()[offset..offset + row.len() * 4];
+            for (dst, rgba) in row.iter_mut().zip(input.chunks_exact(4)) {
+                *dst = luminance(rgba);
+            }
+        }
+        Self::new(GrayFrame {
+            width,
+            height,
+            pixels,
+            ..Default::default()
+        })
+    }
+
+    fn new(full: GrayFrame) -> Self {
         Self {
+            pool: None,
             full,
             half: OnceLock::new(),
             quarter: OnceLock::new(),
@@ -2475,7 +2672,7 @@ fn normalized_cross_correlation(
 ) -> f32 {
     let (template_mean, template_energy) = template_stats;
     if template_energy <= f32::EPSILON {
-        return flat_difference_score(frame, template, left, top);
+        return -1.0;
     }
     let (window_mean, window_energy) = if let Some(integral) = integral {
         integral.window_mean_and_energy(left, top, template.width, template.height)
@@ -2497,6 +2694,9 @@ fn normalized_cross_correlation(
         }
         (window_mean as f32, window_energy as f32)
     };
+    if window_energy <= f32::EPSILON {
+        return -1.0;
+    }
     let mut numerator = 0.0f64;
     for ty in 0..template.height {
         for tx in 0..template.width {
@@ -2504,9 +2704,6 @@ fn normalized_cross_correlation(
             let template_delta = template.pixel(tx, ty) as f64 - template_mean as f64;
             numerator += window_delta * template_delta;
         }
-    }
-    if window_energy <= f32::EPSILON {
-        return flat_difference_score(frame, template, left, top);
     }
     (numerator / ((window_energy as f64).sqrt() * (template_energy as f64).sqrt())).clamp(-1.0, 1.0)
         as f32
@@ -2947,6 +3144,60 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "pure-memory click timing on a 2049 x 1152 frame"]
+    fn benchmark_click_budget() {
+        for size in [22, 44, 64, 80] {
+            let template = seeded_textured_template(size, size + 6, 71);
+            let mut random = 113u32;
+            let mut frame = RgbFrame::new(
+                2049,
+                1152,
+                (0..2049 * 1152 * 3)
+                    .map(|_| {
+                        random ^= random << 13;
+                        random ^= random >> 17;
+                        random ^= random << 5;
+                        random as u8
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let mut changed = template.clone();
+            for (index, value) in changed.pixels.iter_mut().enumerate() {
+                if index % 7 == 0 {
+                    *value = 255 - *value;
+                }
+            }
+            paste(&mut frame.pixels, frame.width, 820, 617, &changed);
+            for threshold in [0.6, 0.8] {
+                let config: WatchConfig = serde_json::from_value(serde_json::json!({
+                    "targets":[{"kind":"template","name":"test","path":"test","threshold":threshold,"scales":1.0}]
+                })).unwrap();
+                let detector =
+                    PreparedDetector::from_config_with_loader(
+                        &config,
+                        "",
+                        |_| Ok(template.clone()),
+                    )
+                    .unwrap();
+                let start = std::time::Instant::now();
+                let hits = detector.run_for_click(&frame);
+                if threshold == 0.6 {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].0.box_xyxy, [820, 617, 820 + size, 623 + size]);
+                    assert!(!hits[0].1);
+                } else {
+                    assert!(hits.is_empty());
+                }
+                println!(
+                    "click size={size} threshold={threshold} elapsed={:?} hits={hits:?}",
+                    start.elapsed()
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "pure-memory release timing"]
     fn benchmark_reliable_search() {
         for size in [22, 44, 128] {
@@ -3017,13 +3268,189 @@ mod tests {
         let cache = super::GrayFrameCache::from_rgb(&seeded_textured_template(400, 300, 23));
         super::with_cancellation(flag, || {
             assert!(super::find_template_above_threshold(&cache, &template, 0.9).is_none());
+            assert!(super::find_template_above_threshold(&cache, &template, 0.6).is_none());
             assert!(super::cancelled());
         });
         assert!(!super::cancelled());
     }
 
     #[test]
-    fn large_template_constant_window_keeps_difference_score() {
+    fn tiled_scores_agree_with_full_pixels_at_seams_and_threshold() {
+        let rgb = seeded_textured_template(33, 32, 41);
+        let t = super::GrayFrame::from_rgb(&rgb);
+        let mut changed = rgb.clone();
+        for pixel in changed.pixels.iter_mut().step_by(11) {
+            *pixel = 255 - *pixel;
+        }
+        // 128-wide FFT tiles advance by 96 columns and 97 rows.
+        for (x, y) in [(0, 0), (95, 96), (96, 97), (137, 82), (198, 100)] {
+            let mut frame = flat_template(231, 132, 0);
+            let mut state = 71u32;
+            for byte in &mut frame.pixels {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *byte = state as u8;
+            }
+            paste(&mut frame.pixels, 231, x, y, &changed);
+            let cache = super::GrayFrameCache::from_rgb(&frame);
+            let score = super::normalized_cross_correlation(
+                cache.full(),
+                &t,
+                t.mean_and_energy(),
+                x,
+                y,
+                cache.integral_for_factor(1.),
+            );
+            assert!((0.5..1.).contains(&score));
+            let result = super::correlation::search(&cache, &t, score, None).unwrap();
+            assert_eq!(
+                (result.box_xyxy, result.score),
+                ([x, y, x + 33, y + 32], score)
+            );
+            assert!(super::correlation::search(&cache, &t, score.next_up(), None).is_none());
+        }
+    }
+
+    #[test]
+    fn parallel_bands_keep_topmost_tie_and_detect_a_second_click_location() {
+        let template = seeded_textured_template(53, 47, 39);
+        let config: WatchConfig = serde_json::from_value(serde_json::json!({
+            "template_workers": 4,
+            "targets":[{"kind":"template","name":"test","path":"test","threshold":0.8,"scales":1.0}]
+        }))
+        .unwrap();
+        let detector =
+            PreparedDetector::from_config_with_loader(&config, "", |_| Ok(template.clone()))
+                .unwrap();
+        let mut frame = flat_template(1024, 980, 0);
+        let mut state = 41u32;
+        for byte in &mut frame.pixels {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let mut noisy = template.clone();
+        for p in noisy.pixels.iter_mut().step_by(27) {
+            *p = 255 - *p;
+        }
+        for (x, y) in [(955, 85), (3, 921)] {
+            paste(&mut frame.pixels, 1024, x, y, &noisy);
+        }
+        let image = image::RgbaImage::from_fn(1024, 980, |x, y| {
+            let i = ((y * 1024 + x) * 3) as usize;
+            image::Rgba([
+                frame.pixels[i],
+                frame.pixels[i + 1],
+                frame.pixels[i + 2],
+                255,
+            ])
+        });
+        let cache = detector.rgba_region(&image, [0, 0, 1024, 980]);
+        let found = detector.click_templates(&cache);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.box_xyxy, [955, 85, 1008, 132]);
+        assert!(found[0].1);
+        assert_eq!(found, detector.run_for_click(&frame));
+        assert_eq!(Some(found[0].0.clone()), detector.best_alternative(&cache));
+    }
+
+    #[test]
+    fn textured_targets_never_match_blank_pixels_even_at_previous_locations() {
+        for (size, dark, light) in [
+            (16, 120, 136),
+            (40, 128, 129),
+            (80, 120, 136),
+            (120, 120, 136),
+        ] {
+            let mut template = flat_template(size, size, dark);
+            for pixel in template.pixels.chunks_exact_mut(3).step_by(2) {
+                pixel.fill(light);
+            }
+            let config: WatchConfig = serde_json::from_value(serde_json::json!({
+                "targets":[{"kind":"template","name":"test","path":"test","threshold":0.9,"scales":1.0}]
+            })).unwrap();
+            let detector =
+                PreparedDetector::from_config_with_loader(&config, "", |_| Ok(template.clone()))
+                    .unwrap();
+            let mut frame = flat_template(256, 256, 128);
+            let blank = super::GrayFrameCache::from_rgb(&frame);
+            assert!(detector.click_templates(&blank).is_empty(), "size={size}");
+            assert!(detector.best_alternative(&blank).is_none());
+            assert!(detector.templates_excluding(&blank, &[]).is_empty());
+            paste(&mut frame.pixels, 256, 13, 11, &template);
+            let previous = detector.run(&frame);
+            assert_eq!(previous.len(), 1);
+            assert_eq!(detector.run_at_previous(&frame, &previous), previous);
+            assert!(detector.templates_at_previous(&blank, &previous).is_empty());
+        }
+    }
+
+    #[test]
+    fn alternatives_consider_the_best_full_resolution_position_at_any_threshold() {
+        // Nine close matches crowd out the correct odd-pixel location at
+        // reduced resolution. A global brightness shift defeats byte equality.
+        fn pattern(seed: u32, shift: i32, noise: i32) -> RgbFrame {
+            let mut t = flat_template(16, 16, 0);
+            for (i, pixel) in t.pixels.chunks_exact_mut(3).enumerate() {
+                let (x, y) = (i as u32 % 16, i as u32 / 16);
+                let v = 35 + (x * (37 + seed) + y * (13 + seed) + x * y * 7 + seed * 33) % 180;
+                pixel
+                    .fill((v as i32 + shift + if (x + y) % 2 == 0 { noise } else { -noise }) as u8);
+            }
+            t
+        }
+        let mut frame = flat_template(1280, 720, 0);
+        let distractor = pattern(0, 7, 14);
+        for i in 0..9 {
+            paste(&mut frame.pixels, 1280, 50 + i * 56, 40, &distractor);
+        }
+        paste(&mut frame.pixels, 1280, 1001, 531, &pattern(0, 7, 0));
+        paste(&mut frame.pixels, 1280, 800, 120, &pattern(16, 7, 9));
+        let cache = super::GrayFrameCache::from_rgb(&frame);
+        for threshold in [0.9, 0.99] {
+            let config: WatchConfig = serde_json::from_value(serde_json::json!({
+                "template_workers":2,
+                "targets":[
+                    {"kind":"template","name":"a","path":"a","threshold":threshold,"scales":1.0},
+                    {"kind":"template","name":"b","path":"b","threshold":threshold,"scales":1.0}
+                ]
+            }))
+            .unwrap();
+            let detector = PreparedDetector::from_config_with_loader(&config, "", |path| {
+                Ok(pattern(if path.ends_with("a") { 0 } else { 16 }, 0, 0))
+            })
+            .unwrap();
+            let hit = detector.best_alternative(&cache).unwrap();
+            assert_eq!(hit.target, "a", "threshold={threshold} {hit:?}");
+            assert_eq!(hit.box_xyxy, [1001, 531, 1017, 547]);
+            assert!(hit.score > 0.9999);
+        }
+    }
+
+    #[test]
+    fn tiled_search_rejects_blank_windows_and_checks_separate_click_peaks() {
+        let template = seeded_textured_template(64, 64, 71);
+        let t = super::GrayFrame::from_rgb(&template);
+        let mut frame = flat_template(220, 132, 128);
+        let cache = super::GrayFrameCache::from_rgb(&frame);
+        assert!(super::find_template_above_threshold(&cache, &t, 0.5).is_none());
+        let config: WatchConfig = serde_json::from_value(serde_json::json!({
+            "targets":[{"kind":"template","name":"test","path":"test","threshold":0.6,"scales":1.0}]
+        }))
+        .unwrap();
+        let detector =
+            PreparedDetector::from_config_with_loader(&config, "", |_| Ok(template.clone()))
+                .unwrap();
+        paste(&mut frame.pixels, 220, 10, 9, &template);
+        assert!(!detector.run_for_click(&frame)[0].1);
+        paste(&mut frame.pixels, 220, 156, 68, &template);
+        assert!(detector.run_for_click(&frame)[0].1);
+    }
+
+    #[test]
+    fn large_textured_template_cannot_match_a_constant_window() {
         let target = super::GrayFrame {
             width: 512,
             height: 512,
@@ -3033,9 +3460,7 @@ mod tests {
             ..Default::default()
         };
         let cache = super::GrayFrameCache::from_rgb(&flat_template(512, 512, 120));
-        let expected = super::flat_difference_score(cache.full(), &target, 0, 0);
-        let hit = super::find_template_above_threshold(&cache, &target, 0.625).unwrap();
-        assert!((hit.score - expected).abs() < 1e-6);
+        assert!(super::find_template_above_threshold(&cache, &target, 0.625).is_none());
     }
 
     #[test]
@@ -3062,7 +3487,7 @@ mod tests {
                     ));
                 }
             }
-            for threshold in [0.5, 0.9, 0.98, 0.9999] {
+            for threshold in [0.5, 0.6, 0.8, 0.9, 0.98, 0.9999] {
                 let hit = super::find_template_above_threshold(&cache, &template, threshold);
                 assert_eq!(
                     hit.is_some(),
@@ -3407,6 +3832,9 @@ mod tests {
 
         assert_eq!(pool.current_num_threads(), 2);
         assert!(Arc::ptr_eq(pool, clone.template_pool.as_ref().unwrap()));
+        let one = super::template_pool(2).unwrap();
+        let two = super::template_pool(2).unwrap();
+        assert!(Arc::ptr_eq(&one, &two));
         assert_eq!(detector, clone);
     }
 

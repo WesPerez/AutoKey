@@ -1,7 +1,10 @@
 pub mod background;
 pub mod counts;
+mod text;
+pub(crate) use text::serve as serve_text_monitor;
 pub mod ui;
 use crate::image_match::{rgb_frame, run_detection, scan_delay, MATCH_BUSY};
+pub use text::TextTarget;
 
 use crate::{
     config::Config,
@@ -60,6 +63,7 @@ pub struct Target {
 #[serde(default)]
 pub struct Settings {
     pub targets: Vec<Target>,
+    pub texts: Vec<TextTarget>,
     pub interval_ms: u32,
     pub threshold: u16,
     pub cooldown_ms: u32,
@@ -72,6 +76,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             targets: Vec::new(),
+            texts: Vec::new(),
             interval_ms: 250,
             threshold: 900,
             cooldown_ms: 1000,
@@ -85,14 +90,22 @@ impl Default for Settings {
 impl Settings {
     pub fn sanitize(&mut self) {
         self.targets.truncate(MAX_TARGETS);
+        self.texts.truncate(MAX_TARGETS);
+        self.texts
+            .retain(|t| !t.value.trim().is_empty() && t.value.chars().count() <= text::MAX_CHARS);
         self.interval_ms = self.interval_ms.clamp(250, 60000);
         self.threshold = self.threshold.clamp(500, 1000);
         self.cooldown_ms = self.cooldown_ms.clamp(250, 60000);
         self.volume = self.volume.min(100);
         self.sound_ms = self.sound_ms.clamp(100, 5000);
     }
+    fn same_targets(&self, other: &Self) -> bool {
+        self.threshold == other.threshold
+            && self.targets == other.targets
+            && self.texts == other.texts
+    }
     pub fn has_targets(&self) -> bool {
-        self.targets.iter().any(|t| t.enabled)
+        self.targets.iter().any(|t| t.enabled) || self.texts.iter().any(|t| t.enabled)
     }
     pub fn add(&mut self, picture: Picture) -> Result<u64> {
         if let Some(target) = self.targets.iter().find(|t| t.picture.png == picture.png) {
@@ -163,9 +176,16 @@ struct Detector {
     match_ms: u64,
     diagnostic_ms: u64,
     hit_details: String,
+    ocr: Option<text::Worker>,
+    image_error: Option<String>,
+    text_error: Option<String>,
+    text_ms: u64,
+    text_count: usize,
 }
 impl Detector {
-    fn prepare(settings: &Settings) -> Result<Self> {
+    fn prepare_images(
+        settings: &Settings,
+    ) -> Result<Option<Arc<screen_watch_detector::detect::PreparedDetector>>> {
         ensure!(settings.targets.len() <= MAX_TARGETS, "监控图片数量超限");
         ensure!(
             settings
@@ -184,15 +204,28 @@ impl Detector {
             ensure!(pixels <= 2_000_000, "监控模板总像素不能超过 200 万");
             frames.push((target.id, rgb_frame(image)));
         }
-        let prepared = crate::image_match::prepare(frames, settings.threshold)?;
+        crate::image_match::prepare(frames, settings.threshold)
+    }
+    fn prepare(settings: &Settings) -> Result<Self> {
+        let ocr = text::Worker::prepare(settings)?;
+        let (prepared, image_error) = match Self::prepare_images(settings) {
+            Ok(prepared) => (prepared, None),
+            Err(e) if ocr.is_some() => (None, Some(format!("图片监控不可用：{e:#}"))),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             prepared,
+            image_error,
             previous: None,
             matches: vec![],
             tracked: vec![],
             match_ms: 0,
             diagnostic_ms: 0,
             hit_details: String::new(),
+            ocr,
+            text_error: None,
+            text_ms: 0,
+            text_count: 0,
         })
     }
     fn scan(
@@ -204,6 +237,7 @@ impl Detector {
         if self.previous.as_ref() == Some(&frame) {
             self.match_ms = 0;
             self.diagnostic_ms = 0;
+            self.text_ms = 0;
             return Ok((self.matches.clone(), true));
         }
         // Keep the exact synchronous upstream matcher off the session's control
@@ -211,36 +245,64 @@ impl Detector {
         // overlapping old/new scans or an unbounded queue after rapid restarts.
         let prepared = self.prepared.clone();
         let tracked = self.tracked.clone();
-        let (frame, matches, match_ms, diagnostic_ms) = run_detection(
-            MATCH_BUSY.clone(),
-            move || {
-                let started = Instant::now();
-                let matches = prepared
-                    .map(|p| crate::image_match::scan_visible(&p, &frame, false, &tracked))
-                    .transpose();
-                let matches = match matches {
-                    Ok(found) => found
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(h, _)| h)
-                        .collect::<Vec<_>>(),
-                    Err(error) => return Err(error),
-                };
-                let match_ms = started.elapsed().as_millis() as u64;
-                let diagnostic_started = Instant::now();
-                if matches.is_empty() {
-                    crate::image_match::record_miss(&frame, false);
-                }
-                Ok((
-                    frame,
-                    matches,
-                    match_ms,
-                    diagnostic_started.elapsed().as_millis() as u64,
-                ))
-            },
-            &mut check,
-        )??;
+        let record_miss = self.ocr.is_none();
+        let (frame, matches, match_ms, diagnostic_ms) = if let Some(prepared) = prepared {
+            run_detection(
+                MATCH_BUSY.clone(),
+                move || -> Result<_> {
+                    let started = Instant::now();
+                    let matches = crate::image_match::scan_visible(
+                        &prepared,
+                        &frame,
+                        crate::image_match::ScanMode::Monitor,
+                        &tracked,
+                    )?
+                    .into_iter()
+                    .map(|(hit, _)| hit)
+                    .collect::<Vec<_>>();
+                    let match_ms = started.elapsed().as_millis() as u64;
+                    let diagnostic_started = Instant::now();
+                    if record_miss && matches.is_empty() {
+                        crate::image_match::record_miss(&frame, false);
+                    }
+                    Ok((
+                        frame,
+                        matches,
+                        match_ms,
+                        diagnostic_started.elapsed().as_millis() as u64,
+                    ))
+                },
+                &mut check,
+            )??
+        } else {
+            (frame, vec![], 0, 0)
+        };
         check()?;
+        let mut text_error = None;
+        let mut text_ids = Vec::new();
+        let mut text_ms = 0;
+        let frame = if let Some(ocr) = &self.ocr {
+            let start = Instant::now();
+            let (frame, found) = ocr.scan(frame, &mut check)?;
+            check()?;
+            text_ms = start.elapsed().as_millis() as u64;
+            match found {
+                Ok(ids) => text_ids = ids,
+                Err(e) if self.prepared.is_some() => {
+                    text_error = Some(format!("文字识别不可用：{e:#}"));
+                }
+                Err(e) => return Err(e),
+            }
+            frame
+        } else {
+            frame
+        };
+        // Commit both sets of hits together. Interrupted scans must leave
+        // the previous frame and its hit list paired.
+        check()?;
+        self.text_ms = text_ms;
+        self.text_error = text_error;
+        self.text_count = text_ids.len();
         self.match_ms = match_ms;
         self.diagnostic_ms = diagnostic_ms;
         self.hit_details = matches
@@ -261,13 +323,24 @@ impl Detector {
         }
         self.matches = matches
             .into_iter()
-            .filter_map(|m| m.target_id.parse().ok())
+            .filter_map(|m| m.target_id.parse::<u64>().ok())
+            .chain(text_ids)
             .collect();
         let mut seen = std::collections::BTreeSet::new();
         self.matches.retain(|id| seen.insert(*id));
         // One source only; retain at most the upstream per-frame cache budget.
-        self.previous = (frame.len() <= 32 * 1024 * 1024).then_some(frame);
+        self.previous =
+            (self.text_error.is_none() && frame.len() <= 32 * 1024 * 1024).then_some(frame);
         Ok((self.matches.clone(), false))
+    }
+    fn summary(&self) -> String {
+        let images = self.matches.len().saturating_sub(self.text_count);
+        match (images, self.text_count) {
+            (0, 0) => "监控中 · 暂未命中".into(),
+            (n, 0) => format!("命中 {n} 张图片"),
+            (0, n) => format!("命中 {n} 段文字"),
+            (i, t) => format!("命中 {i} 张图片、{t} 段文字"),
+        }
     }
 }
 
@@ -399,9 +472,7 @@ impl Session {
                             config.read().image_monitor.clone()
                         };
                         settings.sanitize();
-                        if prepared_settings.as_ref().is_none_or(|old: &Settings| {
-                            old.targets != settings.targets || old.threshold != settings.threshold
-                        }) {
+                        if prepared_settings.as_ref().is_none_or(|old: &Settings| !old.same_targets(&settings)) {
                             detector = match Detector::prepare(&settings) {
                                 Ok(detector) => Some(detector),
                                 Err(error) => {
@@ -414,7 +485,7 @@ impl Session {
                         }
                         if !settings.has_targets() || detector.is_none() {
                             if !settings.has_targets() {
-                                STATUS.write().message = "粘贴图片后自动监控".into();
+                                STATUS.write().message = "添加图片或文字后自动监控".into();
                             }
                             worker_stop.wait(Duration::from_millis(500));
                             continue;
@@ -430,8 +501,10 @@ impl Session {
                             );
                             Ok(())
                         };
+                        let mut capture_ms = 0;
                         let scan = (|| -> Result<_> {
                             let frame = capture(&binding, &snapshot, &mut check)?;
+                            capture_ms = started.elapsed().as_millis() as u64;
                             detector
                                 .as_mut()
                                 .unwrap()
@@ -443,9 +516,21 @@ impl Session {
                         let mut failed = false;
                         match scan {
                             Ok((hits, cached)) => {
+                                let current = edit_gate.lock();
+                                if preferences.read().selected_config != profile || !binding.is_current(&snapshot) {
+                                    break;
+                                }
+                                let mut current_settings = config.read().image_monitor.clone();
+                                current_settings.sanitize();
+                                if current_settings != settings {
+                                    continue;
+                                }
+                                let result = detector.as_ref().unwrap();
+                                let text_hits = result.text_count;
+                                let summary = result.summary();
                                 if last_scan_log.elapsed()>=Duration::from_secs(10) {
                                     let diagnostic = detector.as_ref().unwrap();
-                                    crate::logging::log_event("image_monitor_scan", &format!("hits={} cached={cached} elapsed_ms={} match_ms={} diagnostic_ms={} interval_ms={} threshold={}",hits.len(),started.elapsed().as_millis(),diagnostic.match_ms,diagnostic.diagnostic_ms,settings.interval_ms,settings.threshold));
+                                    crate::logging::log_event("image_monitor_scan", &format!("hits={} cached={cached} elapsed_ms={} match_ms={} capture_ms={capture_ms} text_hits={text_hits} text_ms={} diagnostic_ms={} interval_ms={} threshold={}",hits.len(),started.elapsed().as_millis(),diagnostic.match_ms,diagnostic.text_ms,diagnostic.diagnostic_ms,settings.interval_ms,settings.threshold));
                                     last_scan_log=Instant::now();
                                 }
 
@@ -453,20 +538,18 @@ impl Session {
                                 let mut status = STATUS.write();
                                 status.elapsed_ms = started.elapsed().as_millis() as u64;
                                 status.cached = cached;
-                                status.message = if hits.is_empty() {
-                                    "监控中 · 暂未命中".into()
-                                } else {
-                                    format!("命中 {} 张图片", hits.len())
-                                };
+                                status.message = result.text_error.as_ref().or(result.image_error.as_ref())
+                                    .unwrap_or(&summary).clone();
                                 if let Some(round) = &round {
                                     counts::record(&profile, &round.hits);
                                 }
                                 drop(status);
+                                drop(current);
                                 if let Some(round) = round {
                                     crate::logging::log_event(
                                         "image_monitor",
                                         &format!(
-                                            "event=round templates={} cached={cached} sound_kind={:?} sound_ms={} gap_ms={} matches={}",
+                                            "event=round targets={} text_hits={text_hits} cached={cached} sound_kind={:?} sound_ms={} gap_ms={} matches={}",
                                             round.hits.len(), settings.sound_kind, settings.sound_ms, settings.cooldown_ms, detector.as_ref().unwrap().hit_details
                                         ),
                                     );
@@ -475,7 +558,7 @@ impl Session {
                                         ensure!(binding.is_current(&snapshot), "监控绑定已改变");
                                         Ok(())
                                     };
-                                    STATUS.write().message = format!("命中 {} 张 · 提示中", round.hits.len());
+                                    STATUS.write().message = format!("{summary} · 提示中");
                                     if settings.sound && settings.volume > 0 {
                                         play_alert(settings.sound_kind, settings.volume, round.sound_until, &worker_stop, round_check);
                                     }

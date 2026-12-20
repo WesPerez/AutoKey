@@ -303,7 +303,7 @@ impl Panel {
                         w.prepare_capture(requested)?;
                         match job {
                             Job::Prompt => w
-                                .scan_prompt(false)
+                                .scan_prompt()
                                 .map(|s| format!("方向预览 {} · 未发送按键", s.text())),
                             Job::Map => w.run(true),
                             Job::Navigate | Job::Startup => w.monitor(),
@@ -477,9 +477,13 @@ impl Panel {
         });
         let enabled = self.options.collect.is_some();
         if self.gate.navigating() {
-            theme::hint(ui, "寻路或后续任务执行中，自动按键暂不输出。");
+            theme::hint(ui, "寻路或后续任务首轮执行中，自动按键暂缓输出。");
         } else if enabled {
-            ui.label("到点采集，发完四个方向后开启自动按键，继续等待紫点。");
+            ui.label(if self.options.follow.is_some() {
+                "方向发完，后续任务首轮结束后开启自动按键。"
+            } else {
+                "到点采集，发完四个方向后开启自动按键。"
+            });
         } else {
             theme::hint(ui, "采集键留空时到点后等待下一个紫点。");
         }
@@ -499,9 +503,9 @@ impl Panel {
                         .suffix(" 次"),
                 )
                 .on_hover_text(
-                    "识别不全且尚未输入方向时，等待 3 秒复核位置并重按采集键。设为 0 可关闭。",
+                    "方向未连续确认且画面持续不完整时，等待 3 秒复核位置再采集。冲突或手动接手后不重试。设为 0 可关闭。",
                 );
-                theme::hint(ui, "箭头不全时等 3 秒再采集");
+                theme::hint(ui, "未确认时等 3 秒复核");
             });
             let book = self.tasks.book.read();
             let selected = book
@@ -557,15 +561,17 @@ impl Panel {
             if missing {
                 ui.colored_label(
                     Color32::from_rgb(186, 79, 0),
-                    "原后续任务已删除，启动前请重新选择。",
+                    "原后续任务已删除，采集后将跳过编排。",
                 );
             } else if uses_mouse {
                 ui.colored_label(
                     Color32::from_rgb(170, 74, 0),
                     "按任务设置循环，每轮可能操作真实鼠标。",
                 );
+            } else if selected.is_some() {
+                ui.weak("首轮识图超时也会恢复按键。后续轮次照常运行。");
             } else {
-                ui.weak("按任务设置的次数和间隔运行，首轮结束后恢复按键输出。");
+                ui.weak("可选择一个已保存的编排任务。");
             }
         });
         ui.separator();

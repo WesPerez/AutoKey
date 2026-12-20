@@ -330,14 +330,18 @@ try {
     if (-not (Get-Content -LiteralPath $appLog -Raw).Contains('clean shutdown complete')) { throw "normal shutdown log missing" }
     if (Test-Path -LiteralPath (Join-Path $appData 'AutoKey\logs\active-session.txt')) { throw "session marker not cleared on normal exit" }
     $diagnosticContent = Get-Content -LiteralPath $appLog -Raw
-    if ($diagnosticContent -notmatch '\[\d{4}-\d{2}-\d{2}T[^\]]+Z\] unix_ms=\d+ pid=\d+ level=INFO' -or
+    $clock = [regex]::Match($diagnosticContent, '\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+08:00)\] unix_ms=(\d+) pid=\d+ level=INFO')
+    if (-not $clock.Success -or
         -not $diagnosticContent.Contains('schema=1') -or
         -not $diagnosticContent.Contains('per_press_logging=false')) { throw 'diagnostic format or policy missing' }
+    $loggedTime = [DateTimeOffset]::ParseExact($clock.Groups[1].Value, "yyyy-MM-dd'T'HH:mm:ss.fffzzz", [Globalization.CultureInfo]::InvariantCulture)
+    if ($loggedTime.ToUnixTimeMilliseconds() -ne [long]$clock.Groups[2].Value) { throw 'diagnostic timestamp mismatch' }
     if ((Get-Item -LiteralPath $appLog).Length -gt 4MB) { throw 'diagnostic file exceeded its limit' }
     if ($BackgroundOnly) { Copy-Item -LiteralPath $appLog -Destination (Join-Path $projectRoot 'target\diagnostic-smoke.log') -Force }
 
     [pscustomobject]@{
         PackagedStartupSmoke = $true
+        DiagnosticTime = $clock.Groups[1].Value
         ShortcutPath = $linkPath
         ShortcutTarget = $readBack.TargetPath
         ShortcutArguments = $readBack.Arguments
@@ -389,11 +393,12 @@ finally {
                 $removed = $true
                 break
             } catch {
+                $cleanupError = $_.Exception.Message
                 Start-Sleep -Milliseconds 250
             }
         }
         if (-not $removed) {
-            throw "could not remove smoke-owned root after process exit: $smokeRoot"
+            throw "could not remove smoke-owned root after process exit: $smokeRoot ($cleanupError)"
         }
     }
 }

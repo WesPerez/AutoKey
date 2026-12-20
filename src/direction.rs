@@ -310,15 +310,18 @@ fn finish(owner: u64, vk: u16, require_complete: bool) -> Result<bool> {
     };
     let h = &mut holds[i];
     let lost_focus = require_complete && (h.interrupted || recipient(&h.target) != Some(h.focus));
-    let interrupted = require_complete
-        && (h.ended || crate::release_recovery::passed_input_stamp(vk) != h.passed_at_down);
+    let already_ended = h.ended;
     if !release(h, "up") {
         holds[i].retry.get_or_insert_with(Instant::now);
         anyhow::bail!("系统松键失败，已安排重试");
     }
+    // A handoff during a press is the same recoverable input conflict as
+    // a key already held at down. Never count it as a completed answer.
+    let interrupted = require_complete
+        && (already_ended || crate::release_recovery::passed_input_stamp(vk) != h.passed_at_down);
     holds.swap_remove(i);
     ensure!(!lost_focus, FocusLost);
-    ensure!(!interrupted, "按键 {vk} 被其他输入打断，已停止");
+    ensure!(!interrupted, InputBusy(vk));
     Ok(true)
 }
 #[cfg(test)]
@@ -412,9 +415,8 @@ mod tests {
         assert_eq!(EVENTS.with_borrow_mut(std::mem::take).len(), 2);
         assert!(down(id, b, RIGHT, true).unwrap());
         crate::release_recovery::passed_input(RIGHT, true);
-        assert!(!finish_navigation_key(id, RIGHT)
-            .unwrap_err()
-            .is::<FocusLost>());
+        let conflict = finish_navigation_key(id, RIGHT).unwrap_err();
+        assert_eq!(conflict.downcast_ref::<InputBusy>().unwrap().0, RIGHT);
         crate::release_recovery::passed_input(RIGHT, false);
         assert_eq!(EVENTS.with_borrow_mut(std::mem::take).len(), 1);
         // Simulate losing focus during a press, then regaining focus while

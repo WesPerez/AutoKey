@@ -1,3 +1,4 @@
+mod text;
 use super::*;
 use crate::gui::order::OrderEditor;
 use crate::gui::theme::{self, Icon};
@@ -101,6 +102,7 @@ pub struct Editor {
     message: String,
     error: bool,
     details: bool,
+    texts: text::TextEditor,
     order: OrderEditor,
     #[cfg(test)]
     pub fixture: Option<std::result::Result<Vec<Picture>, String>>,
@@ -208,6 +210,71 @@ impl Editor {
             }
         }
     }
+    fn heading(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        recording: bool,
+        paste: &mut bool,
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            if ui
+                .selectable_label(!self.texts.open, "图片监控")
+                .on_hover_text("匹配已启用的图片")
+                .clicked()
+            {
+                self.texts.open = false;
+            }
+            if ui
+                .selectable_label(self.texts.open, "文字监控")
+                .on_hover_text("输入多段文字，与图片同时监控")
+                .clicked()
+            {
+                self.texts.open = true;
+                self.order.clear();
+                *paste = false;
+            }
+            if self.texts.open {
+                self.texts.licenses(ui);
+            } else {
+                if ui
+                    .add_enabled(
+                        !recording
+                            && self.pending.is_none()
+                            && settings.targets.len() < MAX_TARGETS,
+                        theme::icon_button(
+                            Icon::ClipboardPaste,
+                            theme::ACCENT_BLUE,
+                            "粘贴图片  Ctrl+V",
+                        ),
+                    )
+                    .clicked()
+                {
+                    *paste = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.selected.is_some(),
+                        theme::icon_button(Icon::ZoomIn, theme::TEXT_SECONDARY, "预览选中的图片"),
+                    )
+                    .clicked()
+                {
+                    self.preview = self.selected;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let active = background::enabled();
+                if active {
+                    theme::status_chip(ui, "后台已开启", theme::MINT, theme::MINT_SOFT);
+                } else {
+                    theme::status_chip(ui, "后台已关闭", theme::TEXT_SECONDARY, theme::HEADER_BG);
+                }
+            });
+        })
+        .response
+        .on_hover_text("在托盘菜单切换后台识图");
+    }
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -217,6 +284,7 @@ impl Editor {
     ) {
         if self.profile != profile {
             self.profile = profile.into();
+            self.texts = Default::default();
             self.selected = None;
             self.reveal_selected = false;
             self.message.clear();
@@ -230,12 +298,14 @@ impl Editor {
         self.poll(&mut settings, profile);
         let reveal = std::mem::take(&mut self.reveal_selected);
         let status = STATUS.read().clone();
-        let hits = counts::snapshot(profile);
         let mut action = None;
         let mut paste = false;
         let mut imported_paths = Vec::new();
-        let allow_shortcut =
-            !editing_text(ctx) && !recording && self.preview.is_none() && !self.order.editing();
+        let allow_shortcut = !self.texts.open
+            && !editing_text(ctx)
+            && !recording
+            && self.preview.is_none()
+            && !self.order.editing();
         let epoch = PASTE_EPOCH.load(Ordering::Acquire);
         if allow_shortcut
             && (epoch != self.epoch
@@ -250,398 +320,358 @@ impl Editor {
             .frame(egui::Frame::none().fill(theme::CARD_BG).inner_margin(6.0))
             .show(ctx, |ui| {
                 let compact = ctx.screen_rect().height() < 590.;
-                ui.horizontal(|ui| {
-                    theme::heading(ui, Icon::Images, "图片监控");
-                    if ui
-                        .add_enabled(
-                            !recording
-                                && self.pending.is_none()
-                                && settings.targets.len() < MAX_TARGETS,
-                            theme::icon_button(
-                                Icon::ClipboardPaste,
-                                theme::ACCENT_BLUE,
-                                "粘贴图片  Ctrl+V",
-                            ),
-                        )
-                        .clicked()
-                    {
-                        paste = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            self.selected.is_some(),
-                            theme::icon_button(
-                                Icon::ZoomIn,
-                                theme::TEXT_SECONDARY,
-                                "预览选中的图片",
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.preview = self.selected;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let active = background::enabled();
-                        if active {
-                            theme::status_chip(ui, "后台已开启", theme::MINT, theme::MINT_SOFT);
-                        } else {
-                            theme::status_chip(
-                                ui,
-                                "后台已关闭",
-                                theme::TEXT_SECONDARY,
-                                theme::HEADER_BG,
-                            );
-                        }
-                    });
-                })
-                .response
-                .on_hover_text("在托盘菜单切换后台识图");
-                if self.pending.is_some() {
-                    ui.small("正在读取图片…");
-                } else if !self.message.is_empty() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.message).color(if self.error {
-                            Color32::from_rgb(180, 45, 45)
-                        } else {
-                            Color32::from_rgb(38, 110, 84)
-                        }))
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.message);
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size.y = 22.;
-                    ui.spacing_mut().button_padding.y = 2.;
-                    if ui.button("全部启用").clicked() {
-                        for t in &mut settings.targets {
-                            t.enabled = true;
-                        }
-                    }
-                    if ui.button("全部停用").clicked() {
-                        for t in &mut settings.targets {
-                            t.enabled = false;
-                        }
-                    }
-                    let enabled = settings.targets.iter().filter(|item| item.enabled).count();
-                    ui.colored_label(
-                        theme::TEXT_SECONDARY,
-                        format!(
-                            "已启用 {enabled}  ·  {} / {MAX_TARGETS} 张",
-                            settings.targets.len()
-                        ),
-                    );
-                });
-                let columns = 4;
-                let content_height = if settings.targets.is_empty() {
-                    if compact {
-                        88.0
-                    } else {
-                        145.0
-                    }
+                self.heading(ui, &settings, recording, &mut paste);
+                if self.texts.open {
+                    self.texts.show(ui, &mut settings, profile, self.details);
                 } else {
-                    settings.targets.len().div_ceil(columns) as f32 * 96.0
-                };
-                let gallery_height = content_height.min(
-                    (ui.available_height() - if self.details { 224.0 } else { 138.0 }).max(65.0),
-                );
-                let gallery = egui::ScrollArea::vertical()
-                    .id_salt("monitor_gallery")
-                    .auto_shrink([false, false])
-                    .max_height(gallery_height)
-                    .min_scrolled_height(gallery_height)
-                    .show(ui, |ui| {
-                        ui.set_min_height(gallery_height);
-                        if settings.targets.is_empty() {
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), gallery_height),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().rect(
-                                rect.shrink(1.0),
-                                8.0,
-                                theme::PANEL_BG,
-                                egui::Stroke::new(1.0, theme::BORDER),
-                            );
-                            theme::paint_icon(
-                                ui.painter(),
-                                rect.center() - egui::vec2(0., 13.),
-                                Icon::ImagePlus,
-                                23.,
-                                theme::ACCENT_BLUE,
-                            );
-                            ui.painter().text(
-                                rect.center() + egui::vec2(0., 13.),
-                                egui::Align2::CENTER_CENTER,
-                                "当前配置暂无图片 · 点击粘贴或拖入文件",
-                                egui::FontId::proportional(14.0),
-                                theme::TEXT_SECONDARY,
-                            );
-                            let response = response
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!(
-                                    "当前配置「{profile}」。监控图片随配置切换，可在「配置档」选择其他配置。"
-                                ));
-                            if response.clicked() && !recording {
-                                ctx.memory_mut(|m| {
-                                    if let Some(id) = m.focused() {
-                                        m.surrender_focus(id);
+                    let hits = counts::snapshot(profile);
+                    if self.pending.is_some() {
+                        ui.small("正在读取图片…");
+                    } else if !self.message.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.message).color(if self.error {
+                                Color32::from_rgb(180, 45, 45)
+                            } else {
+                                Color32::from_rgb(38, 110, 84)
+                            }))
+                            .truncate(),
+                        )
+                        .on_hover_text(&self.message);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().interact_size.y = 22.;
+                        ui.spacing_mut().button_padding.y = 2.;
+                        if ui.button("全部启用").clicked() {
+                            for t in &mut settings.targets {
+                                t.enabled = true;
+                            }
+                        }
+                        if ui.button("全部停用").clicked() {
+                            for t in &mut settings.targets {
+                                t.enabled = false;
+                            }
+                        }
+                        let enabled = settings.targets.iter().filter(|item| item.enabled).count();
+                        ui.colored_label(
+                            theme::TEXT_SECONDARY,
+                            format!(
+                                "已启用 {enabled}  ·  {} / {MAX_TARGETS} 张",
+                                settings.targets.len()
+                            ),
+                        );
+                    });
+                    let columns = 4;
+                    let content_height = if settings.targets.is_empty() {
+                        if compact {
+                            88.0
+                        } else {
+                            145.0
+                        }
+                    } else {
+                        settings.targets.len().div_ceil(columns) as f32 * 96.0
+                    };
+                    let gallery_height = content_height.min(
+                        (ui.available_height() - if self.details { 224.0 } else { 138.0 }).max(65.0),
+                    );
+                    let gallery = egui::ScrollArea::vertical()
+                        .id_salt("monitor_gallery")
+                        .auto_shrink([false, false])
+                        .max_height(gallery_height)
+                        .min_scrolled_height(gallery_height)
+                        .show(ui, |ui| {
+                            ui.set_min_height(gallery_height);
+                            if settings.targets.is_empty() {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), gallery_height),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect(
+                                    rect.shrink(1.0),
+                                    8.0,
+                                    theme::PANEL_BG,
+                                    egui::Stroke::new(1.0, theme::BORDER),
+                                );
+                                theme::paint_icon(
+                                    ui.painter(),
+                                    rect.center() - egui::vec2(0., 13.),
+                                    Icon::ImagePlus,
+                                    23.,
+                                    theme::ACCENT_BLUE,
+                                );
+                                ui.painter().text(
+                                    rect.center() + egui::vec2(0., 13.),
+                                    egui::Align2::CENTER_CENTER,
+                                    "当前配置暂无图片 · 点击粘贴或拖入文件",
+                                    egui::FontId::proportional(14.0),
+                                    theme::TEXT_SECONDARY,
+                                );
+                                let response = response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "当前配置「{profile}」。监控图片随配置切换，可在「配置档」选择其他配置。"
+                                    ));
+                                if response.clicked() && !recording {
+                                    ctx.memory_mut(|m| {
+                                        if let Some(id) = m.focused() {
+                                            m.surrender_focus(id);
+                                        }
+                                    });
+                                    paste = true;
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("粘贴图片").clicked() {
+                                        paste = true;
+                                        ui.close_menu();
                                     }
                                 });
-                                paste = true;
                             }
-                            response.context_menu(|ui| {
-                                if ui.button("粘贴图片").clicked() {
-                                    paste = true;
-                                    ui.close_menu();
-                                }
-                            });
-                        }
-                        let total = settings.targets.len();
-                        let card_size = egui::vec2(78.0, 92.0);
-                        egui::Grid::new("monitor_thumbnail_grid")
-                            .spacing(egui::vec2(4.0, 4.0))
-                            .show(ui, |ui| {
-                                for (index, target) in settings.targets.iter_mut().enumerate() {
-                                    if !self.thumbs.get(&target.id).is_some_and(|(png, _)| {
-                                        Arc::ptr_eq(png, &target.picture.png)
-                                    }) {
-                                        if let Ok(image) = target.picture.decode_monitor() {
-                                            // Upload only the preview, not the full original template.
-                                            let thumb = image::DynamicImage::ImageRgba8(image)
-                                                .thumbnail(156, 156)
-                                                .to_rgba8();
-                                            let texture = ctx.load_texture(
-                                                format!("monitor-{}", target.id),
-                                                egui::ColorImage::from_rgba_unmultiplied(
-                                                    [
-                                                        thumb.width() as usize,
-                                                        thumb.height() as usize,
-                                                    ],
-                                                    thumb.as_raw(),
-                                                ),
-                                                egui::TextureOptions::LINEAR,
-                                            );
-                                            self.thumbs.insert(
-                                                target.id,
-                                                (target.picture.png.clone(), texture),
-                                            );
-                                        }
-                                    }
-                                    ui.push_id(target.id, |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            card_size,
-                                            egui::Layout::top_down(egui::Align::Min),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                                                ui.spacing_mut().interact_size =
-                                                    egui::vec2(16.0, 16.0);
-                                                ui.spacing_mut().button_padding =
-                                                    egui::vec2(2.0, 1.0);
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    card_size,
-                                                    egui::Sense::hover(),
-                                                );
-                                                let selected = self.selected == Some(target.id);
-                                                if reveal && selected {
-                                                    ui.scroll_to_rect(rect, None);
-                                                }
-                                                ui.painter().rect(
-                                                    rect,
-                                                    6.0,
-                                                    if selected {
-                                                        theme::ACCENT_BLUE_SOFT
-                                                    } else {
-                                                        Color32::WHITE
-                                                    },
-                                                    egui::Stroke::new(
-                                                        1.0,
-                                                        if selected {
-                                                            theme::ACCENT_BLUE
-                                                        } else {
-                                                            theme::BORDER
-                                                        },
+                            let total = settings.targets.len();
+                            let card_size = egui::vec2(78.0, 92.0);
+                            egui::Grid::new("monitor_thumbnail_grid")
+                                .spacing(egui::vec2(4.0, 4.0))
+                                .show(ui, |ui| {
+                                    for (index, target) in settings.targets.iter_mut().enumerate() {
+                                        if !self.thumbs.get(&target.id).is_some_and(|(png, _)| {
+                                            Arc::ptr_eq(png, &target.picture.png)
+                                        }) {
+                                            if let Ok(image) = target.picture.decode_monitor() {
+                                                // Upload only the preview, not the full original template.
+                                                let thumb = image::DynamicImage::ImageRgba8(image)
+                                                    .thumbnail(156, 156)
+                                                    .to_rgba8();
+                                                let texture = ctx.load_texture(
+                                                    format!("monitor-{}", target.id),
+                                                    egui::ColorImage::from_rgba_unmultiplied(
+                                                        [
+                                                            thumb.width() as usize,
+                                                            thumb.height() as usize,
+                                                        ],
+                                                        thumb.as_raw(),
                                                     ),
+                                                    egui::TextureOptions::LINEAR,
                                                 );
-                                                let image_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(1.0, 1.0),
-                                                    egui::vec2(76.0, 68.0),
+                                                self.thumbs.insert(
+                                                    target.id,
+                                                    (target.picture.png.clone(), texture),
                                                 );
-                                                if let Some((_, texture)) =
-                                                    self.thumbs.get(&target.id)
-                                                {
-                                                    let size = texture.size_vec2();
-                                                    let scale = (image_rect.width() / size.x)
-                                                        .max(image_rect.height() / size.y);
-                                                    let uv_size =
-                                                        image_rect.size() / (size * scale);
-                                                    ui.painter().image(
-                                                        texture.id(),
-                                                        image_rect,
-                                                        egui::Rect::from_center_size(
-                                                            egui::pos2(0.5, 0.5),
-                                                            uv_size,
-                                                        ),
-                                                        if target.enabled {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            Color32::from_white_alpha(100)
-                                                        },
+                                            }
+                                        }
+                                        ui.push_id(target.id, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                card_size,
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                                                    ui.spacing_mut().interact_size =
+                                                        egui::vec2(16.0, 16.0);
+                                                    ui.spacing_mut().button_padding =
+                                                        egui::vec2(2.0, 1.0);
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        card_size,
+                                                        egui::Sense::hover(),
                                                     );
-                                                }
-                                                let number_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(3.0, 3.0),
-                                                    egui::vec2(28.0, 16.0),
-                                                );
-                                                let delete_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(60.0, 2.0),
-                                                    egui::vec2(16.0, 16.0),
-                                                );
-                                                let over_corner =
-                                                    ctx.pointer_latest_pos().is_some_and(|p| {
-                                                        number_rect.contains(p)
-                                                            || delete_rect.contains(p)
-                                                    });
-                                                let response = ui.interact(
-                                                    image_rect,
-                                                    ui.id().with("image"),
-                                                    egui::Sense::click_and_drag(),
-                                                );
-                                                if !over_corner {
-                                                    response.clone().on_hover_text(format!(
-                                                        "{}\n双击预览 · 拖动排序",
-                                                        target.picture.name
-                                                    ));
-                                                }
-                                                response.dnd_set_drag_payload(index);
-                                                if response.clicked() {
-                                                    self.selected = Some(target.id);
-                                                }
-                                                if response.double_clicked() {
-                                                    self.preview = Some(target.id);
-                                                }
-                                                if response.dnd_hover_payload::<usize>().is_some() {
-                                                    ui.painter().rect_stroke(
+                                                    let selected = self.selected == Some(target.id);
+                                                    if reveal && selected {
+                                                        ui.scroll_to_rect(rect, None);
+                                                    }
+                                                    ui.painter().rect(
                                                         rect,
                                                         6.0,
-                                                        egui::Stroke::new(2.0, theme::ACCENT_BLUE),
+                                                        if selected {
+                                                            theme::ACCENT_BLUE_SOFT
+                                                        } else {
+                                                            Color32::WHITE
+                                                        },
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            if selected {
+                                                                theme::ACCENT_BLUE
+                                                            } else {
+                                                                theme::BORDER
+                                                            },
+                                                        ),
                                                     );
-                                                }
-                                                if let Some(from) =
-                                                    response.dnd_release_payload::<usize>()
-                                                {
-                                                    let after =
+                                                    let image_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(1.0, 1.0),
+                                                        egui::vec2(76.0, 68.0),
+                                                    );
+                                                    if let Some((_, texture)) =
+                                                        self.thumbs.get(&target.id)
+                                                    {
+                                                        let size = texture.size_vec2();
+                                                        let scale = (image_rect.width() / size.x)
+                                                            .max(image_rect.height() / size.y);
+                                                        let uv_size =
+                                                            image_rect.size() / (size * scale);
+                                                        ui.painter().image(
+                                                            texture.id(),
+                                                            image_rect,
+                                                            egui::Rect::from_center_size(
+                                                                egui::pos2(0.5, 0.5),
+                                                                uv_size,
+                                                            ),
+                                                            if target.enabled {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                Color32::from_white_alpha(100)
+                                                            },
+                                                        );
+                                                    }
+                                                    let number_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(3.0, 3.0),
+                                                        egui::vec2(28.0, 16.0),
+                                                    );
+                                                    let delete_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(60.0, 2.0),
+                                                        egui::vec2(16.0, 16.0),
+                                                    );
+                                                    let over_corner =
                                                         ctx.pointer_latest_pos().is_some_and(|p| {
-                                                            p.x > image_rect.center().x
+                                                            number_rect.contains(p)
+                                                                || delete_rect.contains(p)
                                                         });
-                                                    action = Some(GalleryEdit::Insert {
-                                                        from: *from,
-                                                        before: index + usize::from(after),
-                                                    });
-                                                }
-                                                response.context_menu(|ui| {
-                                                    if ui.button("预览图片").clicked() {
+                                                    let response = ui.interact(
+                                                        image_rect,
+                                                        ui.id().with("image"),
+                                                        egui::Sense::click_and_drag(),
+                                                    );
+                                                    if !over_corner {
+                                                        response.clone().on_hover_text(format!(
+                                                            "{}\n双击预览 · 拖动排序",
+                                                            target.picture.name
+                                                        ));
+                                                    }
+                                                    response.dnd_set_drag_payload(index);
+                                                    if response.clicked() {
+                                                        self.selected = Some(target.id);
+                                                    }
+                                                    if response.double_clicked() {
                                                         self.preview = Some(target.id);
-                                                        ui.close_menu();
                                                     }
-                                                    if ui.button("粘贴图片").clicked() {
-                                                        paste = true;
-                                                        ui.close_menu();
+                                                    if response.dnd_hover_payload::<usize>().is_some() {
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            6.0,
+                                                            egui::Stroke::new(2.0, theme::ACCENT_BLUE),
+                                                        );
                                                     }
-                                                });
-                                                if let Some(to) =
-                                                    self.order.at(ui, number_rect, index, total)
-                                                {
-                                                    self.selected = Some(target.id);
-                                                    self.reveal_selected = true;
-                                                    action = Some(GalleryEdit::Insert {
-                                                        from: index,
-                                                        before: to + usize::from(to > index),
+                                                    if let Some(from) =
+                                                        response.dnd_release_payload::<usize>()
+                                                    {
+                                                        let after =
+                                                            ctx.pointer_latest_pos().is_some_and(|p| {
+                                                                p.x > image_rect.center().x
+                                                            });
+                                                        action = Some(GalleryEdit::Insert {
+                                                            from: *from,
+                                                            before: index + usize::from(after),
+                                                        });
+                                                    }
+                                                    response.context_menu(|ui| {
+                                                        if ui.button("预览图片").clicked() {
+                                                            self.preview = Some(target.id);
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("粘贴图片").clicked() {
+                                                            paste = true;
+                                                            ui.close_menu();
+                                                        }
                                                     });
-                                                }
-                                                if ui
-                                                    .put(
-                                                        delete_rect,
-                                                        egui::Button::new(
-                                                            egui::RichText::new("×")
-                                                                .size(12.0)
-                                                                .color(Color32::from_rgb(
-                                                                    159, 77, 77,
-                                                                )),
-                                                        )
-                                                        .fill(Color32::from_white_alpha(225)),
-                                                    )
-                                                    .on_hover_text("删除这张图片")
-                                                    .clicked()
-                                                {
-                                                    action = Some(GalleryEdit::Delete(index));
-                                                }
-                                                let enabled_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(3.0, 71.0),
-                                                    egui::vec2(17.0, 18.0),
-                                                );
-                                                ui.put(
-                                                    enabled_rect,
-                                                    egui::Checkbox::new(&mut target.enabled, ""),
-                                                )
-                                                .on_hover_text("启用 / 停用此图片");
-                                                let count =
-                                                    hits.get(&target.id).copied().unwrap_or(0);
-                                                let count_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(21.0, 70.0),
-                                                    egui::vec2(37.0, 20.0),
-                                                );
-                                                ui.put(
-                                                    count_rect,
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("{count} 次"))
-                                                            .size(11.0),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(format!("命中次数：{count}"));
-                                                let reset_rect = egui::Rect::from_min_size(
-                                                    rect.min + egui::vec2(58.0, 70.0),
-                                                    egui::vec2(18.0, 20.0),
-                                                );
-                                                if ui
-                                                    .put(
-                                                        reset_rect,
-                                                        egui::Button::new(
-                                                            egui::RichText::new(
-                                                                char::from(Icon::RotateCcw)
-                                                                    .to_string(),
+                                                    if let Some(to) =
+                                                        self.order.at(ui, number_rect, index, total)
+                                                    {
+                                                        self.selected = Some(target.id);
+                                                        self.reveal_selected = true;
+                                                        action = Some(GalleryEdit::Insert {
+                                                            from: index,
+                                                            before: to + usize::from(to > index),
+                                                        });
+                                                    }
+                                                    if ui
+                                                        .put(
+                                                            delete_rect,
+                                                            egui::Button::new(
+                                                                egui::RichText::new("×")
+                                                                    .size(12.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        159, 77, 77,
+                                                                    )),
                                                             )
-                                                            .font(theme::icon_font(13.))
-                                                            .color(theme::TEXT_SECONDARY),
+                                                            .fill(Color32::from_white_alpha(225)),
                                                         )
-                                                        .frame(false),
+                                                        .on_hover_text("删除这张图片")
+                                                        .clicked()
+                                                    {
+                                                        action = Some(GalleryEdit::Delete(index));
+                                                    }
+                                                    let enabled_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(3.0, 71.0),
+                                                        egui::vec2(17.0, 18.0),
+                                                    );
+                                                    ui.put(
+                                                        enabled_rect,
+                                                        egui::Checkbox::new(&mut target.enabled, ""),
                                                     )
-                                                    .on_hover_text("重置这张图片的命中次数")
-                                                    .clicked()
-                                                {
-                                                    counts::reset(profile, target.id);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    if (index + 1) % columns == 0 {
-                                        ui.end_row();
+                                                    .on_hover_text("启用 / 停用此图片");
+                                                    let count =
+                                                        hits.get(&target.id).copied().unwrap_or(0);
+                                                    let count_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(21.0, 70.0),
+                                                        egui::vec2(37.0, 20.0),
+                                                    );
+                                                    ui.put(
+                                                        count_rect,
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("{count} 次"))
+                                                                .size(11.0),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(format!("命中次数：{count}"));
+                                                    let reset_rect = egui::Rect::from_min_size(
+                                                        rect.min + egui::vec2(58.0, 70.0),
+                                                        egui::vec2(18.0, 20.0),
+                                                    );
+                                                    if ui
+                                                        .put(
+                                                            reset_rect,
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    char::from(Icon::RotateCcw)
+                                                                        .to_string(),
+                                                                )
+                                                                .font(theme::icon_font(13.))
+                                                                .color(theme::TEXT_SECONDARY),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("重置这张图片的命中次数")
+                                                        .clicked()
+                                                    {
+                                                        counts::reset(profile, target.id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if (index + 1) % columns == 0 {
+                                            ui.end_row();
+                                        }
                                     }
-                                }
-                            });
-                    });
-                if ctx
-                    .pointer_latest_pos()
-                    .is_some_and(|p| gallery.inner_rect.contains(p))
-                {
-                    imported_paths = ctx.input(|i| {
-                        i.raw
-                            .dropped_files
-                            .iter()
-                            .filter_map(|file| file.path.clone())
-                            .take(MAX_TARGETS)
-                            .collect()
-                    });
+                                });
+                        });
+                    if ctx
+                        .pointer_latest_pos()
+                        .is_some_and(|p| gallery.inner_rect.contains(p))
+                    {
+                        imported_paths = ctx.input(|i| {
+                            i.raw
+                                .dropped_files
+                                .iter()
+                                .filter_map(|file| file.path.clone())
+                                .take(MAX_TARGETS)
+                                .collect()
+                        });
+                    }
                 }
                 if !compact {
                     ui.add_space(8.);
@@ -715,7 +745,7 @@ impl Editor {
                         });
                     }
                     ui.horizontal(|ui| {
-                        theme::field_label(ui, 52., "匹配阈值");
+                        theme::field_label(ui, 52., if self.texts.open { "图片阈值" } else { "匹配阈值" });
                         crate::gui::normal_numeric_cursor(
                             ui.add(
                                 egui::DragValue::new(&mut settings.threshold)
@@ -732,7 +762,7 @@ impl Editor {
                     ui.colored_label(theme::TEXT_SECONDARY, "等待绑定应用");
                 }
             });
-        if allow_shortcut {
+        if allow_shortcut && !self.texts.open {
             if let Some(index) = settings
                 .targets
                 .iter()
@@ -801,7 +831,11 @@ impl Editor {
             self.preview_texture = None;
         }
         PASTE_ALLOWED.store(
-            !editing_text(ctx) && !recording && self.preview.is_none() && !self.order.editing(),
+            !self.texts.open
+                && !editing_text(ctx)
+                && !recording
+                && self.preview.is_none()
+                && !self.order.editing(),
             Ordering::Release,
         );
     }

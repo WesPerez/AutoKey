@@ -420,7 +420,7 @@ fn clean(value: &str, max: usize) -> String {
 fn record_line(key: &Key, message: &str, epoch: u64) -> Vec<u8> {
     let mut line = format!(
         "[{}] unix_ms={epoch} pid={} level={}",
-        utc_time(epoch),
+        beijing_time(epoch),
         std::process::id(),
         if key.error { "ERROR" } else { "INFO" }
     );
@@ -437,9 +437,10 @@ fn record_line(key: &Key, message: &str, epoch: u64) -> Vec<u8> {
     line.push('\n');
     line.into_bytes()
 }
-// Gregorian civil date from Unix days; UTC avoids locale-dependent timestamps.
-fn utc_time(ms: u64) -> String {
-    let seconds = ms / 1000;
+// Offset only the displayed clock, before splitting days at local midnight.
+// Retention and ordering use the original Unix milliseconds.
+fn beijing_time(ms: u64) -> String {
+    let seconds = ms / 1000 + 8 * 3600;
     let days = (seconds / 86400) as i64 + 719468;
     let era = days / 146097;
     let doe = days - era * 146097;
@@ -451,7 +452,7 @@ fn utc_time(ms: u64) -> String {
     let month = mp + if mp < 10 { 3 } else { -9 };
     year += i64::from(month <= 2);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}+08:00",
         seconds / 3600 % 24,
         seconds / 60 % 60,
         seconds % 60,
@@ -617,8 +618,14 @@ mod tests {
         assert!(text.len() <= LOG_LINE_LIMIT);
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("hello\\n\\r"));
-        assert_eq!(utc_time(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(utc_time(1709164800123), "2024-02-29T00:00:00.123Z");
+        assert_eq!(beijing_time(0), "1970-01-01T08:00:00.000+08:00");
+        assert!(text.starts_with("[2024-02-29T08:00:00.123+08:00] unix_ms=1709164800123 "));
+        assert_eq!(beijing_time(1797609679005), "2026-12-19T00:01:19.005+08:00");
+        assert_eq!(record_epoch(text.as_bytes()), Some(1709164800123));
+        assert_eq!(
+            record_epoch(b"[2024-02-29T00:00:00.123Z] unix_ms=1709164800123 pid=1"),
+            Some(1709164800123)
+        );
         assert_eq!(current_task_step(), None);
         {
             let _one = task_step(5, 1);

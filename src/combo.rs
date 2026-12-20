@@ -18,19 +18,20 @@ pub(crate) struct Chord {
 impl Chord {
     #[cfg(test)]
     pub fn try_start(gate: Arc<OutputGate>, prefix: &[u16], main: u16) -> Option<Self> {
-        Self::try_start_automatic(gate, prefix, Some(main), |_| false)
+        Self::try_start_automatic(gate, prefix, main, false, |_| false)
     }
 
     pub fn try_start_automatic(
         gate: Arc<OutputGate>,
         prefix: &[u16],
-        main: Option<u16>,
+        main: u16,
+        separate_main: bool,
         optional: impl Fn(u16) -> bool,
     ) -> Option<Self> {
         let members = prefix
             .iter()
             .map(|&vk| (vk, optional(vk)))
-            .chain(main.map(|vk| (vk, false)))
+            .chain((!separate_main).then_some((main, false)))
             .collect();
         Self::try_reserve(gate, members, false, main)
     }
@@ -47,19 +48,21 @@ impl Chord {
             .chain([main])
             .map(|vk| (vk, optional(vk)))
             .collect();
-        Self::try_reserve(gate, members, true, Some(main))
+        Self::try_reserve(gate, members, true, main)
     }
 
     fn try_reserve(
         gate: Arc<OutputGate>,
         members: Vec<(u16, bool)>,
         manual: bool,
-        main: Option<u16>,
+        main: u16,
     ) -> Option<Self> {
         let mut seen = [false; 256];
-        if members.iter().any(|&(vk, _)| {
-            !(1..=254).contains(&vk) || std::mem::replace(&mut seen[usize::from(vk)], true)
-        }) {
+        if !(1..=254).contains(&main)
+            || members.iter().any(|&(vk, _)| {
+                !(1..=254).contains(&vk) || std::mem::replace(&mut seen[usize::from(vk)], true)
+            })
+        {
             return None;
         }
         let mut reserved: Vec<_> = members

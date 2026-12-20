@@ -30,97 +30,52 @@ impl Request {
         let matcher = spec.prepare(&mut 0, &mut check)?;
         // Match execution's initial repaint settling period. The editor has
         // already been hidden, so its pixels cannot mask the first target frame.
-        wait(Duration::from_millis(100), &mut check)?;
+        search::wait(Duration::from_millis(100), &mut check)?;
         let started = Instant::now();
-        let deadline = started
-            + Duration::from_millis(u64::from(if self.timeout_ms == 0 {
-                5000
-            } else {
-                self.timeout_ms
-            }));
-        let mut frames = 0u32;
-        loop {
-            check()?;
-            let mut bounded = || {
-                check()?;
-                ensure!(
-                    Instant::now() < deadline,
-                    "验证超时，请保持目标可见或增加最多等待时间"
-                );
-                Ok(())
-            };
-            let frame = match capture(&mut bounded) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    check()?;
-                    if self.timeout_ms == 0 || Instant::now() >= deadline {
-                        return Err(error.context("匹配验证的截图阶段失败"));
-                    }
-                    crate::logging::log_error("workflow_image_verify_capture_retry", &error);
-                    wait(self.retry_delay(deadline), &mut check)?;
-                    continue;
-                }
-            };
-            frames += 1;
-            let hit = locate(&frame, &matcher, self.region, &mut bounded)
-                .context("匹配验证的识图阶段失败")?;
-            check()?;
-            let masked = frame.pixels().any(|p| p.0[3] == 0);
-            if hit.is_none() && self.timeout_ms != 0 && Instant::now() < deadline {
-                wait(self.retry_delay(deadline), &mut check)?;
-                if Instant::now() < deadline {
-                    continue;
-                }
-            }
-            crate::logging::log_event("workflow_image_verify", &format!(
-                "matched={} score={:?} center={:?} ambiguous={} frame={}x{} frames={frames} masked={masked} templates={} threshold={} region={:?} timeout_ms={} poll_ms={} elapsed_ms={}",
-                hit.is_some(), hit.as_ref().map(|h| h.score), hit.as_ref().map(|h| h.center()),
+        let mut search = search::Search::new(self.timeout_ms, false);
+        let (frame, hit) = search.run(
+            &spec,
+            &matcher,
+            None,
+            &mut check,
+            &mut capture,
+            |frame, hit| (frame, hit),
+        )?;
+        let frames = search.frames;
+        let masked = frame.pixels().any(|p| p.0[3] == 0);
+        crate::logging::log_event("workflow_image_verify", &format!(
+                "matched={} candidate={:?} score={:?} center={:?} ambiguous={} frame={}x{} frames={frames} masked={masked} templates={} threshold={} region={:?} timeout_ms={} poll_ms={} elapsed_ms={}",
+                hit.is_some(), hit.as_ref().map(|h| h.candidate), hit.as_ref().map(|h| h.score), hit.as_ref().map(|h| h.center()),
                 hit.as_ref().is_some_and(|h| h.ambiguous), frame.width(), frame.height(),
                 self.pictures.len(), self.threshold, self.region, self.timeout_ms, self.poll_ms,
                 started.elapsed().as_millis()
             ));
-            return Ok(match hit {
-                Some(h) => format!(
-                    "{} {:.2}% · 中心 {:?} · {:.1} ms（仅验证，未点击）",
-                    if self.mode == MatchMode::Presence {
-                        "图片已出现，可继续下一步"
-                    } else if h.ambiguous {
-                        "多个目标，禁止点击"
-                    } else {
-                        "唯一匹配"
-                    },
-                    h.score * 100.0,
-                    h.center(),
-                    started.elapsed().as_secs_f64() * 1000.0
-                ),
-                None => {
-                    crate::image_match::record_miss(&frame, true);
-                    if masked {
-                        "未匹配：目标部分区域被遮挡或超出屏幕，请露出待识别区域后重试（未点击）"
-                            .into()
-                    } else {
-                        "未匹配，请检查模板、相似阈值和限定搜索区域（未点击）".into()
-                    }
+        Ok(match hit {
+            Some(h) => format!(
+                "{} {:.2}% · 候选图 {} · 中心 {:?} · {:.1} ms（仅验证，未点击）",
+                if self.mode == MatchMode::Presence {
+                    "图片已出现，可继续下一步"
+                } else if self.pictures.len() > 1 {
+                    "最高分匹配"
+                } else if h.ambiguous {
+                    "多个目标，禁止点击"
+                } else {
+                    "唯一匹配"
+                },
+                h.score * 100.0,
+                h.candidate,
+                h.center(),
+                started.elapsed().as_secs_f64() * 1000.0
+            ),
+            None => {
+                crate::image_match::record_miss(&frame, true);
+                if masked {
+                    "未匹配：目标部分区域被遮挡或超出屏幕，请露出待识别区域后重试（未点击）".into()
+                } else {
+                    "未匹配，请检查模板、相似阈值和限定搜索区域（未点击）".into()
                 }
-            });
-        }
-    }
-
-    fn retry_delay(&self, deadline: Instant) -> Duration {
-        Duration::from_millis(u64::from(self.poll_ms.clamp(50, 5000)))
-            .min(deadline.saturating_duration_since(Instant::now()))
-    }
-}
-
-fn wait(duration: Duration, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
-    let deadline = Instant::now() + duration;
-    loop {
-        check()?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        })
     }
 }
 
@@ -214,8 +169,85 @@ mod tests {
         for pixel in covered.pixels_mut() {
             pixel[3] = 0;
         }
-        let result = request.run(|| Ok(()), |_| Ok(covered.clone())).unwrap();
-        assert!(result.contains("被遮挡"), "{result}");
+        let error = request.run(|| Ok(()), |_| Ok(covered.clone())).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("放不下任何候选图片"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn verification_uses_the_last_completed_read_at_the_deadline() {
+        for case in ["late_hit", "read_failed", "no_frame", "cancel"] {
+            let (request, empty, frame) = fixture(300);
+            let mut attempts = 0;
+            let cancelled = std::cell::Cell::new(false);
+            let result = request.run(
+                || {
+                    ensure!(!cancelled.get(), "fixture cancelled");
+                    Ok(())
+                },
+                |check| {
+                    attempts += 1;
+                    if attempts == 1 && case != "no_frame" {
+                        return Ok(empty.clone());
+                    }
+                    if attempts == 2 && case == "read_failed" {
+                        bail!("fixture read failure");
+                    }
+                    std::thread::sleep(Duration::from_millis(310));
+                    if case == "cancel" {
+                        cancelled.set(true);
+                    }
+                    if case != "late_hit" {
+                        check()?;
+                        panic!("overdue capture accepted");
+                    }
+                    Ok(frame.clone())
+                },
+            );
+            match case {
+                "late_hit" => assert!(result.unwrap().starts_with("未匹配")),
+                "read_failed" => {
+                    assert!(format!("{:#}", result.unwrap_err()).contains("fixture read failure"))
+                }
+                "no_frame" => assert!(result.unwrap_err().to_string().contains("超时")),
+                "cancel" => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture cancelled")),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_search_area_is_retried_without_counting_a_miss() {
+        let (mut request, empty, frame) = fixture(1500);
+        request.region = Some(Region {
+            x: 91,
+            y: 43,
+            width: 19,
+            height: 17,
+        });
+        let mut hidden = empty.clone();
+        // Even a visible strip is too small for the template.
+        for y in 43..60 {
+            hidden[(92, y)][3] = 0;
+        }
+        let mut frames = [hidden.clone(), frame].into_iter();
+        let result = request
+            .run(|| Ok(()), |_| Ok(frames.next().unwrap()))
+            .unwrap();
+        assert!(result.starts_with("唯一匹配"), "{result}");
+        request.timeout_ms = 0;
+        let result = request.run(|| Ok(()), |_| Ok(hidden.clone())).unwrap_err();
+        assert!(format!("{result:#}").contains("遮挡"));
+        request.region.as_mut().unwrap().width -= 1;
+        let error = request
+            .run(|| Ok(()), |_| panic!("invalid region must fail preflight"))
+            .unwrap_err();
+        assert!(error.to_string().contains("比所有候选图都小"));
     }
 
     #[test]

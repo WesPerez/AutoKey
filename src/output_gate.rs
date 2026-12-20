@@ -179,22 +179,23 @@ impl OutputGate {
     // A prefix can use an existing automatic down. A tapped main still needs
     // its own edge unless another row is sustaining that key.
     // Reserve the rest atomically so a blocked chord never partially acquires keys.
-    pub(crate) fn reserve_automatic_chord(
-        &self,
-        required: &[u16],
-        main: Option<u16>,
-    ) -> Option<Vec<u16>> {
+    pub(crate) fn reserve_automatic_chord(&self, required: &[u16], main: u16) -> Option<Vec<u16>> {
         let mut state = self.state.lock();
         if state.workflow || state.collecting || state.navigating || state.workflow_waiters != 0 {
             return None;
         }
-        if required.iter().any(|&vk| {
+        // A sustained main is owned by the repeat scheduler, so it isn't
+        // among the taps. Check it under the same lock before any prefix.
+        let busy = |vk: u16| {
             let i = usize::from(vk);
-            state.manual_hold[i]
-                || state.manual_combo_intent[i] != 0
-                || state.chord_reserved[i]
-                || (Some(vk) == main && state.automatic_holds[i] != 0 && !state.sustained[i])
-        }) {
+            state.manual_hold[i] || state.manual_combo_intent[i] != 0 || state.chord_reserved[i]
+        };
+        if busy(main)
+            || required.iter().any(|&vk| {
+                let i = usize::from(vk);
+                busy(vk) || (vk == main && state.automatic_holds[i] != 0 && !state.sustained[i])
+            })
+        {
             return None;
         }
         let mut borrowed = Vec::new();
@@ -473,7 +474,7 @@ mod tests {
         drop(lease);
         assert!(gate.automatic_paused());
         assert!(!gate.reserve_chord(&[65], true));
-        assert!(gate.reserve_automatic_chord(&[65], None).is_none());
+        assert!(gate.reserve_automatic_chord(&[65], 83).is_none());
         assert!(!gate
             .auto_down(65, || panic!("output during collection"))
             .unwrap());
@@ -520,7 +521,7 @@ mod tests {
         assert!(!gate
             .auto_down(66, || panic!("a new auto hold starves the workflow"))
             .unwrap());
-        assert!(gate.reserve_automatic_chord(&[67], None).is_none());
+        assert!(gate.reserve_automatic_chord(&[67], 83).is_none());
         gate.auto_up(65, || Ok(())).unwrap();
         let lease = request.try_begin().expect("existing down has drained");
         drop(request);

@@ -18,14 +18,14 @@ pub(crate) fn prepare(
     images: impl IntoIterator<Item = (u64, RgbFrame)>,
     threshold: u16,
 ) -> Result<Option<Arc<PreparedDetector>>> {
-    prepare_with_workers(images, threshold, 2)
-}
+    // Leave CPU time for the foreground application. The same bounded pool
+    // serves monitoring and every workflow, including single-image scans.
+    let workers = std::thread::available_parallelism().map_or(1, |n| match n.get() {
+        1..=2 => 1,
+        3..=7 => 2,
+        _ => 4,
+    });
 
-pub(crate) fn prepare_with_workers(
-    images: impl IntoIterator<Item = (u64, RgbFrame)>,
-    threshold: u16,
-    template_workers: usize,
-) -> Result<Option<Arc<PreparedDetector>>> {
     anyhow::ensure!(
         (500..=1000).contains(&threshold),
         "匹配阈值必须在 50% 到 100% 之间"
@@ -42,7 +42,7 @@ pub(crate) fn prepare_with_workers(
         return Ok(None);
     }
     let config: WatchConfig = serde_json::from_value(serde_json::json!({
-        "template_workers":template_workers.max(1), "targets":targets
+        "template_workers":workers, "targets":targets
     }))?;
     Ok(Some(Arc::new(PreparedDetector::from_config_with_loader(
         &config,
@@ -123,6 +123,9 @@ pub(crate) fn run_detection<T: Send + 'static>(
 /// Derive maximal visible rectangles before matching. Splitting into overlapping
 /// bands preserves templates crossing an arbitrary partition boundary.
 fn visible_regions(frame: &image::RgbaImage) -> Result<Vec<[u32; 4]>> {
+    if frame.as_raw().chunks_exact(4).all(|pixel| pixel[3] != 0) {
+        return Ok(vec![[0, 0, frame.width(), frame.height()]]);
+    }
     let mut covered = Vec::<[u32; 4]>::new();
     let mut active = BTreeMap::<(u32, u32), usize>::new();
     for y in 0..frame.height() {
@@ -187,17 +190,41 @@ fn visible_regions(frame: &image::RgbaImage) -> Result<Vec<[u32; 4]>> {
     Ok(regions)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    Monitor,
+    Presence,
+    Click,
+}
+
+/// No visible rectangle is large enough to search any workflow template.
+#[derive(Debug)]
+pub(crate) struct NoVisibleSearchArea;
+impl std::fmt::Display for NoVisibleSearchArea {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("识图区被遮挡或过小，可见区域放不下任何候选图片")
+    }
+}
+impl std::error::Error for NoVisibleSearchArea {}
+
 pub(crate) fn scan_visible(
     prepared: &PreparedDetector,
     frame: &image::RgbaImage,
-    click: bool,
+    mode: ScanMode,
     previous: &[screen_watch_detector::detect::Match],
 ) -> Result<Vec<(screen_watch_detector::detect::Match, bool)>> {
-    let mut hits = if click || previous.is_empty() {
+    anyhow::ensure!(frame.width() > 0 && frame.height() > 0, "截图为空");
+    let monitor = mode == ScanMode::Monitor;
+    let full = [0, 0, frame.width(), frame.height()];
+    let mut previous_frame = None;
+    let mut hits = if !monitor || previous.is_empty() {
         Vec::new()
     } else {
         prepared
-            .run_at_previous(&rgb_frame(frame.clone()), previous)
+            .templates_at_previous(
+                previous_frame.insert(prepared.rgba_region(frame, full)),
+                previous,
+            )
             .into_iter()
             .filter(|hit| {
                 let [x, y, right, bottom] = hit.box_xyxy;
@@ -206,19 +233,35 @@ pub(crate) fn scan_visible(
             .map(|hit| (hit, false))
             .collect::<Vec<_>>()
     };
-    if !click && hits.len() == prepared.template_count() {
+    if monitor && hits.len() == prepared.template_count() {
         return Ok(hits);
     }
-    for [left, top, right, bottom] in visible_regions(frame)? {
-        let rgb = rgb_frame(
-            image::imageops::crop_imm(frame, left, top, right - left, bottom - top).to_image(),
-        );
-        let found = if click {
-            prepared.run_for_click(&rgb)
+    let visible = visible_regions(frame)?;
+    if !monitor
+        && !visible.iter().any(|[left, top, right, bottom]| {
+            prepared.any_template_fits_in(right - left, bottom - top)
+        })
+    {
+        return Err(NoVisibleSearchArea.into());
+    }
+    for [left, top, right, bottom] in visible {
+        let rect = [left, top, right, bottom];
+        let cache = previous_frame
+            .take()
+            .filter(|_| rect == full)
+            .unwrap_or_else(|| prepared.rgba_region(frame, rect));
+        let found = if mode == ScanMode::Click && prepared.template_count() == 1 {
+            prepared.click_templates(&cache)
+        } else if !monitor {
+            prepared
+                .best_alternative(&cache)
+                .into_iter()
+                .map(|h| (h, false))
+                .collect()
         } else {
             let matched: Vec<_> = hits.iter().map(|(h, _)| h.target_id.as_str()).collect();
             prepared
-                .run_excluding(&rgb, &matched)
+                .templates_excluding(&cache, &matched)
                 .into_iter()
                 .map(|h| (h, false))
                 .collect()
@@ -243,7 +286,7 @@ pub(crate) fn scan_visible(
                 }
             }
         }
-        if !click && hits.len() == prepared.template_count() {
+        if monitor && hits.len() == prepared.template_count() {
             break;
         }
     }

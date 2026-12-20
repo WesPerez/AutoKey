@@ -25,6 +25,16 @@ pub(super) struct Recognition<'a> {
 }
 
 impl Action {
+    pub(super) fn continue_on_miss(&self) -> bool {
+        matches!(
+            self,
+            Self::ImageClick {
+                continue_on_miss: true,
+                ..
+            }
+        )
+    }
+
     pub(super) fn recognition(&self) -> Option<Recognition<'_>> {
         let (pictures, threshold, timeout_ms, poll_ms, region) = match self {
             Self::Find {
@@ -105,7 +115,7 @@ impl Recognition<'_> {
         pixels: &mut u64,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Vec<vision::Template>> {
-        let mut fits = self.mode == MatchMode::Unique || self.region.is_none();
+        let mut fits = self.region.is_none();
         let mut templates = Vec::new();
         for picture in self.pictures {
             check()?;

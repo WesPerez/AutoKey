@@ -6,7 +6,6 @@ use super::*;
 pub(super) struct BoundedSamples {
     positions: Vec<u32>,
     energy: f64,
-    centered_sum: f64,
     blocks: Vec<BoundedBlock>,
     residual_energy: f64,
 }
@@ -29,7 +28,6 @@ impl BoundedSamples {
             .iter()
             .map(|v| (*v as f64 - mean).powi(2))
             .sum();
-        let centered_sum = template.pixels.iter().map(|v| *v as f64 - mean).sum();
         positions.sort_unstable_by(|a, b| {
             (template.pixels[*b as usize] as f64 - mean)
                 .abs()
@@ -66,7 +64,6 @@ impl BoundedSamples {
         Self {
             positions,
             energy,
-            centered_sum,
             blocks,
             residual_energy: residual_energy.max(0.0),
         }
@@ -81,6 +78,9 @@ pub(super) fn find_template_above_threshold(
     let frame = frame_cache.full();
     if template.width > frame.width || template.height > frame.height {
         return None;
+    }
+    if super::correlation::worthwhile(frame, template, threshold) {
+        return super::correlation::search(frame_cache, template, threshold, None);
     }
     let integral = frame_cache.integral_for_factor(1.0)?;
     let samples = template
@@ -106,7 +106,9 @@ pub(super) fn find_template_above_threshold(
             return None;
         }
         if let Some(filter) = &filter {
-            filter.screen_row(frame, integral, template, y, &mut candidates);
+            filter.screen_row(frame, y, &mut candidates, |x| {
+                integral.window_mean_and_energy(x, y, template.width, template.height)
+            });
         }
         'position: for x in 0..=frame.width - template.width {
             if x % 64 == 0 && cancelled() {
@@ -122,59 +124,46 @@ pub(super) fn find_template_above_threshold(
             let (mean, energy) =
                 integral.window_mean_and_energy(x, y, template.width, template.height);
             if energy <= f32::EPSILON {
-                // The production NCC uses a difference score for constant
-                // windows. Its MSE follows directly from template statistics.
-                let delta = mean as f64 - stats.0 as f64;
-                let mse = (samples.energy - 2.0 * delta * samples.centered_sum)
-                    / samples.positions.len() as f64
-                    + delta * delta;
-                if 1.0 - mse.sqrt() / 255.0 + 1e-4 < cutoff {
+                continue;
+            }
+            let denominator = (samples.energy * energy as f64).sqrt();
+            let (mut dot, mut remaining_t, mut remaining_f) = (0.0, samples.energy, energy as f64);
+            // Conservative slack accounts for f32 statistics and summation.
+            let slack = denominator * 1e-4 + 1e-5;
+            if samples.residual_energy < samples.energy * 0.6 {
+                let (mut projected_dot, mut residual_f) = (0.0, energy as f64);
+                for block in &samples.blocks {
+                    let count = (block.width * block.height) as f64;
+                    let sum = integral.region_sum(
+                        &integral.sum,
+                        x + block.x,
+                        y + block.y,
+                        block.width,
+                        block.height,
+                    ) - mean as f64 * count;
+                    projected_dot += block.sum * sum / count;
+                    residual_f -= sum * sum / count;
+                }
+                if projected_dot + (samples.residual_energy * residual_f.max(0.0)).sqrt() + slack
+                    < cutoff * denominator
+                {
                     continue 'position;
                 }
             }
-            if energy > f32::EPSILON {
-                let denominator = (samples.energy * energy as f64).sqrt();
-                let (mut dot, mut remaining_t, mut remaining_f) =
-                    (0.0, samples.energy, energy as f64);
-                // Conservative slack accounts for f32 statistics and summation.
-                let slack = denominator * 1e-4 + 1e-5;
-                if samples.residual_energy < samples.energy * 0.6 {
-                    let (mut projected_dot, mut residual_f) = (0.0, energy as f64);
-                    for block in &samples.blocks {
-                        let count = (block.width * block.height) as f64;
-                        let sum = integral.region_sum(
-                            &integral.sum,
-                            x + block.x,
-                            y + block.y,
-                            block.width,
-                            block.height,
-                        ) - mean as f64 * count;
-                        projected_dot += block.sum * sum / count;
-                        residual_f -= sum * sum / count;
-                    }
-                    if projected_dot
-                        + (samples.residual_energy * residual_f.max(0.0)).sqrt()
-                        + slack
+            let base = (y * frame.width + x) as usize;
+            for (i, &(offset, t)) in offsets.iter().enumerate() {
+                let f = frame.pixels[base + offset] as f64 - mean as f64;
+                dot += t * f;
+                remaining_t -= t * t;
+                remaining_f -= f * f;
+                if i % 16 == 15
+                    && dot + (remaining_t.max(0.0) * remaining_f.max(0.0)).sqrt() + slack
                         < cutoff * denominator
-                    {
-                        continue 'position;
-                    }
-                }
-                let base = (y * frame.width + x) as usize;
-                for (i, &(offset, t)) in offsets.iter().enumerate() {
-                    let f = frame.pixels[base + offset] as f64 - mean as f64;
-                    dot += t * f;
-                    remaining_t -= t * t;
-                    remaining_f -= f * f;
-                    if i % 16 == 15
-                        && dot + (remaining_t.max(0.0) * remaining_f.max(0.0)).sqrt() + slack
-                            < cutoff * denominator
-                    {
-                        continue 'position;
-                    }
+                {
+                    continue 'position;
                 }
             }
-            // Use the unchanged production score for final acceptance.
+            // Re-score each survivor in raster order for consistent rounding.
             let score = normalized_cross_correlation(frame, template, stats, x, y, Some(integral));
             if score >= threshold && best.as_ref().is_none_or(|hit| score > hit.score) {
                 best = Some(TemplateMatch {
@@ -194,40 +183,47 @@ pub(super) fn find_template_above_threshold(
 // Evaluate one Cauchy-Schwarz bound for consecutive windows together.
 // Contiguous frame reads let the compiler vectorize the otherwise scattered
 // per-window sample loop. Survivors still take the original f64 score path.
-struct Projection {
+pub(super) struct Projection {
     samples: Vec<(usize, f32)>,
     remaining: f32,
     cutoff: f32,
 }
 
 impl Projection {
-    fn prepare(offsets: &[(usize, f64)], energy: f64, threshold: f32) -> Option<Self> {
-        if !(0.7..=1.0).contains(&threshold) || energy <= 0.01 {
+    pub(super) fn prepare(offsets: &[(usize, f64)], energy: f64, threshold: f32) -> Option<Self> {
+        if !(0.45..=1.0).contains(&threshold) || energy <= 0.01 {
             return None;
         }
+        // A perfect score can be ruled out from just a few high-energy
+        // samples. Spend the larger projection budget only on lower cutoffs.
         let mut remaining = energy;
         let mut samples = Vec::new();
-        for &(offset, value) in offsets.iter().take(512) {
+        // Lower thresholds need more samples before the bound is useful.
+        // Keep a fixed work limit and round outwards for f32 accumulation.
+        for &(offset, value) in offsets.iter().take(2048) {
             remaining -= value * value;
             samples.push((offset, value as f32));
-            if remaining < energy * (threshold as f64 * threshold as f64 - 0.115) {
+            if remaining
+                < energy
+                    * (threshold as f64 * threshold as f64
+                        - if threshold == 1.0 { 0.006 } else { 0.115 })
+            {
                 return Some(Self {
                     samples,
                     remaining: remaining.max(0.) as f32,
-                    cutoff: (threshold - 0.001) * energy.sqrt() as f32,
+                    cutoff: (threshold - 0.002) * energy.sqrt() as f32,
                 });
             }
         }
         None
     }
 
-    fn screen_row(
+    pub(super) fn screen_row(
         &self,
         frame: &GrayFrame,
-        integral: &GrayFrameIntegral,
-        template: &GrayFrame,
         y: u32,
         candidates: &mut [bool],
+        stats: impl Fn(u32) -> (f32, f32),
     ) {
         const N: usize = 32;
         for (chunk, out) in candidates.chunks_exact_mut(N).enumerate() {
@@ -237,12 +233,7 @@ impl Projection {
             let mut means = [0f32; N];
             let mut energies = [0f32; N];
             for i in 0..N {
-                (means[i], energies[i]) = integral.window_mean_and_energy(
-                    (chunk * N + i) as u32,
-                    y,
-                    template.width,
-                    template.height,
-                );
+                (means[i], energies[i]) = stats((chunk * N + i) as u32);
             }
             let mut dot = [0f32; N];
             let mut used = [0f32; N];
@@ -257,9 +248,8 @@ impl Projection {
             }
             for i in 0..N {
                 let energy = energies[i];
-                // Flat and near-flat windows require the difference scorer.
                 // Round outward for mean rounding and f32 accumulation.
-                let residual = (energy * 1.0002 + 0.0001 - used[i]).max(0.);
+                let residual = (energy * 1.0005 + 0.0001 - used[i]).max(0.);
                 out[i] = energy < 0.01
                     || dot[i] + (self.remaining * residual).sqrt() >= self.cutoff * energy.sqrt();
             }

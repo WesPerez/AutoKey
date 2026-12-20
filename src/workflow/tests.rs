@@ -91,7 +91,9 @@ fn clicks_default_to_100ms_move_wait_and_migrate_old_selectors_to_automatic() {
         serde_json::from_str(r#"{"Mouse":{"x":10,"y":20,"kind":"LeftClick"}}"#).unwrap();
     assert!(matches!(mouse, Action::Mouse { click, .. } if click.move_wait_ms==100));
     let image: Action = serde_json::from_str(r#"{"ImageClick":{"templates":[],"threshold":950,"timeout_ms":0,"poll_ms":100,"region":null}}"#).unwrap();
-    assert!(matches!(image, Action::ImageClick { click, .. } if click.move_wait_ms==100));
+    assert!(
+        matches!(image, Action::ImageClick { click, continue_on_miss: false, .. } if click.move_wait_ms==100)
+    );
     let configured = ClickOptions {
         move_wait_ms: 250,
         ..old
@@ -622,19 +624,8 @@ fn config_roundtrip_keeps_templates_and_old_configs_work() {
 #[test]
 fn keyboard_then_image_click_uses_one_frame_and_posts_exact_center_to_hidden_window() {
     use crate::input::tests::HiddenWindow;
-    use windows::Win32::UI::HiDpi::*;
     use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
-    struct RestoreDpi(DPI_AWARENESS_CONTEXT);
-    impl Drop for RestoreDpi {
-        fn drop(&mut self) {
-            unsafe {
-                SetThreadDpiAwarenessContext(self.0);
-            }
-        }
-    }
-    let _dpi = RestoreDpi(unsafe {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-    });
+    let _dpi = platform::Dpi::enter();
     let root = HiddenWindow::create(HWND::default());
     let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -667,6 +658,7 @@ fn keyboard_then_image_click_uses_one_frame_and_posts_exact_center_to_hidden_win
                     enabled: true,
                     delay_ms: 0,
                     action: Action::ImageClick {
+                        continue_on_miss: false,
                         click: ClickOptions::background_test(),
                         templates: vec![Picture::from_image(name.into(), &picture).unwrap()],
                         threshold: 999,
@@ -977,6 +969,7 @@ fn native_text_capture_match_click() {
                 steps: vec![
                     input.clone(),
                     Step::new(Action::ImageClick {
+                        continue_on_miss: false,
                         click: ClickOptions::background_test(),
                         templates: vec![picture.clone()],
                         threshold: 950,

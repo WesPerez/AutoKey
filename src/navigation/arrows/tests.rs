@@ -45,7 +45,7 @@ fn originals() {
             .unwrap();
         cropped.offset(x, y);
         assert!(cropped.agrees(seq));
-        for pct in [50u32, 75, 100, 125, 150, 190] {
+        for pct in [40u32, 50, 75, 100, 125, 150, 190] {
             let scaled = imageops::resize(
                 &im,
                 im.width() * pct / 100,
@@ -110,6 +110,65 @@ pub(crate) fn prompt(keys: &[u16]) -> RgbaImage {
     let mut im = RgbaImage::from_pixel(470, 150, Rgba([23, 44, 74, 255]));
     draw(&mut im, keys, 20);
     im
+}
+
+#[test]
+fn dim_small_arrows_are_rechecked_without_combining_frames_or_ignoring_masks() {
+    let keys = [UP, RIGHT, LEFT, DOWN];
+    let mut page = imageops::resize(&prompt(&keys), 282, 90, FilterType::Triangle);
+    for (x, _, pixel) in page.enumerate_pixels_mut() {
+        if (100..170).contains(&x) {
+            for channel in &mut pixel.0[..3] {
+                *channel = (u16::from(*channel) * 54 / 100) as u8;
+            }
+        }
+    }
+    let mut detector = Detector::default();
+    let raw = detector.search(&page, 1, false);
+    assert_eq!(raw.candidates.len(), 3, "{raw:?}");
+    let row = detector.read(&page);
+    assert_eq!(row.sequence.map(Sequence::keys), Some(keys), "{row:?}");
+    page[(130, 22)].0[3] = 0;
+    assert_eq!(detector.read(&page).conflict, Some("masked_prompt"));
+    for x in 100..170 {
+        for y in 0..page.height() {
+            page[(x, y)] = Rgba([23, 44, 74, 255]);
+        }
+    }
+    assert!(detector.read(&page).sequence.is_none());
+}
+
+#[test]
+#[ignore = "eleven local arrow originals at small client sizes and varying brightness"]
+fn compact_translucent_rows() {
+    let mut detector = Detector::default();
+    for (i, keys) in EXPECTED.into_iter().enumerate() {
+        let id = i + 1;
+        let im = image::open(std::env::var_os(format!("ARROW_{id}")).unwrap())
+            .unwrap()
+            .into_rgba8();
+        for percent in [34, 40, 46, 50] {
+            for filter in [FilterType::Triangle, FilterType::Nearest] {
+                let mut row = imageops::resize(
+                    &im,
+                    im.width() * percent / 100,
+                    im.height() * percent / 100,
+                    filter,
+                );
+                for px in row.pixels_mut() {
+                    for ch in &mut px.0[..3] {
+                        *ch = (u16::from(*ch) * 3 / 4) as u8;
+                    }
+                }
+                let found = detector.read(&row);
+                assert_eq!(
+                    found.sequence.map(Sequence::keys),
+                    Some(keys),
+                    "sample={id} percent={percent} filter={filter:?} {found:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

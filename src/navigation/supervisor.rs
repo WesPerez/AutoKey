@@ -1,0 +1,371 @@
+//! One listener owns the encounter. A movement retry gets a new plan, never
+//! a fresh allowance for an already issued collection or follow-up.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Progress(Option<(Point, Instant)>);
+impl Progress {
+    pub(super) fn observe(&mut self, p: Point, now: Instant) {
+        if self
+            .0
+            .is_none_or(|(at, _)| at.0.abs_diff(p.0) >= 3 || at.1.abs_diff(p.1) >= 3)
+        {
+            self.0 = Some((p, now));
+        }
+    }
+
+    pub(super) fn stalled(&mut self, p: Point, now: Instant, action_ms: u64) -> bool {
+        self.observe(p, now);
+        // Allow a long configured climb to finish and release its key first.
+        let limit = Duration::from_millis(6000.max(action_ms + 1500));
+        self.0
+            .is_some_and(|(_, start)| now.duration_since(start) >= limit)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Attempt {
+    pub(super) goal: Point,
+    pub(super) input: ManualInput,
+    resumed: Option<u64>,
+    failures: u8,
+    returned_after_collect: bool,
+}
+impl Attempt {
+    pub(super) fn current(&mut self, options: Options) -> bool {
+        let current = ManualInput::read(options);
+        if current.automatic != self.input.automatic
+            && self
+                .resumed
+                .is_some_and(|run| crate::control_keys::resumed_by(self.input.automatic, run))
+        {
+            self.input.automatic = self.input.automatic.wrapping_add(1);
+            self.resumed = None;
+        }
+        self.input == current && current.collect.is_none_or(|stamp| stamp & 1 == 0)
+    }
+    fn delay(self) -> Duration {
+        Duration::from_secs(match self.failures {
+            0 | 1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            _ => 20,
+        })
+    }
+}
+
+struct RetryPlan {
+    action: RecoveryAction,
+    attempt: Attempt,
+}
+enum RecoveryAction {
+    Movement,
+    Return(Box<Scene>),
+    ResumeOnly,
+}
+impl RecoveryAction {
+    fn retry(&self) -> Option<Retry> {
+        match self {
+            Self::Movement => Some(Retry::Movement),
+            Self::Return(_) => Some(Retry::Collection),
+            Self::ResumeOnly => None,
+        }
+    }
+}
+impl RoundInput {
+    fn retry_plan(&self, arrival: Option<Box<Scene>>) -> Option<RetryPlan> {
+        let (input, _) = self.automatic.as_ref()?;
+        let goal = self.goal?;
+        let previous = self.retry.as_ref().filter(|a| near(a.goal, goal));
+        let returned = previous.is_some_and(|a| a.returned_after_collect);
+        let collection = arrival.is_some();
+        let action = match arrival {
+            None => RecoveryAction::Movement,
+            Some(_) if returned => RecoveryAction::ResumeOnly,
+            Some(scene) => RecoveryAction::Return(scene),
+        };
+        Some(RetryPlan {
+            action,
+            attempt: Attempt {
+                goal,
+                input: *input,
+                resumed: None,
+                failures: previous.map_or(1, |a| a.failures.saturating_add(1)),
+                returned_after_collect: returned || collection,
+            },
+        })
+    }
+}
+
+impl Worker {
+    pub(super) fn monitor(&mut self) -> Result<String> {
+        let mut round = RoundInput::default();
+        loop {
+            let result = self.navigate(false, &mut round);
+            self.check(false)?;
+            let mut retry = None;
+            let message = match result {
+                Ok(message) => message,
+                Err(error)
+                    if error.is::<SceneLost>()
+                        || error.is::<FocusLost>()
+                        || error.is::<keys::InputBusy>()
+                        || error.is::<RouteExhausted>()
+                        || error.is::<HandoffTimeout>()
+                        || error.is::<NoDisplacement>() =>
+                {
+                    // A short interruption need not end the attempt. Keep its
+                    // manual input snapshot, progress clock and overall deadline.
+                    if let Some(busy) = error.downcast_ref::<keys::InputBusy>() {
+                        self.status("等待松开按键及修饰键，随后重新识图");
+                        let start = Instant::now();
+                        while keys::input_busy(busy.0) {
+                            self.wait(40, false)?;
+                        }
+                        self.wait(100, false)?;
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=input_busy vk={} waited_ms={}",
+                                busy.0,
+                                start.elapsed().as_millis()
+                            ),
+                        );
+                    } else if error.is::<SceneLost>() || error.is::<FocusLost>() {
+                        self.status(format!("{error}，等待前台并重新识别"));
+                        self.wait(750, false)?;
+                    }
+                    while !keys::focused(self.snap.target()) {
+                        self.wait(self.options.idle, false)?;
+                    }
+                    if round.stage == Stage::Moving {
+                        if error.is::<SceneLost>()
+                            || error.is::<FocusLost>()
+                            || error.is::<keys::InputBusy>()
+                        {
+                            self.target = None;
+                            self.roi = None;
+                            if self.read(MapRead::Search)?.and_then(|s| s.pair()).is_some()
+                                || round.automatic.is_none()
+                            {
+                                self.reset_round();
+                                continue;
+                            }
+                        }
+                        let player = self.state.lock().scene.as_ref().and_then(|s| s.player);
+                        self.event(
+                            "nav_stall",
+                            format!("reason={error} player={player:?} goal={:?}", round.goal),
+                        );
+                        retry = round.retry_plan(None);
+                        error.to_string()
+                    } else {
+                        format!("{error}，本轮采集不重复执行")
+                    }
+                }
+                Err(error) if error.is::<collection::CollectionStopped>() => {
+                    let message = error.to_string();
+                    if let Ok(collection::CollectionStopped::Exhausted(_, arrival)) =
+                        error.downcast::<collection::CollectionStopped>()
+                    {
+                        retry = round.retry_plan(Some(arrival));
+                    }
+                    message
+                }
+                Err(error) => return Err(error),
+            };
+            self.escape = None;
+            self.target = None;
+            self.event("nav_round", &message);
+            let last = round.goal.context("本轮目标位置丢失")?;
+            // Held keys, the workflow lease and the navigation pause must
+            // all be gone before waiting for independent movement.
+            if round.automatic.take().is_some() && retry.is_none() {
+                self.event("nav_automatic", "requested_start=false reason=incomplete");
+            }
+            let next = self.wait_after_round(last, &message, retry)?;
+            round = RoundInput {
+                retry: next,
+                ..Default::default()
+            };
+            if next.is_some() {
+                // wait_after_round retained only a covered contact, if any.
+                self.reset_progress();
+            } else {
+                self.reset_round();
+            }
+        }
+    }
+
+    fn wait_after_round(
+        &mut self,
+        last: Point,
+        message: &str,
+        mut retry: Option<RetryPlan>,
+    ) -> Result<Option<Attempt>> {
+        let mut pending = retry.is_some();
+        let mut absent = 0;
+        let mut quiet = tracking::QuietPosition::default();
+        let mut ground = tracking::Ground::default();
+        let mut ready_at = Instant::now();
+        if let Some((plan, reason)) = retry.as_ref().and_then(|p| Some((p, p.action.retry()?))) {
+            ready_at += plan.attempt.delay();
+            self.event(
+                "nav_recover",
+                format!(
+                    "reason=backoff retry={:?} failures={} delay_ms={}",
+                    reason,
+                    plan.attempt.failures,
+                    plan.attempt.delay().as_millis()
+                ),
+            );
+            self.status(format!("{message} · 复核落点，等待重试"));
+        } else if pending {
+            self.status(format!("{message} · 复核落点，等待恢复按键"));
+        } else {
+            self.status(format!("{message} · 等待下一个紫点"));
+        }
+        loop {
+            self.wait(self.options.idle, false)?;
+            let frame = if keys::focused(self.snap.target()) {
+                self.read(MapRead::Search)?
+            } else {
+                None
+            };
+            self.check(false)?;
+            if retry
+                .as_mut()
+                .is_some_and(|p| !p.attempt.current(self.options))
+            {
+                self.event("nav_recover", "reason=manual_override revisit=false");
+                self.status(format!("{message} · 已取消原目标重试 · 等待下一个紫点"));
+                retry = None;
+                pending = false;
+            }
+            let next = tracking::next_target(last, frame.as_ref(), &mut absent);
+            let Some(plan) = &mut retry else {
+                if next {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let Some(scene) = frame.as_ref().filter(|s| !s.ambiguous && !s.tracked) else {
+                ground = Default::default();
+                quiet = Default::default();
+                continue;
+            };
+            let now = Instant::now();
+            // The diamond may be completely hidden. Only the player and a
+            // supported, stable landing are needed to give automatic keys back.
+            if pending
+                && ground.ready(scene, now)
+                && !self.gate.automatic_stopping()
+                && keys::focused(self.snap.target())
+            {
+                // A focus change during this frame invalidates the landing.
+                // Never wait here and then resume from a stale observation.
+                if let Err(error) = self.request_automatic(plan.attempt.input, "recovery") {
+                    if error.is::<FocusLost>() {
+                        ground = Default::default();
+                        quiet = Default::default();
+                        continue;
+                    }
+                    return Err(error);
+                }
+                pending = false;
+                plan.attempt.resumed = Some(self.run_id);
+                if plan.action.retry().is_some() {
+                    self.status(format!("{message} · 继续监听，等待重试"));
+                } else {
+                    self.status(format!("{message} · 等待下一个紫点"));
+                }
+            }
+            if next && (scene.goal.is_some() || !pending) {
+                return Ok(None);
+            }
+            // A supported retry can be planned even if the original terrain
+            // was incomplete. A hanging player goes straight to contact review,
+            // with the automatic output still stopped.
+            let pair = scene.pair().filter(|(_, q)| near(*q, last));
+            let contact = pair.and_then(|(p, q)| Contact::detect(scene, p, q));
+            let reason = match &plan.action {
+                RecoveryAction::Movement if pair.is_some() && (!pending || contact.is_some()) => {
+                    Some(Retry::Movement)
+                }
+                RecoveryAction::Return(old)
+                    if !pending && tracking::collection_return(old, scene) =>
+                {
+                    Some(Retry::Collection)
+                }
+                _ => None,
+            };
+            let Some(reason) = reason else {
+                quiet = Default::default();
+                continue;
+            };
+            if quiet.ready(scene, now, reason) && now >= ready_at {
+                // A short strand may be entirely behind the marker. The next
+                // frame still has to confirm its ledges and the occlusion.
+                self.vision.retain_strand(contact.and_then(Contact::rope));
+                self.event(
+                    "nav_recover",
+                    format!(
+                        "reason=retry_ready retry={:?} contact={contact:?} player={:?} goal={last:?}",
+                        reason, scene.player
+                    ),
+                );
+                return Ok(Some(plan.attempt));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_filters_jitter_and_allows_long_actions() {
+        let start = Instant::now();
+        let mut progress = Progress::default();
+        let mut stalled =
+            |p, ms, timeout| progress.stalled(p, start + Duration::from_millis(ms), timeout);
+        assert!(!stalled((90, 50), 0, 4000));
+        assert!(!stalled((92, 52), 5999, 4000));
+        assert!(stalled((89, 49), 6000, 4000));
+        assert!(!stalled((93, 50), 6100, 4000));
+        assert!(!stalled((94, 51), 12000, 4000));
+        assert!(!stalled((93, 52), 18000, 12000));
+        assert!(stalled((93, 52), 19600, 12000));
+    }
+
+    #[test]
+    fn repeated_movement_never_refreshes_a_spent_collection_return() {
+        let gate = Arc::new(OutputGate::default());
+        let mut round = RoundInput {
+            goal: Some((10, 20)),
+            automatic: Some((
+                ManualInput::read(Options::default()),
+                gate.stop_for_navigation(),
+            )),
+            ..Default::default()
+        };
+        for i in 0..512 {
+            let plan = round.retry_plan(None).unwrap();
+            assert_eq!(plan.action.retry(), Some(Retry::Movement));
+            assert_eq!(plan.attempt.delay().as_secs(), [1, 2, 4, 8, 20][i.min(4)]);
+            round.retry = Some(plan.attempt);
+        }
+        let first = round.retry_plan(Some(Box::default())).unwrap();
+        assert_eq!(first.action.retry(), Some(Retry::Collection));
+        round.retry = Some(first.attempt);
+        round.retry = Some(round.retry_plan(None).unwrap().attempt);
+        let exhausted = round.retry_plan(Some(Box::default())).unwrap();
+        assert_eq!(exhausted.action.retry(), None);
+        round.goal = Some((40, 55));
+        let fresh = round.retry_plan(None).unwrap();
+        assert_eq!(fresh.attempt.delay().as_secs(), 1);
+        assert!(!fresh.attempt.returned_after_collect);
+    }
+}

@@ -4,6 +4,7 @@ mod execution;
 use execution::{execute, execute_task, execute_with_capture};
 use execution::{execute_slice, Outcome, Progress, Round};
 mod recognition;
+mod search;
 use recognition::{locate, MatchMode};
 pub mod platform;
 pub mod scheduler;
@@ -166,6 +167,7 @@ impl<'de> Deserialize<'de> for TaskBook {
                         // Only merge an explicitly enabled left click. Legacy recognition-only,
                         // disabled and right-click events retain their original semantics.
                         step.action = Action::ImageClick {
+                            continue_on_miss: false,
                             click: ClickOptions::default(),
                             templates: templates.clone(),
                             threshold: *threshold,
@@ -259,6 +261,8 @@ pub enum Action {
         region: Option<Region>,
     },
     ImageClick {
+        #[serde(default)]
+        continue_on_miss: bool,
         templates: Vec<Picture>,
         threshold: u16,
         timeout_ms: u32,

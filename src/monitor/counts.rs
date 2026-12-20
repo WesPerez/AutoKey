@@ -73,7 +73,7 @@ impl Counters {
         }
         let mut state = self.state.lock();
         let counts = state.book.profiles.entry(profile.into()).or_default();
-        // AlertRound already deduplicates the pictures participating in a round.
+        // AlertRound already deduplicates all target IDs in a round.
         for id in hits {
             let count = counts.entry(*id).or_default();
             *count = count.saturating_add(1);

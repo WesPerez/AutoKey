@@ -1,0 +1,9 @@
+PP-OCRv6 small. Upstream weights copyright Baidu and/or the applicable PaddleOCR rights holders.
+ONNX models distributed by RapidOCR. Copyright (c) 2021 RapidAI. All rights reserved.
+Apache License 2.0. AutoKey changed the ONNX IR version field from 10 to 8 for Windows ML compatibility and extracted the recognition character list. Large weight tensors are stored as FP16 with casts to FP32 at inference.
+
+OpenCC-Python
+Copyright 2016
+
+This product includes dictionary data and configurations developed by
+[OpenCC](https://github.com/BYVoid/OpenCC).

@@ -16,9 +16,9 @@ use windows::Win32::{
 
 const MAX_PIXELS: u64 = 8_500_000;
 static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
-struct Dpi(DPI_AWARENESS_CONTEXT);
+pub(super) struct Dpi(DPI_AWARENESS_CONTEXT);
 impl Dpi {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
     }
     #[cfg(test)]
@@ -92,6 +92,10 @@ pub fn capture(
     let started = Instant::now();
     check()?;
     ensure!(binding.is_current(snapshot), "绑定窗口已更改");
+    #[cfg(test)]
+    if let Some(capture) = binding.test_capture {
+        return capture();
+    }
     let deadline = Instant::now() + Duration::from_secs(4);
     let busy = acquire_capture(&CAPTURE_BUSY, || {
         check()?;
@@ -256,15 +260,13 @@ fn capture_native(
     if let Some(covered) = &coverage {
         mask_covered(&mut image, origin, covered);
     }
-    let samples: Vec<_> = image.pixels().step_by(64).collect();
-    let dark_percent = samples
-        .iter()
-        .filter(|p| p.0[..3].iter().all(|v| *v <= 8))
-        .count()
-        * 100
-        / samples.len().max(1);
-    let masked_percent =
-        samples.iter().filter(|p| p.0[3] == 0).count() * 100 / samples.len().max(1);
+    let (mut dark, mut masked) = (0usize, 0usize);
+    for p in image.as_raw().chunks_exact(4).step_by(64) {
+        dark += usize::from(p[0].max(p[1]).max(p[2]) <= 8);
+        masked += usize::from(p[3] == 0);
+    }
+    let samples = image.as_raw().len().div_ceil(4 * 64).max(1);
+    let (dark_percent, masked_percent) = (dark * 100 / samples, masked * 100 / samples);
     crate::logging::log_event(
         "workflow_capture",
         &format!(
@@ -427,9 +429,11 @@ fn mask_covered(image: &mut RgbaImage, origin: POINT, covered: &[RECT]) {
         let y0 = (rect.top - origin.y).clamp(0, image.height() as i32) as u32;
         let x1 = (rect.right - origin.x).clamp(0, image.width() as i32) as u32;
         let y1 = (rect.bottom - origin.y).clamp(0, image.height() as i32) as u32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                image.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+        if x0 < x1 {
+            let stride = image.width() as usize * 4;
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                image.as_mut()[row + x0 as usize * 4..row + x1 as usize * 4].fill(0);
             }
         }
     }

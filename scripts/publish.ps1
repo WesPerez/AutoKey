@@ -58,7 +58,12 @@ public static class AutoKeyReleaseWindow {
 }
 "@
 
-foreach ($running in Get-CimInstance Win32_Process -Filter "Name='AutoKey.exe'") {
+# Close the tray owner first. Its local OCR child receives EOF and exits
+# with the session, without a separate window or tray command.
+$instances = Get-CimInstance Win32_Process -Filter "Name='AutoKey.exe'" |
+    Sort-Object { [int]($_.CommandLine -match '(?:^|\s)--monitor-ocr(?:\s|$)') }
+foreach ($running in $instances) {
+    if (-not (Get-Process -Id $running.ProcessId -ErrorAction SilentlyContinue)) { continue }
     # CIM/Get-Process omit image paths for elevated processes. Limited query
     # access can verify them without elevation; never silently miss a live EXE.
     $imagePath = $running.ExecutablePath

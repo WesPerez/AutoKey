@@ -97,6 +97,15 @@ impl AppState {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--monitor-ocr")
+    {
+        if monitor::serve_text_monitor().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     logging::install_panic_hook();
     if let Err(error) = run() {
         logging::log_error("fatal", &error);
@@ -158,7 +167,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     logging::log_event(
         "store_loaded",
         &format!(
-            "slots={} assigned={} monitor_images={} tasks={} background={}",
+            "slots={} assigned={} monitor_images={} monitor_texts={} tasks={} background={}",
             initial_config.keys.len(),
             initial_config
                 .keys
@@ -166,6 +175,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|key| key.vk_code != 0)
                 .count(),
             initial_config.image_monitor.targets.len(),
+            initial_config.image_monitor.texts.len(),
             tasks.read().tasks.len(),
             preferences.image_monitor_background,
         ),

@@ -91,11 +91,11 @@ fn held_keys_through_handler_and_resident() {
         config.clone(),
         running.clone(),
         Arc::new(RwLock::new(vec![false; KEY_SLOT_COUNT])),
-        binding,
+        binding.clone(),
         status,
         Arc::new(RwLock::new(AppPreferences::default())),
         Arc::new(Mutex::new(())),
-        gate,
+        gate.clone(),
     )
     .unwrap();
     let mut time = 0;
@@ -143,8 +143,158 @@ fn held_keys_through_handler_and_resident() {
         config.write().keys[0].combo_enabled = combo;
         resident::settings_changed();
         wait_until(|| crate::rapid_fire::watch_ready(S, combo));
-        assert!(!fire(S, true, true));
+        FRONT.store(child.0 .0 as isize, Ordering::Release);
+        assert!(!fire(S, true, true), "unbound foreground");
         assert!(!fire(S, false, true));
+        FRONT.store(root.0 .0 as isize, Ordering::Release);
+        let lease = gate.begin_workflow().unwrap();
+        assert!(!fire(S, true, true), "exclusive task");
+        assert!(!fire(S, false, true));
+        drop(lease);
+        for modifier in [VK_LEFT_CTRL, VK_LEFT_ALT, 0xA0, 0x5B] {
+            assert!(!fire(modifier, true, true));
+            assert!(!fire(S, true, true), "modified S, modifier={modifier}");
+            assert!(!fire(S, false, true));
+            assert!(!fire(modifier, false, true));
+            assert!(incoming.try_recv().is_err());
+        }
+        assert_eq!(fire(S, true, true), combo, "remote first Down");
+        assert_eq!(fire(S, true, true), combo, "remote OS repeat");
+        assert_eq!(fire(S, false, true), combo);
+        if combo {
+            // Consecutive taps are separate gestures, even within 32 ms.
+            assert!(fire(S, true, true));
+            assert!(fire(S, false, true));
+            let mut taps = vec![];
+            wait_until(|| {
+                taps.extend(drain());
+                taps.len() >= 16 && !resident::active(0)
+            });
+            let batch = [
+                (65, 'D'),
+                (68, 'D'),
+                (49, 'D'),
+                (S, 'D'),
+                (S, 'U'),
+                (49, 'U'),
+                (68, 'U'),
+                (65, 'U'),
+            ];
+            assert_eq!(taps, batch.repeat(2));
+            println!("Two injected taps: {taps:?}");
+
+            // A quick pair of taps must survive takeover of a real automatic
+            // hold, including both release boundaries, in either loop mode.
+            let independent = config.read().independent_loop;
+            for mode in [true, false] {
+                config.write().independent_loop = mode;
+                tx.send(AppCommand::Start).unwrap();
+                let mut events = vec![];
+                wait_until(|| {
+                    events.extend(drain());
+                    events.contains(&(65, 'U')) && events.contains(&(S, 'R'))
+                });
+                assert!(!events.contains(&(S, 'U')));
+                for _ in 0..2 {
+                    assert!(fire(S, true, true));
+                    assert!(fire(S, false, true));
+                }
+                let mut takeover = vec![];
+                wait_until(|| {
+                    takeover.extend(drain().into_iter().filter(|e| e.1 != 'R'));
+                    takeover.len() >= 17 && !resident::active(0)
+                });
+                assert_eq!(takeover[0], (S, 'U'));
+                assert_eq!(takeover[1..], batch.repeat(2));
+                assert!(!gate.has_manual_input(&[65, 68, 49, S]));
+                tx.send(AppCommand::StopAutomatic).unwrap();
+                wait_until(|| !running.load(Ordering::Acquire));
+                assert!(drain().is_empty());
+                println!("Automatic takeover independent={mode}: {takeover:?}");
+            }
+            config.write().independent_loop = independent;
+
+            // Cancel during a blocked transfer. Neither a focus change nor
+            // a master off/on cycle may leak a batch to the next receiver.
+            for lose_focus in [false, true] {
+                assert!(gate.auto_down(65, || Ok(())).unwrap());
+                assert!(fire(S, true, true));
+                assert!(fire(S, false, true));
+                wait_until(|| resident::active(0));
+                if lose_focus {
+                    binding.set_test_foreground(false);
+                } else {
+                    resident::toggle_master();
+                    assert!(!fire(S, true, true));
+                    assert!(!fire(S, false, true));
+                }
+                wait_until(|| !resident::active(0) && !gate.has_manual_input(&[S]));
+                gate.auto_up(65, || Ok(())).unwrap();
+                if lose_focus {
+                    binding.set_test_focus(child.0 .0 as isize);
+                } else {
+                    resident::toggle_master();
+                }
+                wait_until(|| crate::rapid_fire::watch_ready(S, true));
+                assert!(drain().is_empty());
+            }
+            // Automatic input goes through the scheduler, never the hook.
+            // Recreate the 14-row run with a 6 s row and 200 ms repeats.
+            config.write().rapid_interval_ms = 200;
+            resident::settings_changed();
+            wait_until(|| crate::rapid_fire::watch_ready(S, true));
+            tx.send(AppCommand::Start).unwrap();
+            let mut automatic = vec![];
+            wait_until(|| {
+                automatic.extend(drain());
+                automatic.contains(&(S, 'U'))
+            });
+            println!("Automatic 14-row first batch: {automatic:?}");
+            assert_eq!(
+                &automatic[..7],
+                &[
+                    (65, 'D'),
+                    (68, 'D'),
+                    (49, 'D'),
+                    (S, 'D'),
+                    (49, 'U'),
+                    (68, 'U'),
+                    (65, 'U')
+                ]
+            );
+            assert_eq!(automatic.last(), Some(&(S, 'U')));
+            assert!(
+                automatic.len() > 8
+                    && automatic[7..automatic.len() - 1]
+                        .iter()
+                        .all(|&e| e == (S, 'R'))
+            );
+            assert!(fire(S, true, true));
+            let mut remote = vec![];
+            wait_until(|| {
+                remote.extend(drain());
+                remote.contains(&(S, 'R'))
+            });
+            assert!(fire(S, false, true));
+            wait_until(|| !resident::active(0));
+            remote.extend(drain());
+            assert_eq!(
+                remote
+                    .iter()
+                    .filter(|e| e.1 != 'R')
+                    .copied()
+                    .collect::<Vec<_>>(),
+                batch
+            );
+            assert!(remote
+                .windows(4)
+                .any(|w| w == [(65, 'R'), (68, 'R'), (49, 'R'), (S, 'R')]));
+            tx.send(AppCommand::StopAutomatic).unwrap();
+            wait_until(|| !running.load(Ordering::Acquire));
+            config.write().rapid_interval_ms = 20;
+            resident::settings_changed();
+            wait_until(|| crate::rapid_fire::watch_ready(S, true));
+        }
         assert!(!resident::active(0));
         for automatic in [false, true] {
             if automatic {
@@ -247,8 +397,14 @@ fn held_keys_through_handler_and_resident() {
                     .map(|e| e.0)
                     .collect::<Vec<_>>();
                 assert_eq!(ups, [S, 49, 68, 65]);
-                assert!(!fire(S, true, true));
-                assert!(!fire(S, false, true));
+                assert!(fire(S, true, true));
+                assert!(fire(S, false, true));
+                let mut events = vec![];
+                wait_until(|| {
+                    events.extend(drain());
+                    events.len() >= 8 && !resident::active(0)
+                });
+                assert_eq!(events.len(), 8);
                 assert!(crate::rapid_fire::held_combo(S).is_none());
             }
 
@@ -286,5 +442,22 @@ fn held_keys_through_handler_and_resident() {
             println!("Unpaired release expired, S+Alt ignored, combo to single-key change requires release, solo Alt accepted");
         }
     }
+    config.write().keys[0].combo_enabled = true;
+    resident::settings_changed();
+    wait_until(|| crate::rapid_fire::watch_ready(S, true));
+    assert!(gate.auto_down(65, || Ok(())).unwrap());
+    assert!(fire(S, true, true));
+    assert!(fire(S, false, true));
+    wait_until(|| resident::active(0));
+    let replacement = HiddenWindow::create(HWND::default());
+    binding.bind_hidden_for_test(replacement.0);
+    resident::settings_changed();
+    wait_until(|| !resident::active(0) && crate::rapid_fire::watch_ready(S, true));
+    gate.auto_up(65, || Ok(())).unwrap();
+    assert!(!fire(S, true, true));
+    assert!(!fire(S, false, true));
+    assert!(!gate.has_manual_input(&[65, 68, 49, S]));
+    assert!(drain().is_empty());
+    assert!(replacement.key_message().is_none());
     assert!(root.key_message().is_none());
 }

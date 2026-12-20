@@ -93,47 +93,63 @@ pub fn validate(prefs: &AppPreferences, tasks: &crate::workflow::TaskBook) -> Re
     Ok(())
 }
 
-static START_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Read the serial and its source together. A listening navigator can adopt
+// its own queued resume, but never a user toggle with the same next serial.
+#[derive(Default)]
+struct StartState {
+    epoch: u64,
+    resumed_by: Option<u64>,
+}
+static START: parking_lot::Mutex<StartState> = parking_lot::Mutex::new(StartState {
+    epoch: 0,
+    resumed_by: None,
+});
 pub fn start_epoch() -> u64 {
-    START_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    START.lock().epoch
+}
+impl StartState {
+    fn advance(&mut self, run: Option<u64>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.resumed_by = run;
+    }
+    fn resumed(&self, epoch: u64, run: u64) -> bool {
+        self.epoch == epoch.wrapping_add(1) && self.resumed_by == Some(run)
+    }
+}
+pub(crate) fn resumed_by(epoch: u64, run: u64) -> bool {
+    START.lock().resumed(epoch, run)
 }
 fn invalidate_start() {
-    START_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    START.lock().advance(None);
 }
 pub fn route_command(command: crate::AppCommand) -> Option<crate::AppCommand> {
-    route_with_epoch(command, &START_EPOCH)
+    route_with_epoch(command, &mut START.lock())
 }
 fn route_with_epoch(
     command: crate::AppCommand,
-    state: &std::sync::atomic::AtomicU64,
+    state: &mut StartState,
 ) -> Option<crate::AppCommand> {
     use crate::AppCommand;
     match command {
-        AppCommand::StartAutomaticShortcut(epoch) | AppCommand::ResumeAutomatic { epoch, .. } => {
-            (state
-                .compare_exchange(
-                    epoch,
-                    epoch.wrapping_add(1),
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                )
-                .is_ok())
-            .then_some(match command {
-                AppCommand::ResumeAutomatic { .. } => command,
-                _ => AppCommand::Start,
-            })
+        AppCommand::StartAutomaticShortcut(epoch) | AppCommand::ResumeAutomatic { epoch, .. }
+            if state.epoch != epoch =>
+        {
+            return None
+        }
+        AppCommand::ResumeAutomatic { run, .. } => state.advance(Some(run)),
+        AppCommand::StartAutomaticShortcut(_) => {
+            state.advance(None);
+            return Some(AppCommand::Start);
         }
         AppCommand::Start
         | AppCommand::StopAutomatic
         | AppCommand::ToggleRunning
         | AppCommand::Stop
         | AppCommand::BindingChanged
-        | AppCommand::Exit => {
-            state.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            Some(command)
-        }
-        _ => Some(command),
+        | AppCommand::Exit => state.advance(None),
+        _ => {}
     }
+    Some(command)
 }
 
 // A configurable start chord must release its modifiers before the engine can
@@ -186,6 +202,25 @@ impl StartRelease {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_exact_navigation_resume_is_not_a_manual_override() {
+        use crate::AppCommand;
+        let mut state = StartState::default();
+        let resume = AppCommand::ResumeAutomatic {
+            epoch: 0,
+            generation: 3,
+            run: 17,
+        };
+        assert_eq!(route_with_epoch(resume, &mut state), Some(resume));
+        assert!(state.resumed(0, 17));
+        assert!(!state.resumed(0, 18));
+        assert_eq!(route_with_epoch(resume, &mut state), None);
+        assert!(state.resumed(0, 17));
+        route_with_epoch(AppCommand::StopAutomatic, &mut state);
+        assert!(!state.resumed(0, 17));
+        assert!(!state.resumed(1, 17));
+    }
+
+    #[test]
     fn late_automatic_shortcut_cannot_restart_after_ui_stop_or_binding_change() {
         use crate::AppCommand;
         for command in [
@@ -196,24 +231,27 @@ mod tests {
             AppCommand::BindingChanged,
             AppCommand::Exit,
         ] {
-            let epoch = std::sync::atomic::AtomicU64::new(7);
-            assert_eq!(route_with_epoch(command, &epoch), Some(command));
+            let mut epoch = StartState {
+                epoch: 7,
+                resumed_by: None,
+            };
+            assert_eq!(route_with_epoch(command, &mut epoch), Some(command));
             let resume = AppCommand::ResumeAutomatic {
                 epoch: 7,
                 generation: 3,
                 run: 256,
             };
-            assert_eq!(route_with_epoch(resume, &epoch), None);
+            assert_eq!(route_with_epoch(resume, &mut epoch), None);
             assert_eq!(
-                route_with_epoch(AppCommand::StartAutomaticShortcut(7), &epoch),
+                route_with_epoch(AppCommand::StartAutomaticShortcut(7), &mut epoch),
                 None
             );
             assert_eq!(
-                route_with_epoch(AppCommand::StartAutomaticShortcut(8), &epoch),
+                route_with_epoch(AppCommand::StartAutomaticShortcut(8), &mut epoch),
                 Some(AppCommand::Start)
             );
             assert_eq!(
-                route_with_epoch(AppCommand::StartAutomaticShortcut(8), &epoch),
+                route_with_epoch(AppCommand::StartAutomaticShortcut(8), &mut epoch),
                 None
             );
         }

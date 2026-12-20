@@ -1,10 +1,13 @@
-//! Optional landmark registration for the native and resized views of the workshop.
+//! Landmark registration for native and resized minimaps.
 //! Coordinates are relative to the annotated reference frame, never screen positions.
 use super::{
     plan::{Rope, Shelf, Terrain},
     vision::{Point, Rect},
 };
 use image::RgbaImage;
+
+mod compact;
+
 impl Terrain {
     // This layout has green-tinted ledges and a full-width floor. Require
     // both the portal pattern and independent ledge evidence before using it.
@@ -86,6 +89,7 @@ impl Terrain {
             ropes: Vec::new(),
             dark: false,
             anchored: true,
+            marker_overlap: 0,
         })
     }
 
@@ -222,6 +226,7 @@ impl Terrain {
             ropes,
             dark: true,
             anchored: true,
+            marker_overlap: 0,
         })
     }
 }
@@ -352,6 +357,7 @@ impl Terrain {
             ropes,
             dark: true,
             anchored: true,
+            marker_overlap: 0,
         })
     }
 }

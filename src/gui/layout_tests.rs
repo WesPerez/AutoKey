@@ -649,6 +649,52 @@ fn workflow_dialogs_commit_in_order_and_cancel_without_leaving_empty_steps() {
 }
 
 #[test]
+fn task_repeat_count_can_change_from_two_to_one_and_survive_reopening() {
+    use crate::workflow::{Action, KeyMode, Step, Task, TaskBook};
+    let mut layout = Layout::new(vec2(1000.0, 760.0), 1.25);
+    layout.app.page = Page::Workflow;
+    layout.app.tasks.write().tasks.push(Task {
+        repeat_count: 2,
+        steps: vec![Step::new(Action::KeySequence {
+            keys: vec![65],
+            interval_ms: 10,
+            mode: KeyMode::Tap,
+            hold_ms: 1000,
+        })],
+        ..Default::default()
+    });
+    workflow_click(&mut layout, "查看步骤");
+    let output = layout.stable_frame();
+    let field = painted_text(&output)
+        .into_iter()
+        .find(|t| t.contents == "2 次")
+        .expect("editable repeat count")
+        .rect
+        .center();
+    layout.click(field);
+    layout.frame(vec![egui::Event::Text("1".into())]);
+    for pressed in [true, false] {
+        layout.frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+    }
+    let output = layout.stable_frame();
+    assert!(painted_text(&output).iter().any(|t| t.contents == "1 次"));
+    workflow_click(&mut layout, "保存任务");
+    assert_eq!(layout.app.tasks.read().tasks[0].repeat_count, 1);
+    let saved = serde_json::to_vec(&*layout.app.tasks.read()).unwrap();
+    let restored: TaskBook = serde_json::from_slice(&saved).unwrap();
+    *layout.app.tasks.write() = restored;
+    workflow_click(&mut layout, "查看步骤");
+    workflow_click(&mut layout, "保存任务");
+    assert_eq!(layout.app.tasks.read().tasks[0].repeat_count, 1);
+}
+
+#[test]
 fn workflow_image_dialog_pastes_original_pixels_only_after_confirmation() {
     let mut layout = Layout::new(vec2(1000.0, 900.0), 1.0);
     layout.app.page = Page::Workflow;
@@ -711,7 +757,11 @@ fn workflow_full_gallery_previews_removes_and_preserves_the_draft() {
         let picture = Picture::for_monitor(format!("图{n}"), &data).unwrap();
         expected.push(picture.clone());
         layout.app.workflow_editor.inject_paste(picture);
+        // A slow clipboard read can span several disabled frames.
+        layout.app.workflow_editor.defer_job_poll = true;
         layout.frame(vec![egui::Event::Paste(String::new())]);
+        layout.stable_frame();
+        layout.app.workflow_editor.defer_job_poll = false;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let output = layout.stable_frame();
@@ -774,6 +824,71 @@ fn workflow_full_gallery_previews_removes_and_preserves_the_draft() {
     assert!(
         matches!(&layout.app.tasks.read().tasks[0].steps[0].action, Action::WaitImage{templates,..} if *templates==expected)
     );
+}
+
+#[test]
+fn workflow_delete_uses_the_clicked_row_and_saves_remaining_steps() {
+    use crate::workflow::{Action, KeyMode, Step, Task};
+    let mut layout = Layout::new(vec2(950., 620.), 1.25);
+    layout.app.page = Page::Workflow;
+    layout.app.tasks.write().tasks.push(Task {
+        steps: (65..=68)
+            .map(|key| {
+                Step::new(Action::KeySequence {
+                    keys: vec![key],
+                    interval_ms: 10,
+                    mode: KeyMode::Tap,
+                    hold_ms: 1000,
+                })
+            })
+            .collect(),
+        ..Default::default()
+    });
+    workflow_click(&mut layout, "查看步骤");
+    let frame = layout.stable_frame();
+    let second = painted_text(&frame)
+        .into_iter()
+        .find(|t| t.contents == "#2")
+        .unwrap()
+        .rect
+        .center();
+    let frame = layout.click(pos2(layout.size.x / 2., second.y));
+    assert!(painted_text(&frame)
+        .iter()
+        .any(|t| t.contents == "已选第 2 步"));
+    workflow_click(&mut layout, "删除步骤");
+    let frame = layout.stable_frame();
+    assert!(painted_text(&frame)
+        .iter()
+        .any(|t| t.contents == "已选第 2 步"));
+    workflow_click(&mut layout, "#3");
+    let frame = layout.stable_frame();
+    assert!(painted_text(&frame)
+        .iter()
+        .any(|t| t.contents == "已选第 3 步"));
+    workflow_click(&mut layout, "删除步骤");
+    workflow_click(&mut layout, "保存任务");
+    {
+        let tasks = layout.app.tasks.read();
+        let steps = &tasks.tasks[0].steps;
+        assert_eq!(steps.len(), 2);
+        for (step, key) in steps.iter().zip([65, 67]) {
+            assert!(matches!(&step.action, Action::KeySequence {keys, ..} if keys == &[key]));
+        }
+    }
+    workflow_click(&mut layout, "查看步骤");
+    let frame = layout.stable_frame();
+    let delete = painted_text(&frame)
+        .into_iter()
+        .filter(|t| t.contents == "删除")
+        .nth(1)
+        .unwrap();
+    layout.click(delete.rect.center());
+    workflow_click(&mut layout, "保存任务");
+    let tasks = layout.app.tasks.read();
+    let steps = &tasks.tasks[0].steps;
+    assert_eq!(steps.len(), 1);
+    assert!(matches!(&steps[0].action, Action::KeySequence {keys, ..} if keys == &[65]));
 }
 
 #[test]
@@ -1182,6 +1297,7 @@ fn workflow_mouse_and_image_dialogs_share_click_options() {
     workflow_click(&mut layout, "＋ 添加步骤");
     workflow_click(&mut layout, "识图点击\n粘贴图片，匹配后点击中心");
     edit_wait(&mut layout);
+    workflow_click(&mut layout, "未命中时继续下一步");
     let pixels = image::RgbaImage::from_fn(11, 7, |x, y| {
         image::Rgba([(x * 17) as u8, (y * 31) as u8, 0, 255])
     });
@@ -1208,7 +1324,7 @@ fn workflow_mouse_and_image_dialogs_share_click_options() {
         matches!(&steps[0].action, Action::Mouse { click, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
     );
     assert!(
-        matches!(&steps[1].action, Action::ImageClick { click, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
+        matches!(&steps[1].action, Action::ImageClick { click, continue_on_miss: true, .. } if click.method==ClickMethod::Auto && click.target==MouseTarget::Child && click.hold_ms==40 && click.move_wait_ms==250)
     );
 }
 
@@ -2076,6 +2192,62 @@ fn monitor_gallery_pastes_reorders_previews_and_deletes_without_desktop() {
         );
     }
     save_layout_png(&layout, output, "monitor-settings-small.png");
+}
+
+#[test]
+fn monitor_text_targets_add_edit_toggle_delete_and_keep_paste_separate() {
+    let mut layout = Layout::new(vec2(1080., 650.), 1.);
+    workflow_click(&mut layout, "文字监控");
+    workflow_click(&mut layout, "输入或粘贴一段文字，可跨行");
+    layout.frame(vec![egui::Event::Paste(
+        "將下方圖片中的文字\n輸入顯示的內容後".into(),
+    )]);
+    workflow_click(&mut layout, "添加文字");
+    let id = layout.app.config.read().image_monitor.texts[0].id;
+    layout.stable_frame();
+    layout.frame(vec![egui::Event::Paste(
+        "网络连接已断开，请稍后再试".into(),
+    )]);
+    workflow_click(&mut layout, "长句容错");
+    workflow_click(&mut layout, "添加文字");
+    {
+        let cfg = layout.app.config.read();
+        assert!(cfg.image_monitor.targets.is_empty());
+        assert_eq!(cfg.image_monitor.texts.len(), 2);
+        assert!(cfg.image_monitor.texts[1].tolerant);
+    }
+    let output = layout.stable_frame();
+    save_layout_png(&layout, output, "monitor-text.png");
+    workflow_click(&mut layout, "全部停用");
+    assert!(!layout.app.config.read().image_monitor.has_targets());
+    workflow_click(&mut layout, "全部启用");
+    workflow_click(&mut layout, &char::from(Icon::Pencil).to_string());
+    layout.stable_frame();
+    layout.frame(vec![egui::Event::Text("测试".into())]);
+    workflow_click(&mut layout, "保存修改");
+    let cfg = layout.app.config.read().image_monitor.clone();
+    assert_eq!(cfg.texts[0].id, id);
+    assert!(cfg.texts[0].value.contains("测试"));
+    workflow_click(&mut layout, "图片监控");
+    workflow_click(&mut layout, "文字监控");
+    workflow_click(&mut layout, &char::from(Icon::Trash2).to_string());
+    assert_eq!(layout.app.config.read().image_monitor.texts.len(), 1);
+    workflow_click(&mut layout, "更多设置");
+    for scale in [1., 1.25, 1.5, 2.] {
+        layout.size = vec2(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        layout.scale = scale;
+        let out = layout.stable_frame();
+        let texts = painted_text(&out);
+        for label in ["添加文字", "文字监控", "检测间隔", "声音时长", "图片阈值"]
+        {
+            assert_visible(
+                texts.iter().find(|t| t.contents == label).unwrap(),
+                Rect::from_min_size(egui::Pos2::ZERO, layout.size),
+                layout.size,
+            );
+        }
+        save_layout_png(&layout, out, &format!("monitor-text-small-{scale}.png"));
+    }
 }
 
 #[test]

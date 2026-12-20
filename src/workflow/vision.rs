@@ -1,5 +1,5 @@
 //! Both monitoring and workflow recognition use the Screen Watch detector.
-//! Workflow clicks add separate-location rejection after the shared match.
+//! A multi-image step chooses the strongest alternative across all visible regions.
 use super::MatchMode;
 use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
 use anyhow::{ensure, Result};
@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
+    pub candidate: usize,
     pub x: u32,
     pub y: u32,
     pub width: u32,
@@ -49,9 +50,8 @@ impl Template {
         let rgb = rgb_frame(image);
         // A uniformly colored click target cannot identify a unique location.
         // Faint but textured images are valid, just as they are for monitoring.
-        let first = &rgb.pixels[..3];
         ensure!(
-            rgb.pixels.chunks_exact(3).any(|p| p != first),
+            rgb.has_luminance_detail(),
             "模板缺少纹理，请框选包含文字或边缘的区域"
         );
         Ok(Self { rgb })
@@ -82,13 +82,12 @@ impl Matcher {
         threshold: u16,
         mode: MatchMode,
     ) -> Result<Self> {
-        let prepared = crate::image_match::prepare_with_workers(
+        let prepared = crate::image_match::prepare(
             templates
                 .iter()
                 .enumerate()
-                .map(|(i, t)| (i as u64, t.rgb.clone())),
+                .map(|(i, t)| (i as u64 + 1, t.rgb.clone())),
             threshold,
-            if mode == MatchMode::Presence { 1 } else { 2 },
         )?
         .ok_or_else(|| anyhow::anyhow!("请添加识图模板"))?;
         Ok(Self {
@@ -109,42 +108,60 @@ impl Matcher {
         let frame = image.clone();
         let prepared = self.prepared.clone();
         let unique = self.mode == MatchMode::Unique;
+        use crate::image_match::ScanMode;
+        let mode = if unique {
+            ScanMode::Click
+        } else {
+            ScanMode::Presence
+        };
         let hits = run_detection(
             MATCH_BUSY.clone(),
-            move || crate::image_match::scan_visible(&prepared, &frame, unique, &[]),
+            move || crate::image_match::scan_visible(&prepared, &frame, mode, &[]),
             &mut check,
         )??;
-        let hits: Vec<_> = hits
-            .into_iter()
-            .map(|(h, ambiguous)| Hit {
-                x: h.box_xyxy[0],
-                y: h.box_xyxy[1],
-                width: h.box_xyxy[2] - h.box_xyxy[0],
-                height: h.box_xyxy[3] - h.box_xyxy[1],
-                score: h.score as f64,
-                ambiguous,
-            })
-            .collect();
-        let Some(mut best) = hits
-            .iter()
-            .copied()
-            .max_by(|a, b| a.score.total_cmp(&b.score))
-        else {
-            return Ok(None);
-        };
-        if !unique {
-            return Ok(Some(best));
-        }
-        best.ambiguous |= hits.iter().any(|h| {
-            h.ambiguous
-                || ((h.x >= best.x + best.width
-                    || best.x >= h.x + h.width
-                    || h.y >= best.y + best.height
-                    || best.y >= h.y + h.height)
-                    && best.score - h.score < 0.03)
+        let hits = hits.into_iter().map(|(h, ambiguous)| Hit {
+            candidate: h.target_id.parse().expect("numeric workflow template id"),
+            x: h.box_xyxy[0],
+            y: h.box_xyxy[1],
+            width: h.box_xyxy[2] - h.box_xyxy[0],
+            height: h.box_xyxy[3] - h.box_xyxy[1],
+            score: h.score as f64,
+            ambiguous,
         });
-        Ok(Some(best))
+        Ok(select_hit(hits, unique && self.count == 1))
     }
+}
+
+fn select_hit(hits: impl Iterator<Item = Hit>, single_click: bool) -> Option<Hit> {
+    // Use the configured order only for exact ties. Never compare template
+    // coordinates or require a score margin between alternative images.
+    let mut hits = hits.peekable();
+    if !single_click {
+        return hits.max_by(|a, b| {
+            a.score
+                .total_cmp(&b.score)
+                .then_with(|| b.candidate.cmp(&a.candidate))
+        });
+    }
+    // A single-image click still checks for copies across visible regions.
+    let first = hits.next()?;
+    if hits.peek().is_none() {
+        return Some(first);
+    }
+    let hits = std::iter::once(first).chain(hits).collect::<Vec<_>>();
+    let mut best = hits
+        .iter()
+        .copied()
+        .max_by(|a, b| a.score.total_cmp(&b.score))?;
+    best.ambiguous |= hits.iter().any(|h| {
+        best.score - h.score < 0.03
+            && (h.ambiguous
+                || h.x >= best.x + best.width
+                || best.x >= h.x + h.width
+                || h.y >= best.y + best.height
+                || best.y >= h.y + h.height)
+    });
+    Some(best)
 }
 
 #[cfg(test)]
@@ -191,11 +208,153 @@ mod tests {
         assert!(Template::new(&RgbaImage::from_pixel(20, 20, image::Rgba([255; 4]))).is_err());
     }
     #[test]
+    fn alternatives_report_the_candidate_and_use_the_first_for_equal_scores() {
+        let a = pattern();
+        let b = image::imageops::rotate90(&a);
+        let pair = [&a, &b].map(|im| Template::new(im).unwrap());
+        let matcher = Matcher::prepare(&pair, 980).unwrap();
+        for (im, candidate) in [(&a, 1), (&b, 2)] {
+            let mut frame = RgbaImage::from_pixel(97, 57, image::Rgba([255; 4]));
+            image::imageops::replace(&mut frame, im, 54, 20);
+            let hit = matcher.find(&frame, || Ok(())).unwrap().unwrap();
+            assert_eq!((hit.candidate, hit.x, hit.y), (candidate, 54, 20));
+            assert!(!hit.ambiguous);
+            let repeated = [im, im].map(|i| Template::new(i).unwrap());
+            let same = Matcher::prepare(&repeated, 980).unwrap();
+            let winner = same.find(&frame, || Ok(())).unwrap().unwrap();
+            assert!(!winner.ambiguous);
+            assert_eq!(winner.candidate, 1);
+        }
+    }
+    #[test]
+    fn three_alternatives_use_the_best_score_even_for_tiny_differences() {
+        let hit = |candidate, score: f32| Hit {
+            candidate,
+            score: score.into(),
+            x: candidate as u32 * 12,
+            y: 10,
+            width: 8,
+            height: 9,
+            ambiguous: false,
+        };
+        for (score, expected) in [(0.90, 3), (0.9499, 3), (0.95, 1), (0.9501, 1)] {
+            let hits = [hit(3, 0.95), hit(2, 0.71), hit(1, score)];
+            let chosen = select_hit(hits.into_iter(), false).unwrap();
+            assert_eq!(chosen.candidate, expected);
+            assert!(!chosen.ambiguous);
+        }
+    }
+    #[test]
+    fn alternatives_do_not_let_weaker_duplicates_veto_the_clear_winner() {
+        let a = pattern();
+        let b = image::imageops::rotate90(&a);
+        let mut weaker = a.clone();
+        for (i, pixel) in weaker.pixels_mut().enumerate() {
+            if i % 13 == 0 {
+                *pixel = image::Rgba([255 - pixel[0], 255 - pixel[1], 255 - pixel[2], 255]);
+            }
+        }
+        let mut frame = RgbaImage::from_pixel(132, 50, image::Rgba([255; 4]));
+        for x in [5, 44] {
+            image::imageops::replace(&mut frame, &weaker, x, 15);
+        }
+        let weak = Template::new(&a)
+            .unwrap()
+            .find(&frame, 750, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(weak.score < 0.97 && weak.ambiguous, "{weak:?}");
+        image::imageops::replace(&mut frame, &b, 99, 12);
+        for pair in [[&a, &b], [&b, &a]] {
+            let templates = pair.map(|im| Template::new(im).unwrap());
+            let matcher = Matcher::prepare(&templates, 750).unwrap();
+            let best = matcher.find(&frame, || Ok(())).unwrap().unwrap();
+            assert_eq!((best.x, best.y), (99, 12));
+            assert!(!best.ambiguous, "{best:?}");
+        }
+    }
+    #[test]
+    fn perfect_later_image_keeps_a_brightness_shifted_tie_in_config_order() {
+        let a = RgbaImage::from_fn(32, 32, |x, y| {
+            let v = if (x + y) % 2 == 0 { 32 } else { 96 };
+            image::Rgba([v, v, v, 255])
+        });
+        let b = pattern();
+        let mut frame = RgbaImage::from_pixel(200, 100, image::Rgba([255; 4]));
+        let shifted = image::imageops::brighten(&a, 32);
+        image::imageops::replace(&mut frame, &shifted, 46, 17);
+        image::imageops::replace(&mut frame, &b, 119, 32);
+        for mode in [MatchMode::Unique, MatchMode::Presence] {
+            let pair = [&a, &b].map(|im| Template::new(im).unwrap());
+            let matcher = Matcher::for_mode(&pair, 600, mode).unwrap();
+            let best = matcher.find(&frame, || Ok(())).unwrap().unwrap();
+            assert_eq!((best.candidate, best.score), (1, 1.));
+            let mut masked = frame.clone();
+            for y in 0..100 {
+                masked[(52, y)][3] = 0;
+            }
+            let best = matcher.find(&masked, || Ok(())).unwrap().unwrap();
+            assert_eq!((best.candidate, best.x, best.y), (2, 119, 32));
+        }
+    }
+
+    #[test]
     fn matching_is_interruptible() {
         assert!(Template::new(&pattern())
             .unwrap()
             .find(&RgbaImage::new(200, 200), 950, || anyhow::bail!("cancel"))
             .is_err());
+    }
+    #[test]
+    #[ignore = "release timing on synthetic client frames"]
+    fn benchmark_alternatives() {
+        fn texture(w: u32, h: u32, mut seed: u32) -> RgbaImage {
+            RgbaImage::from_fn(w, h, |_, _| {
+                let mut byte = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                };
+                image::Rgba([byte(), byte(), byte(), 255])
+            })
+        }
+        let a = texture(80, 86, 71);
+        let b = texture(80, 86, 103);
+        let templates = [&a, &b].map(|t| Template::new(t).unwrap());
+        let click = Matcher::prepare(&templates, 600).unwrap();
+        let presence = Matcher::for_mode(&templates, 600, MatchMode::Presence).unwrap();
+        let mut noisy = b.clone();
+        for (i, pixel) in noisy.pixels_mut().enumerate() {
+            if i % 7 == 0 {
+                for c in &mut pixel.0[..3] {
+                    *c = 255 - *c;
+                }
+            }
+        }
+        for (name, template, expected) in [
+            ("A", Some(&a), Some(1)),
+            ("B", Some(&b), Some(2)),
+            ("noisy", Some(&noisy), Some(2)),
+            ("none", None, None),
+        ] {
+            let mut frame = texture(2049, 1152, 113);
+            if let Some(im) = template {
+                image::imageops::replace(&mut frame, im, 820, 617);
+            }
+            for (kind, matcher) in [("click", &click), ("presence", &presence)] {
+                let start = std::time::Instant::now();
+                let hit = matcher.find(&frame, || Ok(())).unwrap();
+                println!(
+                    "probe {kind} {name} elapsed={:?} hit={hit:?}",
+                    start.elapsed()
+                );
+                assert_eq!(
+                    hit.map(|h| (h.candidate, h.x, h.y)),
+                    expected.map(|id| (id, 820, 617))
+                );
+            }
+        }
     }
     #[test]
     #[ignore = "release benchmark; synthetic pixels only"]

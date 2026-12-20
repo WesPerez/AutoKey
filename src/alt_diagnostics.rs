@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 
 enum Event {
     Hook(&'static str),
+    Combo(&'static str),
     Engine(&'static str, &'static str),
     TaskShortcut(u64, crate::workflow::shortcut::Shortcut, &'static str, u64),
     Finish,
@@ -24,6 +25,7 @@ impl Session {
                 while let Ok(event) = rx.recv() {
                     match event {
                         Event::Hook(label) => logging::log_event("left_alt", label),
+                        Event::Combo(label) => logging::log_event("combo_input", label),
                         Event::Engine(source, result) => logging::log_event(
                             "run_command",
                             &format!("source={source} result={result}"),
@@ -69,6 +71,12 @@ impl Drop for Session {
 pub fn record(label: &'static str) {
     if let Some(tx) = EVENTS.get() {
         let _ = tx.try_send(Event::Hook(label));
+    }
+}
+
+pub fn combo(label: &'static str) {
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.try_send(Event::Combo(label));
     }
 }
 

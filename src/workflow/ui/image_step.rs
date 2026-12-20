@@ -50,6 +50,7 @@ impl Editor {
     ) {
         let (mode, templates, threshold, timeout, poll_ms, region, click) = match action {
             Action::ImageClick {
+                continue_on_miss,
                 templates,
                 threshold,
                 timeout_ms,
@@ -59,7 +60,7 @@ impl Editor {
             } => {
                 ui.colored_label(
                     theme::WARNING_ORANGE,
-                    "运行时切到目标窗口并点击唯一匹配位置，多个相似位置会跳过本轮。",
+                    "前台点击 · 多张图只点击达标且得分最高的一张，同分按排列顺序",
                 );
                 (
                     MatchMode::Unique,
@@ -68,7 +69,7 @@ impl Editor {
                     Some(timeout_ms),
                     poll_ms,
                     region,
-                    Some(click),
+                    Some((click, continue_on_miss)),
                 )
             }
             Action::WaitImage {
@@ -114,7 +115,7 @@ impl Editor {
                         if presence {
                             "任一命中即可"
                         } else {
-                            "仅点击唯一匹配"
+                            "只点最高分"
                         },
                     );
                 }
@@ -346,6 +347,9 @@ impl Editor {
         self.paste_epoch = epoch;
         if (paste || button || add_picture) && templates.len() < 8 {
             self.paste(ctx, task, mode);
+            if let Some(job) = &mut self.job {
+                job.paste_focus = focused.then_some(paste_id);
+            }
         }
         if let Some(i) = remove {
             let removed = templates.remove(i);
@@ -388,8 +392,8 @@ impl Editor {
                 }
             }
         });
-        if let Some(click) = click {
-            click_options(ui, click);
+        if let Some((click, continue_on_miss)) = click {
+            click_options(ui, click, Some(continue_on_miss));
         }
         egui::CollapsingHeader::new(if region.is_some() {
             "限定搜索区域 · 已启用"

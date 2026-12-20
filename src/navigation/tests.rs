@@ -1,4 +1,5 @@
 use super::*;
+mod compact_floors;
 mod lab;
 pub(super) mod photos;
 mod recovery;
@@ -325,6 +326,9 @@ fn ignore_outside_decoys_and_reject_holes_or_ambiguous_markers() {
 
 #[derive(Default)]
 struct Sim {
+    logged: Option<recovery::Replay>,
+    handoff: Option<recovery::Handoff>,
+    cycle: Option<recovery::Cycle>,
     lab: Option<lab::Bridge>,
     x: i32,
     frames: u32,
@@ -336,6 +340,9 @@ struct Sim {
     disappear: bool,
     lose_crop: bool,
     busy_once: bool,
+    interrupt_once: Option<u16>,
+    missing_after_press: u32,
+    missed_regions: Vec<Option<Rect>>,
     hide_goal_on_frame: Option<u32>,
     cancel: Option<Arc<AtomicBool>>,
     collection: Option<series::Prompt>,
@@ -350,10 +357,15 @@ struct SlowMovement {
     update_at: u32,
     started: Option<Instant>,
     durations: Vec<Duration>,
+    reposition: Option<Arc<OutputGate>>,
+    idle_frames: usize,
 }
 thread_local! {static SIM: RefCell<Sim> = RefCell::new(Sim::default());}
 fn observe(key: u16, up: bool, _: bool) -> Result<()> {
     SIM.with_borrow_mut(|s| {
+        if let Some(replay) = &mut s.logged {
+            return replay.key(key, up);
+        }
         if let Some(lab) = s.lab.as_mut() {
             return lab.key(key, up);
         }
@@ -365,6 +377,13 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
             return Err(keys::InputBusy(key).into());
         }
         assert!(s.frames >= 5, "issued input before goal confirmation");
+        if !up && s.interrupt_once == Some(key) {
+            // Independent input began and ended between a down and its up.
+            // Exercise the actual stamp check, not just an injected error.
+            s.interrupt_once = None;
+            crate::release_recovery::passed_input(key, true);
+            crate::release_recovery::passed_input(key, false);
+        }
         s.events.push((key, up));
         if let Some(slow) = &mut s.slow {
             assert_eq!(key, keys::RIGHT);
@@ -416,7 +435,7 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
                 k if k == jump => {
                     if s.held.contains(&keys::DOWN) {
                         s.on_top = false;
-                        if let Some(cancel) = &s.cancel {
+                        if let Some(cancel) = s.cancel.as_ref().filter(|_| s.handoff.is_none()) {
                             cancel.store(true, Ordering::Release);
                         }
                     }
@@ -436,6 +455,9 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
 }
 pub(super) fn capture_prompt() -> Result<RgbaImage> {
     SIM.with_borrow_mut(|s| {
+        if let Some(replay) = &mut s.logged {
+            return replay.prompt();
+        }
         if let Some(lab) = s.lab.as_mut() {
             return lab.prompt();
         }
@@ -450,6 +472,12 @@ pub(super) fn capture_prompt() -> Result<RgbaImage> {
 }
 pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
     SIM.with_borrow_mut(|s| {
+        if let Some(replay) = &mut s.logged {
+            if replay.finished() {
+                s.cancel.as_ref().unwrap().store(true, Ordering::Release);
+            }
+            return replay.frame();
+        }
         if let Some(lab) = s.lab.as_mut() {
             return lab.frame(region);
         }
@@ -457,11 +485,46 @@ pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
             return stage.frame(region);
         }
         s.frames += 1;
+        if let Some(cycle) = &mut s.cycle {
+            assert!(s.frames < 160, "recovery did not finish");
+            return Ok(cycle.frame(&s.events, s.cancel.as_ref().unwrap()));
+        }
         ensure!(s.frames <= 120, "fixture did not finish");
+        if let Some(handoff) = &mut s.handoff {
+            return Ok(handoff.frame(
+                s.frames,
+                region.is_none(),
+                &s.events,
+                s.cancel.as_ref().unwrap(),
+            ));
+        }
+        if !s.events.is_empty() && s.missing_after_press > 0 {
+            s.missing_after_press -= 1;
+            s.missed_regions.push(region);
+            return Ok(RgbaImage::from_pixel(800, 480, Rgba([41, 74, 97, 255])));
+        }
         if let Some(slow) = &mut s.slow {
             if slow.update_at == s.frames {
                 slow.update_at = 0;
                 s.x += 14;
+            }
+            if let Some(gate) = &slow.reposition {
+                // Move externally only after the controller has released output.
+                // The next round also begins with two unpaused search frames.
+                // Leave the player at 74 until that round has sent its input.
+                let presses = slow.durations.len();
+                if (presses > 6 || (presses == 6 && slow.idle_frames < 2)) && !gate.navigating() {
+                    slow.idle_frames += 1;
+                    match slow.idle_frames {
+                        1 => s.x = 74,
+                        3 => s.x = 60,
+                        6 => s.cancel.as_ref().unwrap().store(true, Ordering::Release),
+                        _ => (),
+                    }
+                }
+                if s.frames >= 115 {
+                    s.cancel.as_ref().unwrap().store(true, Ordering::Release);
+                }
             }
         }
         if let Some(prompt) = &mut s.collection {
@@ -521,12 +584,13 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
     let window = HiddenWindow::create(Default::default());
     let binding = Arc::new(WindowBinding::for_hidden_window(window.0, window.0));
     keys::OBSERVER.with_borrow_mut(|v| *v = Some(observe));
-    for scenario in 0..3 {
+    for scenario in 0..4 {
         let cancel = Arc::new(AtomicBool::new(false));
         SIM.with_borrow_mut(|s| {
             *s = Sim {
                 x: 60,
                 disappear: scenario == 1,
+                missing_after_press: u32::from(scenario == 3),
                 lose_crop: scenario == 0,
                 cancel: (scenario == 2).then_some(cancel.clone()),
                 ..Default::default()
@@ -592,16 +656,14 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             } else {
                 assert!(result.is_err());
                 assert_eq!(s.events.len(), 4);
+                if scenario == 3 {
+                    assert_eq!(s.missed_regions.len(), 1, "never retry with Up held");
+                    assert!(result.unwrap_err().is::<SceneLost>());
+                }
             }
         });
     }
     {
-        SIM.with_borrow_mut(|s| {
-            *s = Sim {
-                x: 88,
-                ..Default::default()
-            }
-        });
         let cancel = Arc::new(AtomicBool::new(false));
         let (commands, _rx) = std::sync::mpsc::channel();
         let mut worker = Worker {
@@ -632,6 +694,42 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             target: None,
         };
 
+        // A missing full-search frame after releasing a key must not
+        // discard the round. Continuous loss still ends it, without moving.
+        for (crop, misses) in [(false, 1), (true, 2), (false, 4)] {
+            worker.reset_round();
+            worker.wide_capture = !crop;
+            SIM.with_borrow_mut(|s| {
+                *s = Sim {
+                    x: 74,
+                    on_top: true,
+                    missing_after_press: misses,
+                    ..Default::default()
+                }
+            });
+            let result = worker.run(false);
+            if misses <= 2 {
+                assert!(result.unwrap().contains("已到达"));
+            } else {
+                assert!(result.unwrap_err().is::<SceneLost>());
+                assert!(worker.state.lock().scene.is_none());
+            }
+            SIM.with_borrow(|s| {
+                assert_eq!(s.missed_regions.len(), misses.min(3) as usize);
+                assert_eq!(s.missed_regions[0].is_some(), crop);
+                assert!(s.missed_regions.iter().skip(1).all(Option::is_none));
+                assert_eq!(s.events, [(keys::RIGHT, false), (keys::RIGHT, true)]);
+                assert!(s.held.is_empty());
+            });
+            assert!(!worker.gate.automatic_paused() && !keys::unreleased());
+        }
+        worker.reset_round();
+        SIM.with_borrow_mut(|s| {
+            *s = Sim {
+                x: 88,
+                ..Default::default()
+            }
+        });
         worker.options.rope = Some(82);
         worker.options.jump = None;
         assert!(worker.run(false).unwrap().contains("已到达"));
@@ -640,6 +738,8 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             assert!(s.held.is_empty());
         });
         assert!(!keys::unreleased());
+        recovery::exercise_logged_landings(&mut worker);
+        recovery::exercise_caught_rope(&mut worker);
     }
     for (ignore, late, expected_ms) in [
         (0, true, &[55, 55][..]),
@@ -707,6 +807,9 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
                 assert_eq!(s.x, 88);
             }
         });
+        if ignore == usize::MAX {
+            recovery::exercise_reposition(&mut worker);
+        }
     }
     // Verify the actual output sequence and the cancellation path during
     // overlap with a remapped jump key. No desktop events are emitted.
@@ -754,15 +857,14 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
                 action: Action::JumpDown,
                 to: if unexpected { (60, 72) } else { (60, 112) },
             },
-            (60, 32),
-            (88, 32),
             &scene,
             0,
+            &RoundInput::default(),
         );
         if interrupt {
             assert!(result.is_err());
         } else {
-            assert_eq!(result.unwrap(), !unexpected);
+            assert_eq!(result.unwrap() == MoveOutcome::Complete, !unexpected);
         }
         SIM.with_borrow(|s| {
             assert_eq!(s.events, [(40, false), (88, false), (88, true), (40, true)]);
@@ -775,8 +877,7 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
     keys::OBSERVER.with_borrow_mut(|v| *v = None);
 }
 
-#[test]
-fn changing_background_does_not_invent_workshop_connections() {
+fn workshop_background() -> RgbaImage {
     // Synthetic fixture independent of local screenshots or external programs.
     let mut im = frame(414, 175);
     for (x, y) in [(20, 139), (180, 38), (392, 139)] {
@@ -802,32 +903,106 @@ fn changing_background_does_not_invent_workshop_connections() {
     ] {
         for x in l..=r {
             im[(x, y)] = Rgba([81, 64, 21, 255]);
+            // Keep ledges visible after downsampling to 277 pixels.
+            im[(x, y + 1)] = Rgba([81, 64, 21, 255]);
         }
     }
     for y in 100..125 {
         im[(248, y)] = Rgba([8, 11, 12, 255]);
     }
-    for (x, y, player) in [(241, 60, true), (269, 111, false)] {
-        for i in -13i32..=13 {
-            for j in -13i32..=13 {
-                let d = if player {
-                    ((i * i + j * j) as f32).sqrt().round() as i32
-                } else {
-                    i.abs() + j.abs()
-                };
-                let color = if (10..=12).contains(&d) {
-                    Rgba([155, 155, 155, 255])
-                } else if d <= 6 && player {
-                    Rgba([255, 240, 1, 255])
-                } else if d <= 6 {
-                    Rgba([227, 103, 255, 255])
-                } else {
-                    continue;
-                };
-                im[((x + i) as u32, (y + j) as u32)] = color;
+    im
+}
+
+fn workshop_marker(im: &mut RgbaImage, (x, y): Point, player: bool) {
+    for i in -13i32..=13 {
+        for j in -13i32..=13 {
+            let d = if player {
+                ((i * i + j * j) as f32).sqrt().round() as i32
+            } else {
+                i.abs() + j.abs()
+            };
+            let color = if (10..=12).contains(&d) {
+                Rgba([155, 155, 155, 255])
+            } else if d <= 6 && player {
+                Rgba([255, 240, 1, 255])
+            } else if d <= 6 {
+                Rgba([227, 103, 255, 255])
+            } else {
+                continue;
+            };
+            im[((x + i) as u32, (y + j) as u32)] = color;
+        }
+    }
+}
+
+#[test]
+#[ignore = "release benchmark, synthetic pixels and hidden GDI only"]
+fn benchmark_navigation_stages() {
+    use crate::{input::tests::HiddenWindow, workflow::platform::replay_client_pixels};
+    fn measure(name: &str, n: usize, mut work: impl FnMut()) {
+        work();
+        let mut times = Vec::with_capacity(n);
+        for _ in 0..n {
+            let start = Instant::now();
+            work();
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!(
+            "{name} n={n} median={:?} p95={:?}",
+            times[n / 2],
+            times[n * 95 / 100]
+        );
+    }
+    let root = HiddenWindow::create(Default::default());
+    let mut original = workshop_background();
+    workshop_marker(&mut original, (241, 60), true);
+    workshop_marker(&mut original, (269, 111), false);
+    let mut vision = Vision::default();
+    let mut page = RgbaImage::from_pixel(2049, 1152, BG);
+    let sequence = [37, 38, 38, 40];
+    image::imageops::replace(&mut page, &arrows::tests::prompt(&sequence), 805, 499);
+    image::imageops::replace(&mut page, &original, 11, 103);
+    let mut arrows = arrows::Detector::default();
+    measure("map_locked_414x175", 301, || {
+        let s = vision.read(&original).unwrap();
+        assert!(s.pair().is_some() && s.terrain.anchored);
+        std::hint::black_box(s);
+    });
+    measure("arrows_2049x1152", 51, || {
+        assert_eq!(arrows.read(&page).sequence.unwrap().keys(), sequence);
+    });
+    for (name, image) in [("map_gdi", &original), ("page_gdi", &page)] {
+        measure(name, 31, || {
+            let result = replay_client_pixels(root.0, image, &[]).unwrap();
+            assert_eq!(result.dimensions(), image.dimensions());
+            std::hint::black_box(result);
+        });
+    }
+}
+
+#[test]
+fn mask_search_preserves_offsets_flags_and_short_tails() {
+    let mask: Vec<_> = (0..95u8)
+        .map(|i| if i % 11 == 0 { 1 << (i % 4) } else { 0 })
+        .collect();
+    for len in 0..=mask.len() {
+        for start in 0..=len {
+            for bit in [1, 2, 3, 4, 8] {
+                assert_eq!(
+                    vision::next_component(&mask[..len], start, bit),
+                    (start..len).find(|&i| mask[i] & bit != 0)
+                );
             }
         }
     }
+}
+
+#[test]
+fn changing_background_does_not_invent_workshop_connections() {
+    let mut im = workshop_background();
+    workshop_marker(&mut im, (241, 60), true);
+    workshop_marker(&mut im, (269, 111), false);
     let mut v = Vision::default();
     let a = v.read(&im).unwrap();
     assert!(a.terrain.anchored);
@@ -852,6 +1027,42 @@ fn changing_background_does_not_invent_workshop_connections() {
     let changed = v.read(&im).unwrap();
     assert!(!changed.terrain.anchored);
     assert!(!changed.terrain.consistent_with(&b.terrain));
+}
+
+#[test]
+fn diamond_center_stays_fixed_when_the_player_covers_one_tip() {
+    let mut vision = Vision::default();
+    let goal = (116, 112);
+    for (dx, dy) in [(0, -1), (0, 1), (1, 0), (-1, 0)] {
+        for d in 0..=27 {
+            let p = (goal.0 + dx * d, goal.1 + dy * d);
+            let mut im = frame(220, 160);
+            for i in -15i32..=15 {
+                for j in -15i32..=15 {
+                    let r = i.abs() + j.abs();
+                    if (13..=15).contains(&r) || r <= 8 {
+                        im[((goal.0 + i) as u32, (goal.1 + j) as u32)] = Rgba([222, 103, 255, 255]);
+                    }
+                }
+            }
+            for i in -10i32..=10 {
+                for j in -10i32..=10 {
+                    if i * i + j * j <= 100 {
+                        im[((p.0 + i) as u32, (p.1 + j) as u32)] = BG;
+                    }
+                }
+            }
+            mark(&mut im, p, true);
+            let s = vision.read(&im).unwrap();
+            assert_eq!(
+                s.pair(),
+                Some((p, goal)),
+                "d={d} p={p:?} goal={:?} ambiguous={}",
+                s.goal,
+                s.ambiguous
+            );
+        }
+    }
 }
 
 #[test]
@@ -997,7 +1208,7 @@ fn one_pixel_per_two_frames_is_still_progress_in_both_directions() {
             let y = 80 + direction * (frame / 2);
             let t = at(frame as u64 * 40);
             landing.observe(y, rising, t);
-            assert!(!landing.ready(true, t));
+            assert!(!landing.ready(t));
         }
         // One pixel of reverse noise may occur at the endpoint.
         for (ms, dy, ready) in [
@@ -1007,10 +1218,10 @@ fn one_pixel_per_two_frames_is_still_progress_in_both_directions() {
             (560, 5, true),
         ] {
             landing.observe(80 + direction * dy, rising, at(ms));
-            assert_eq!(landing.ready(true, at(ms)), ready);
+            assert_eq!(landing.ready(at(ms)), ready);
         }
         landing.observe(80 + direction * 6, rising, at(600));
-        assert!(!landing.ready(true, at(600)));
+        assert!(!landing.ready(at(600)));
     }
 }
 
@@ -1120,7 +1331,12 @@ fn map_crop_replay() {
         let mut v = Vision::default();
         let s = v.read(&im).unwrap();
         let [x, y, w, h] = s.frame;
-        println!("frame={:?} dots={:?}", s.frame, s.pair());
+        println!(
+            "frame={:?} dots={:?} route={:?}",
+            s.frame,
+            s.pair(),
+            s.route()
+        );
         assert!(s.pair().is_some());
         let crop = image::imageops::crop_imm(&im, x, y, w, h).to_image();
         for _ in 0..5 {

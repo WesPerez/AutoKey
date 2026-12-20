@@ -127,6 +127,16 @@ impl Detection {
             "row_geometry"
         }
     }
+    // Always include the full width to retain potential competing symbols.
+    fn candidate_band(&self, (w, h): (u32, u32), max_size: u32) -> Option<Rect> {
+        let size = self.candidates.iter().map(Arrow::size).max()?;
+        let top = self.candidates.iter().map(Arrow::y).min()?;
+        let bottom = self.candidates.iter().map(Arrow::y).max()?;
+        let y = top.saturating_sub(2 * size);
+        let height = h.min(bottom + 2 * size) - y;
+        (size <= max_size && bottom - top <= size && u64::from(w) * u64::from(height) <= 1_200_000)
+            .then_some([0, y, w, height])
+    }
     pub(super) fn same_row(&self) -> bool {
         let row = &self.candidates;
         if row.len() != 4 {
@@ -364,9 +374,9 @@ impl Detector {
     pub fn read(&mut self, im: &RgbaImage) -> Detection {
         let (w, h) = im.dimensions();
         if u64::from(w) * u64::from(h) <= 1_200_000 {
-            return self.search(im, 1);
+            return self.native(im);
         }
-        let coarse = self.search(im, 2);
+        let coarse = self.search(im, 2, false);
         if coarse.conflict.is_some()
             || coarse.sequence.is_some()
             || !(1..=4).contains(&coarse.candidates.len())
@@ -376,16 +386,11 @@ impl Detector {
         // If subsampling lost an edge on a small icon, revisit just the
         // candidate band at native resolution. Keep the full width so extra
         // symbols and missing end arrows are visible. Never guess a direction.
-        let top = coarse.candidates.iter().map(Arrow::y).min().unwrap();
-        let bottom = coarse.candidates.iter().map(Arrow::y).max().unwrap();
-        let size = coarse.candidates.iter().map(Arrow::size).max().unwrap();
-        let y = top.saturating_sub(2 * size);
-        let height = h.min(bottom + 2 * size) - y;
-        if bottom - top > size || u64::from(w) * u64::from(height) > 1_200_000 {
+        let Some([_, y, _, height]) = coarse.candidate_band((w, h), 240) else {
             return coarse;
-        }
+        };
         let band = image::imageops::crop_imm(im, 0, y, w, height).to_image();
-        let mut details = self.search(&band, 1);
+        let mut details = self.native(&band);
         details.native_band = Some([0, y, w, height]);
         for a in &mut details.candidates {
             a.bounds[1] += y;
@@ -404,7 +409,47 @@ impl Detector {
         }
         details
     }
-    fn search(&mut self, im: &RgbaImage, step: usize) -> Detection {
+    fn native(&mut self, im: &RgbaImage) -> Detection {
+        let mut found = self.search(im, 1, false);
+        // Small translucent arrows can lose their tails at a fixed colour
+        // cutoff. Revisit only a plausible row in this same captured frame.
+        if found.conflict.is_some() || !(1..=3).contains(&found.candidates.len()) {
+            return found;
+        }
+        let Some(rect @ [_, y, w, height]) = found.candidate_band(im.dimensions(), 48) else {
+            return found;
+        };
+        let band = image::imageops::crop_imm(im, 0, y, w, height).to_image();
+        let extra = self.search(&band, 1, true);
+        found.native_band = Some(rect);
+        found.components += extra.components;
+        found.best_rejected = found.best_rejected.max(extra.best_rejected);
+        found.conflict = extra.conflict;
+        if found.candidates.len() + extra.candidates.len() > MAX_CANDIDATES {
+            found.conflict = Some("candidate_limit");
+            return found;
+        }
+        for mut a in extra.candidates {
+            a.bounds[1] += y;
+            if found
+                .candidates
+                .iter()
+                .any(|b| b.overlaps(&a) && b.key != a.key)
+            {
+                found.conflict = Some("orientation_conflict");
+            }
+            found.candidates.push(a);
+        }
+        found.resolve();
+        if found.sequence.is_some() && found.candidates.len() != 4 {
+            found.sequence = None;
+            found.conflict = Some("extra_symbol");
+        }
+        found.check_coverage(im);
+        found
+    }
+
+    fn search(&mut self, im: &RgbaImage, step: usize, refine: bool) -> Detection {
         let mut result = Detection::default();
         let (w, h) = im.dimensions();
         if w < 80 || h < 16 {
@@ -414,8 +459,8 @@ impl Detector {
         let stride = cols + 2;
         self.levels.resize((rows + 2) * stride, 0);
         self.levels.fill(0);
-        // Three chroma cuts separate a translucent icon on light, dark or
-        // colourful backgrounds. Upper bits retain the masks for scoring.
+        // Keep each chroma mask in the upper bits for scoring after the
+        // flood fill. Only the small candidate band uses the dimmer cuts.
         for (y, row) in im
             .as_raw()
             .chunks_exact(w as usize * 4)
@@ -428,6 +473,16 @@ impl Detector {
                 let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
                 let high = r.max(g).max(b);
                 let chroma = high - r.min(g).min(b);
+                if refine {
+                    if a != 0 && high >= 82 && chroma >= 60 {
+                        let mask = 1u8
+                            | (u8::from(high >= 125 && chroma >= 92) << 1)
+                            | (u8::from(high >= 140 && chroma >= 115) << 2)
+                            | (u8::from(high >= 110 && chroma >= 65) << 3);
+                        *v = mask | (mask << 4);
+                    }
+                    continue;
+                }
                 if a == 0 || high < 133 || chroma < 81 {
                     continue;
                 }
@@ -447,7 +502,7 @@ impl Detector {
             }
         }
         for bit in [2u8, 4, 1, 8] {
-            if bit == 8 {
+            if bit == 8 && !refine {
                 if step != 1 || result.candidates.len() < 2 {
                     break;
                 }
@@ -456,11 +511,10 @@ impl Detector {
                     break;
                 }
             }
-            for k in 0..self.levels.len() {
-                if self.levels[k] & bit == 0 {
-                    continue;
-                }
-                let (bounds, count) = self.component(k, stride, bit);
+            let mut at = 0;
+            while let Some(first) = super::vision::next_component(&self.levels, at, bit) {
+                at = first + 1;
+                let (bounds, count) = self.component(first, stride, bit);
                 let [x, y, dx, dy] = bounds;
                 if dx.min(dy) * (step as u32) < 16
                     || dx.max(dy) * (step as u32) > 240
@@ -486,20 +540,25 @@ impl Detector {
         if result.sequence.is_none() && result.conflict.is_none() {
             result.resolve();
         }
+        result.check_coverage(im);
+        result
+    }
+}
+impl Detection {
+    fn check_coverage(&mut self, im: &RgbaImage) {
         // Captured pixels belonging to a covering window are deliberately
         // made transparent. Even a small hole can change an arrow's tip.
-        let row = result.sequence.or_else(|| {
-            let four: [Arrow; 4] = result.candidates.as_slice().try_into().ok()?;
-            (result.conflict.is_none() && result.same_row()).then_some(Sequence(four))
+        let row = self.sequence.or_else(|| {
+            let four: [Arrow; 4] = self.candidates.as_slice().try_into().ok()?;
+            (self.conflict.is_none() && self.same_row()).then_some(Sequence(four))
         });
         if let Some(sequence) = row {
             let [l, t, w, h] = sequence.region(im.dimensions());
             if (t..t + h).any(|y| (l..l + w).any(|x| im[(x, y)].0[3] == 0)) {
-                result.conflict = Some("masked_prompt");
-                result.sequence = None;
+                self.conflict = Some("masked_prompt");
+                self.sequence = None;
             }
         }
-        result
     }
 }
 #[cfg(test)]

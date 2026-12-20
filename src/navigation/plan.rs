@@ -9,6 +9,17 @@ pub struct Shelf {
     pub r: i32,
     pub y: i32,
 }
+impl Shelf {
+    const TOLERANCE: i32 = 2;
+    // Signed clearance of the marker centre. A negative value is outside.
+    pub(super) fn margin(self, x: i32) -> i32 {
+        (x - self.l).min(self.r - x)
+    }
+    pub(super) fn safe(self, x: i32) -> bool {
+        self.margin(x) >= 3
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rope {
     pub x: i32,
@@ -22,12 +33,17 @@ pub struct Terrain {
     pub ropes: Vec<Rope>,
     pub dark: bool,
     pub anchored: bool,
+    // Same-platform occlusion only. Never a standing or arrival tolerance.
+    pub marker_overlap: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Walk(u16),
     Edge(u16),
     Climb,
+    // Recovery from a confirmed mid-rope stop. Unlike Climb, the player is
+    // already attached, so pressing Jump first could detach them.
+    Ascend,
     Descend,
     JumpDown,
     Lift(u16),
@@ -36,7 +52,7 @@ impl Action {
     pub fn key(self) -> u16 {
         match self {
             Self::Walk(key) | Self::Edge(key) | Self::Lift(key) => key,
-            Self::Climb => UP,
+            Self::Climb | Self::Ascend => UP,
             Self::Descend | Self::JumpDown => DOWN,
         }
     }
@@ -50,13 +66,24 @@ impl Move {
     pub fn walking(self) -> bool {
         matches!(self.action, Action::Walk(_))
     }
+    pub fn attempts(self, failures: &[Self]) -> usize {
+        failures.iter().filter(|m| m.same_passage(self)).count()
+    }
+    pub const ROPE_LIMIT: usize = 2;
     pub fn same_passage(self, other: Self) -> bool {
-        self.action == other.action
+        (self.action == other.action
+            || matches!(
+                (self.action, other.action),
+                (Action::Ascend, Action::Climb) | (Action::Climb, Action::Ascend)
+            ))
             && self.to.0.abs_diff(other.to.0) <= 5
             && self.to.1.abs_diff(other.to.1) <= 5
     }
 }
 impl Terrain {
+    fn walk_cost(&self, a: i32, b: i32) -> i32 {
+        (a - b).abs() * if self.dark { 22 } else { 8 }
+    }
     pub(super) fn consistent_with(&self, other: &Self) -> bool {
         if self.anchored != other.anchored || self.dark != other.dark || other.shelves.is_empty() {
             return false;
@@ -81,6 +108,7 @@ impl Terrain {
         if let Some(known) = Self::registered(im, [ox, oy, w, h], markers)
             .or_else(|| Self::ruins(im, [ox, oy, w, h], markers))
             .or_else(|| Self::forest(im, [ox, oy, w, h], markers))
+            .or_else(|| Self::compact(im, [ox, oy, w, h], markers))
         {
             return known;
         }
@@ -238,13 +266,94 @@ impl Terrain {
             .iter()
             .enumerate()
             .filter(|(_, s)| {
-                x >= s.l - 2 && x <= s.r + 2 && (s.y - y).abs() <= if self.dark { 5 } else { 3 }
+                s.margin(x) >= -Shelf::TOLERANCE && (s.y - y).abs() <= if self.dark { 5 } else { 3 }
             })
             .min_by_key(|(_, s)| (s.y - y).abs())
             .map(|(i, _)| i)
     }
+    // The search band is wider than the landing band. Inside a credible
+    // strand, a near-endpoint marker can still be attached to the rope.
+    pub(super) fn footing(&self, at: Point) -> Option<usize> {
+        let row = self.on(at)?;
+        if self.dark
+            && self.anchored
+            && self.shelves[row].y.abs_diff(at.1) > 3
+            && self
+                .ropes
+                .iter()
+                .any(|r| (row == r.upper || row == r.lower) && self.inside_strand(r, at))
+        {
+            return None;
+        }
+        Some(row)
+    }
+    fn inside_strand(&self, r: &Rope, at: Point) -> bool {
+        r.score >= 36
+            && r.x.abs_diff(at.0) <= 3
+            && self.shelves[r.upper].y < at.1
+            && at.1 < self.shelves[r.lower].y
+    }
+    // Only a registered map can support recovery without a visible floor.
+    // Ambiguous columns, near-floor dots and disconnected strands do not
+    // establish which key would lead to a safe landing.
+    pub(super) fn hanging_rope(&self, at: Point) -> Option<Rope> {
+        if !self.dark || !self.anchored || self.footing(at).is_some() {
+            return None;
+        }
+        let mut ropes = self.ropes.iter().filter(|r| self.inside_strand(r, at));
+        let rope = *ropes.next()?;
+        ropes.next().is_none().then_some(rope)
+    }
+    pub(super) fn down_rope(&self, rope: Rope) -> Move {
+        Move {
+            action: Action::Descend,
+            to: (rope.x, self.shelves[rope.lower].y),
+        }
+    }
+    pub(super) fn descent(&self, at: Point, target: Point) -> Option<Move> {
+        if !self.dark {
+            return None;
+        }
+        let upper = self.footing(at)?;
+        let lower = self.on(target)?;
+        self.ropes
+            .iter()
+            .filter(|r| {
+                r.score >= 36
+                    && r.upper == upper
+                    && r.lower == lower
+                    && r.x.abs_diff(at.0) <= 3
+                    && at.1 >= self.shelves[upper].y
+            })
+            .min_by_key(|r| r.x.abs_diff(at.0))
+            .map(|r| self.down_rope(*r))
+    }
 }
 impl Scene {
+    // The marked centre can miss a ledge that still catches the player.
+    // Reserve one marker-core radius when checking the vertical corridor.
+    // This margin never qualifies a point as standing or ready to collect.
+    pub(super) fn clearance(&self) -> i32 {
+        if self.terrain.anchored && self.terrain.dark {
+            ((self.frame[2] * 6 + 207) / 414).clamp(4, 10) as i32
+        } else {
+            Shelf::TOLERANCE
+        }
+    }
+
+    fn floor_below(&self, (x, y): Point) -> Option<(usize, Shelf)> {
+        let radius = self.clearance();
+        let (i, floor) = self
+            .terrain
+            .shelves
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, s)| s.y > y && s.margin(x) >= -radius)
+            .min_by_key(|(_, s)| s.y)?;
+        (floor.margin(x) >= 0).then_some((i, floor))
+    }
+
     pub fn pair(&self) -> Option<(Point, Point)> {
         (!self.ambiguous).then_some((self.player?, self.goal?))
     }
@@ -260,15 +369,10 @@ impl Scene {
         rope: Option<u16>,
     ) -> Option<(Option<Point>, Vec<Move>)> {
         let ((x, y), _) = self.pair()?;
-        if self.terrain.on((x, y)).is_some() {
+        if self.terrain.footing((x, y)).is_some() {
             return Some((None, self.plan_with_jump(failures, can_jump, rope)?));
         }
-        let support = self
-            .terrain
-            .shelves
-            .iter()
-            .filter(|s| s.l <= x && x <= s.r && s.y > y)
-            .min_by_key(|s| s.y)?;
+        let (_, support) = self.floor_below((x, y))?;
         let mut projected = self.clone();
         let landing = (x, support.y);
         projected.player = Some(landing);
@@ -286,9 +390,65 @@ impl Scene {
         can_jump: bool,
         rope: Option<u16>,
     ) -> Option<Vec<Move>> {
+        self.route_with_cost(failures, can_jump, rope, None)
+            .map(|(_, path)| path)
+    }
+
+    // Only evaluated after stable rope contact. Compare the full route via
+    // each endpoint, excluding a U-turn on the strand we are still on.
+    pub(super) fn rope_exit(
+        &self,
+        strand: Rope,
+        failures: &[Move],
+        can_jump: bool,
+        rope: Option<u16>,
+        tried: &[Move],
+    ) -> Option<Move> {
+        let (p, _) = self.pair()?;
+        let t = &self.terrain;
+        if self.tracked || t.hanging_rope(p) != Some(strand) {
+            return None;
+        }
+        let mut projected = self.clone();
+        let up = Move {
+            action: Action::Ascend,
+            to: (strand.x, t.shelves[strand.upper].y),
+        };
+        [t.down_rope(strand), up]
+            .into_iter()
+            .filter(|step| step.attempts(failures) < Move::ROPE_LIMIT && step.attempts(tried) == 0)
+            .filter(|step| {
+                let row = if step.action == Action::Ascend {
+                    strand.upper
+                } else {
+                    strand.lower
+                };
+                t.footing(step.to) == Some(row) && t.shelves[row].margin(strand.x) >= 0
+            })
+            .min_by_key(|step| {
+                projected.player = Some(step.to);
+                let cost = projected
+                    .route_with_cost(failures, can_jump, rope, Some(strand))
+                    .map(|(cost, _)| cost);
+                // Prefer a through route. If none survives, get off the rope
+                // at the nearer verified endpoint before planning again.
+                (
+                    cost.is_none(),
+                    cost.unwrap_or_default() + 6 * (step.to.1 - p.1).abs(),
+                )
+            })
+    }
+
+    fn route_with_cost(
+        &self,
+        failures: &[Move],
+        can_jump: bool,
+        rope: Option<u16>,
+        exclude: Option<Rope>,
+    ) -> Option<(i32, Vec<Move>)> {
         let (p, q) = self.pair()?;
         let t = &self.terrain;
-        let from = t.on(p)?;
+        let from = t.footing(p)?;
         let to = t.on(q)?;
         // A failed step blocks crossing that point in that direction, even
         // after walking away. Approaching it or moving away is still legal.
@@ -306,23 +466,27 @@ impl Scene {
         };
         if from == to {
             if p.0.abs_diff(q.0) <= 3 {
-                return Some(vec![]);
+                return Some((0, vec![]));
             }
             // A failed direction key cannot be cured by leaving solid ground
             // to approach a same-platform target through a loop.
             let key = if p.0 < q.0 { RIGHT } else { LEFT };
             return (!blocked(from, p.0, q.0)).then(|| {
-                vec![Move {
-                    action: Action::Walk(key),
-                    to: (q.0, t.shelves[to].y),
-                }]
+                (
+                    t.walk_cost(p.0, q.0),
+                    vec![Move {
+                        action: Action::Walk(key),
+                        to: (q.0, t.shelves[to].y),
+                    }],
+                )
             });
         }
         // Vertices are real entrances, exits and landings. There are no edges through voids.
         let mut nodes = vec![(from, p.0), (to, q.0)];
         let mut transitions = Vec::new();
         for r in &t.ropes {
-            if r.score < 36 {
+            // Keep the strand in the terrain for drop-mouth clearance.
+            if r.score < 36 || Some(*r) == exclude {
                 continue;
             }
             let k = nodes.len();
@@ -339,8 +503,8 @@ impl Scene {
                     action,
                     to: (r.x, t.shelves[nodes[b].0].y),
                 };
-                let attempts = failures.iter().filter(|m| m.same_passage(passage)).count();
-                if attempts < 2 {
+                let attempts = passage.attempts(failures);
+                if attempts < Move::ROPE_LIMIT {
                     // Once, retry a direct grab from a confirmed entrance
                     // before paying for a lift and multiple drops. The second
                     // miss still closes this passage for the whole round.
@@ -355,12 +519,20 @@ impl Scene {
                     } else {
                         attempts as i32 * 8000
                     };
-                    transitions.push((
-                        a,
-                        b,
-                        action,
-                        cost + 6 * height + 12 * (100 - r.score as i32) + penalty,
-                    ));
+                    let time = cost + 6 * height + 12 * (100 - r.score as i32) + penalty;
+                    transitions.push((a, b, action, time));
+                    if nodes[a].0 == from {
+                        // A single pixel below a registered floor is still
+                        // normal standing jitter. Prefer alignment unless
+                        // the dot is attached or walking proved ineffective.
+                        let attached = action == Action::Descend
+                            && p.1 > t.shelves[from].y + 1
+                            && t.descent(p, passage.to) == Some(passage);
+                        let stuck = p.0.abs_diff(r.x) <= 2 && blocked(from, p.0, r.x);
+                        if attached || stuck {
+                            transitions.push((0, b, action, time));
+                        }
+                    }
                 }
             }
         }
@@ -377,7 +549,10 @@ impl Scene {
                     };
                     (x, x + dx * 14)
                 };
-                if let Some((j, lower)) = t.below(i, land) {
+                if let Some((j, lower)) = self.floor_below((land, s.y + 9)) {
+                    if t.dark && !lower.safe(land) {
+                        continue;
+                    }
                     if t.shelves.iter().any(|other| {
                         (other.y - s.y).abs() <= 9 && (other.l..=other.r).contains(&land)
                     }) {
@@ -407,42 +582,72 @@ impl Scene {
         // demo has solid floors. Scan each useful column once, top to bottom.
         // A ledge too narrow to land on still blocks skipping to a lower one.
         let jump_down = can_jump && t.dark;
-        let lift = rope.filter(|_| !failures.iter().any(|m| matches!(m.action, Action::Lift(_))));
-        if lift.is_some() || jump_down {
+        // A missed lift rules out that top shelf, including neighbouring
+        // columns. Other tops remain usable from their own safe columns.
+        let failed_tops: Vec<_> = failures
+            .iter()
+            .filter(|m| matches!(m.action, Action::Lift(_)))
+            .filter_map(|m| t.on(m.to))
+            .collect();
+        if rope.is_some() || jump_down {
             let mut columns: Vec<_> = nodes.iter().map(|&(_, x)| x).collect();
+            for r in t.ropes.iter().filter(|r| r.score >= 36) {
+                columns.extend([r.x - 5, r.x + 5]);
+            }
+            let clearance = self.clearance();
+            let outside = (clearance + 1).max(4);
             for s in &t.shelves {
-                columns.extend([s.l - 4, s.l + 4, (s.l + s.r) / 2, s.r - 4, s.r + 4]);
+                columns.extend([
+                    s.l - outside,
+                    s.l + 4,
+                    (s.l + s.r) / 2,
+                    s.r - 4,
+                    s.r + outside,
+                ]);
             }
             columns.sort_unstable();
             columns.dedup();
             let mut rows: Vec<_> = t.shelves.iter().copied().enumerate().collect();
             rows.sort_unstable_by_key(|(_, s)| s.y);
             for x in columns {
-                let safe = |s: Shelf| x >= s.l + 3 && x <= s.r - 3;
                 let mut highest = None;
-                let mut previous = None;
+                let mut previous: Option<(usize, Shelf)> = None;
                 for &(row, s) in &rows {
-                    if x < s.l - 2 || x > s.r + 2 {
+                    if s.margin(x) < -clearance {
                         continue;
                     }
-                    let (top, high) = *highest.get_or_insert((row, s));
-                    if let Some(key) = lift {
-                        if safe(high) && safe(s) && s.y > high.y + 9 {
+                    // A higher lip can catch a lift even if the centre is
+                    // just outside it. The clearance loop blocks uncertain
+                    // tops without treating them as safe landing endpoints.
+                    if let Some(key) = rope {
+                        let (top, high) = *highest.get_or_insert((row, s));
+                        if high.safe(x)
+                            && s.safe(x)
+                            && s.y > high.y + 9
+                            && !failed_tops.contains(&top)
+                        {
                             let k = nodes.len();
                             nodes.extend([(row, x), (top, x)]);
                             transitions.push((
                                 k,
                                 k + 1,
                                 Action::Lift(key),
-                                490 + 3 * (s.y - high.y),
+                                // Break ties in favour of lifting immediately
+                                // instead of walking one pixel before the lift.
+                                490 + 3 * (s.y - high.y) + i32::from(row == from && x != p.0),
                             ));
                         }
                     }
                     if let Some((upper, above)) = previous {
                         if jump_down
-                            && safe(above)
-                            && safe(s)
+                            && above.safe(x)
+                            && s.safe(x)
                             && s.y > above.y + 9
+                            // Down + jump at a rope mouth can attach to the
+                            // rope instead of dropping through the floor.
+                            && !t.ropes.iter().any(|r| {
+                                r.score >= 36 && r.upper == upper && r.x.abs_diff(x) <= 4
+                            })
                             && !failures.iter().any(|m| {
                                 m.action == Action::JumpDown
                                     && m.to.1.abs_diff(s.y) <= 5
@@ -452,11 +657,23 @@ impl Scene {
                         {
                             let k = nodes.len();
                             nodes.extend([(upper, x), (row, x)]);
+                            // Break equal-cost ties in favour of a drop with
+                            // room to brake on both floors. Do not move off
+                            // an already safe column to gain extra clearance.
+                            let margin = above.margin(x).min(s.margin(x));
+                            let near_edge = i32::from(margin < 6 && !(upper == from && x == p.0));
+                            let aligned = upper == from
+                                && above.safe(p.0)
+                                && s.safe(p.0)
+                                && !t.ropes.iter().any(|r| {
+                                    r.score >= 36 && r.upper == upper && r.x.abs_diff(p.0) <= 4
+                                });
+                            let correction = i32::from(aligned && x != p.0);
                             transitions.push((
                                 k,
                                 k + 1,
                                 Action::JumpDown,
-                                260 + 2 * (s.y - above.y),
+                                260 + 2 * (s.y - above.y) + near_edge + correction,
                             ));
                         }
                     }
@@ -473,7 +690,7 @@ impl Scene {
         for pair in order.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if nodes[a].0 == nodes[b].0 {
-                let cost = (nodes[b].1 - nodes[a].1) * if t.dark { 22 } else { 8 };
+                let cost = t.walk_cost(nodes[a].1, nodes[b].1);
                 for (u, v, key) in [(a, b, RIGHT), (b, a, LEFT)] {
                     if cost == 0 || !blocked(nodes[u].0, nodes[u].1, nodes[v].1) {
                         edges[u].push((v, Action::Walk(key), cost));
@@ -529,18 +746,29 @@ impl Scene {
             }
             merged.push(m);
         }
-        // A retry does not make the marker more precise. Keep the same
-        // grab radius even after a miss. Skills require a safe actual column.
+        // Skills require a safe actual column. Only rope and edge
+        // entrances allow a short approach to be omitted.
         if merged.len() > 1
             && merged[0].walking()
-            && merged[0].to.0.abs_diff(p.0) <= 2
-            && matches!(
-                merged[1].action,
-                Action::Climb | Action::Descend | Action::Edge(_)
-            )
+            && match merged[1].action {
+                Action::Climb | Action::Descend => {
+                    // A failed grab from one pixel away justifies a finer
+                    // approach. A blocked approach still has the direct edge.
+                    let radius = if !t.anchored || !t.dark {
+                        2
+                    } else if merged[1].attempts(failures) == 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    merged[0].to.0.abs_diff(p.0) <= radius
+                }
+                Action::Edge(_) => merged[0].to.0.abs_diff(p.0) <= 2,
+                _ => false,
+            }
         {
             merged.remove(0);
         }
-        (!merged.is_empty()).then_some(merged)
+        (!merged.is_empty()).then_some((dist[1], merged))
     }
 }

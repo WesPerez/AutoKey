@@ -1,7 +1,7 @@
 use super::*;
 use crate::workflow::vision::Template;
 use image::{Rgba, RgbaImage};
-fn picture(seed: u8) -> Picture {
+pub(super) fn picture(seed: u8) -> Picture {
     Picture::from_image(
         format!("模板{seed}"),
         &RgbaImage::from_fn(12, 9, |x, y| {
@@ -551,6 +551,87 @@ fn benchmark_migrated_detector_against_previous_matcher() {
     }
     println!("same-input 1920x1080 templates=8 new_ms={:.3} prepare_ms={:.3} cached_avg_ms={:.3} rgb_cache_bytes={} next_delay_ms={}",
         scan.as_secs_f64()*1000.0,preparation.as_secs_f64()*1000.0,start.elapsed().as_secs_f64()*20.0,rgb.len(),scan_delay(250,scan,false).as_millis());
+}
+
+#[test]
+#[ignore = "release timing, generated pixels through real monitor and workflow adapters"]
+fn benchmark_shared_recognition() {
+    use crate::workflow::vision::Matcher;
+    fn texture(w: u32, h: u32, mut seed: u32) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |_, _| {
+            let mut byte = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            };
+            Rgba([byte(), byte(), byte(), 255])
+        })
+    }
+    let mut settings = Settings {
+        threshold: 600,
+        ..Default::default()
+    };
+    let mut templates = vec![];
+    let mut frame = texture(2049, 1152, 101);
+    let mut expected = vec![];
+    for (i, (w, h)) in [(32, 35), (64, 70), (80, 86), (103, 49)]
+        .into_iter()
+        .enumerate()
+    {
+        let original = texture(w, h, 37 + i as u32);
+        templates.push(Template::new(&original).unwrap());
+        let id = settings
+            .add(Picture::for_monitor(format!("test{i}"), &original).unwrap())
+            .unwrap();
+        if i != 0 {
+            let mut changed = original;
+            for pixel in changed.pixels_mut().step_by(8 + i * 2) {
+                for c in &mut pixel.0[..3] {
+                    *c = 255 - *c;
+                }
+            }
+            image::imageops::replace(
+                &mut frame,
+                &changed,
+                (890 + i * 203) as i64,
+                (180 + i * 230) as i64,
+            );
+            expected.push(id);
+        }
+    }
+    let mut monitor = Detector::prepare(&settings).unwrap();
+    for (label, n) in [("single", 1), ("multiple", 4)] {
+        let matcher = Matcher::prepare(&templates[4 - n..], 600).unwrap();
+        let start = Instant::now();
+        let hit = matcher.find(&frame, || Ok(())).unwrap().unwrap();
+        println!("workflow {label} {:?} hit={hit:?}", start.elapsed());
+        assert_eq!(
+            (hit.candidate, hit.x, hit.y, hit.ambiguous),
+            (n, 1499, 870, false)
+        );
+    }
+    for (i, name) in ["cold", "tracked", "static", "removed"]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 1 {
+            frame[(7, 9)].0[0] ^= 1;
+        }
+        if i == 3 {
+            frame = texture(2049, 1152, 105);
+            expected.clear();
+        }
+        let start = Instant::now();
+        let (hits, reused) = monitor.scan(frame.clone(), || Ok(())).unwrap();
+        println!(
+            "monitor {name} {:?} hits={:?} reused={reused}",
+            start.elapsed(),
+            hits
+        );
+        assert_eq!(hits, expected);
+        assert_eq!(reused, i == 2);
+    }
 }
 
 #[test]

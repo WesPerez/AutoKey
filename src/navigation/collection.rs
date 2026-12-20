@@ -57,16 +57,28 @@ impl Reading {
         );
     }
 }
-// Timeouts are data. Cancellation, loss of focus and binding errors must
-// propagate directly and can never authorize another collection press.
+// End this encounter but keep the monitor listening. Cancellation, loss of
+// focus and binding errors propagate separately and never authorize a retry.
 #[derive(Debug)]
-pub(super) struct PromptTimeout(String);
-impl std::fmt::Display for PromptTimeout {
+pub(super) enum CollectionStopped {
+    Stop(String),
+    Exhausted(String, Box<Scene>),
+}
+impl std::fmt::Display for CollectionStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Stop(note) | Self::Exhausted(note, _) => f.write_str(note),
+        }
     }
 }
-impl std::error::Error for PromptTimeout {}
+impl std::error::Error for CollectionStopped {}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScanMode {
+    Preview,
+    Collect,
+    BeforeRetry,
+}
 
 enum Scan {
     Confirmed(Sequence),
@@ -76,22 +88,36 @@ enum Scan {
 struct Evidence {
     partial: u32,
     peak: usize,
+    complete: Option<Sequence>,
     conflict: bool,
 }
 impl Evidence {
     fn observe(&mut self, found: &Detection) {
-        self.conflict |= found.conflict.is_some();
-        if (found.reason() == "incomplete" && found.candidates.len() >= 2)
-            || (found.reason() == "row_geometry" && found.same_row())
-        {
+        // A single full frame interrupts the incomplete streak, but is not
+        // a conflict. Only the consecutive-frame check can authorize output.
+        let count = found.candidates.len();
+        self.peak = self.peak.max(count);
+        self.conflict |= found.conflict.is_some() || (count >= 4 && !found.same_row());
+        if let Some(seq) = found.sequence {
+            self.conflict |= self.complete.is_some_and(|old| !old.agrees(seq));
+            self.complete = Some(seq);
+            self.partial = 0;
+        } else if found.components > 0 && !self.conflict {
             self.partial += 1;
-            self.peak = self.peak.max(found.candidates.len());
+        } else {
+            self.partial = 0;
         }
     }
     fn timeout(&self, last: String) -> Scan {
         let retryable = !self.conflict && self.partial >= 2;
-        let note = if retryable && self.peak == 4 {
+        let note = if self.conflict {
+            format!("扫描期间有冲突或遮挡，取消重试 · {last}")
+        } else if self.complete.is_some() {
+            "曾识别四个方向，未连续两帧确认".into()
+        } else if retryable && self.peak == 4 {
             "检测到四个箭头，排列未通过复核".into()
+        } else if retryable && self.peak == 0 {
+            "未检测到方向箭头".into()
         } else if retryable {
             format!("最多确认 {} / 4 个箭头，未形成完整一组", self.peak)
         } else {
@@ -100,6 +126,26 @@ impl Evidence {
         Scan::Timeout { note, retryable }
     }
 }
+fn retry_position_matches(arrival: &Scene, current: &Scene, origin: Point, target: Point) -> bool {
+    let Some(player) = current.player else {
+        return false;
+    };
+    let support = current.terrain.footing(player);
+    !current.ambiguous
+        && current.frame == arrival.frame
+        && current.terrain.consistent_with(&arrival.terrain)
+        && support.is_some()
+        && support == current.terrain.on(target)
+        && player.0.abs_diff(origin.0) <= 2
+        && player.1.abs_diff(origin.1) <= 2
+        && player.0.abs_diff(target.0) <= 3
+        && current
+            .goal
+            .map_or(arrival.tracked && current.terrain.anchored, |goal| {
+                near(goal, target) && player.0.abs_diff(goal.0) <= 3
+            })
+}
+
 impl Worker {
     fn prompt_image(&self) -> Result<RgbaImage> {
         #[cfg(not(test))]
@@ -113,34 +159,44 @@ impl Worker {
             tests::capture_prompt()
         }
     }
-    pub(super) fn scan_prompt(&mut self, active: bool) -> Result<Sequence> {
-        match self.scan(active, &mut Detector::default())? {
+    pub(super) fn scan_prompt(&mut self) -> Result<Sequence> {
+        match self.scan(ScanMode::Preview, &mut Detector::default(), || Ok(()))? {
             Scan::Confirmed(seq) => Ok(seq),
             Scan::Timeout { note, .. } => bail!("方向识别超时 · {note}，未发送方向"),
         }
     }
-    fn scan(&mut self, active: bool, detector: &mut Detector) -> Result<Scan> {
+    fn scan(
+        &mut self,
+        mode: ScanMode,
+        detector: &mut Detector,
+        check_input: impl Fn() -> Result<()>,
+    ) -> Result<Scan> {
+        let active = mode != ScanMode::Preview;
+        let mut samples = 0;
         let mut evidence = Evidence::default();
         let mut last_log = None;
         let start = Instant::now();
         let budget = Duration::from_millis(self.options.arrow_timeout);
         let mut previous: Option<(Sequence, (u32, u32))> = None;
         let mut reason = String::from("没有读到完整画面");
-        self.status(if active {
-            "已发送采集键 · 等待四个方向"
-        } else {
-            "正在识别窗口方向 · 仅预览"
+        self.status(match mode {
+            ScanMode::Preview => "正在识别窗口方向 · 仅预览",
+            ScanMode::Collect => "已发送采集键 · 等待四个方向",
+            ScanMode::BeforeRetry => "重试前复核方向提示",
         });
         loop {
             self.check(active)?;
             if start.elapsed() >= budget {
                 break;
             }
+            check_input()?;
+            samples += 1;
             self.frames += 1;
             let begin = Instant::now();
             let image = self.prompt_image();
             let grabbed = begin.elapsed();
             self.check(active)?;
+            check_input()?;
             match image {
                 Ok(im) => {
                     let size = im.dimensions();
@@ -148,8 +204,10 @@ impl Worker {
                     let found = detector.read(&im);
                     let elapsed = classify.elapsed();
                     let reading = Reading::new(&found);
+                    let new_peak = found.candidates.len() > evidence.peak;
                     evidence.observe(&found);
-                    if found.sequence.is_some()
+                    if new_peak
+                        || found.sequence.is_some()
                         || last_log
                             .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(500))
                     {
@@ -187,13 +245,38 @@ impl Worker {
                     previous = None;
                 }
             }
-            // No continuous scan: review at most ~11x/s, including capture cost.
-            let wait = Duration::from_millis(95)
+            // A delayed prompt may have appeared during the retry pause.
+            // Inspect a fresh pair, allowing a third sample if it was changing.
+            if mode == ScanMode::BeforeRetry
+                && (evidence.conflict || evidence.partial >= 2 || samples >= 3)
+            {
+                break;
+            }
+            // Recheck a complete row promptly before it fades. A partial
+            // frame or conflicting rows return to the normal polling rate.
+            let interval = if previous.is_some() && !evidence.conflict {
+                50
+            } else {
+                95
+            };
+            let wait = Duration::from_millis(interval)
                 .saturating_sub(begin.elapsed())
                 .max(Duration::from_millis(25))
                 .min(budget.saturating_sub(start.elapsed()));
             self.wait(wait.as_millis() as u64 + 1, active)?;
         }
+        self.event(
+            "nav_arrows",
+            format!(
+                "timeout={} before_retry={} peak={} complete_seen={} partial_streak={} conflict={}",
+                start.elapsed() >= budget,
+                mode == ScanMode::BeforeRetry,
+                evidence.peak,
+                evidence.complete.is_some(),
+                evidence.partial,
+                evidence.conflict
+            ),
+        );
         let timeout = evidence.timeout(reason);
         if let Scan::Timeout { note, .. } = &timeout {
             self.state.lock().prompts = vec![Reading {
@@ -212,44 +295,59 @@ impl Worker {
                 self.wait(self.options.moving, true)?;
             }
             let current = self
-                .read(false)?
+                .read(MapRead::Strict)?
                 .context(SceneLost("采集重试时地图不可见"))?;
             self.check(true)?;
-            let player = current.player.context(SceneLost("采集重试时黄点不可见"))?;
-            let support = current.terrain.on(player);
             ensure!(
-                !current.ambiguous
-                    && current.frame == arrival.frame
-                    && current.terrain.consistent_with(&arrival.terrain)
-                    && support.is_some()
-                    && support == current.terrain.on(target)
-                    && player.0.abs_diff(origin.0) <= 2
-                    && player.1.abs_diff(origin.1) <= 2
-                    && player.0.abs_diff(target.0) <= 3
-                    && current.goal.map_or(
-                        arrival.tracked && current.terrain.anchored,
-                        |goal| near(goal, target) && player.0.abs_diff(goal.0) <= 3
-                    ),
+                retry_position_matches(arrival, &current, origin, target),
                 SceneLost("采集位置或目标已变化，取消重试")
             );
         }
         Ok(())
     }
-    pub(super) fn collect(&mut self, key: u16, arrival: &Scene, phase: &mut Stage) -> Result<()> {
+    pub(super) fn collect(
+        &mut self,
+        key: u16,
+        arrival: &Scene,
+        round: &mut RoundInput,
+    ) -> Result<()> {
         let mut detector = Detector::default();
+        // The hook excludes our own tagged input. A manual collection or
+        // arrow press invalidates pending retries and remaining answer keys.
+        let input = || {
+            [key, keys::LEFT, keys::RIGHT, keys::UP, keys::DOWN]
+                .map(crate::release_recovery::passed_input_stamp)
+        };
+        let baseline = input();
+        round.check_manual(self.options)?;
+        let phase = &mut round.stage;
+        let check_input = || -> Result<()> {
+            ensure!(
+                input() == baseline,
+                CollectionStopped::Stop("检测到外部采集键或方向键输入，本轮不再发键".into())
+            );
+            Ok(())
+        };
         let mut retries = 0;
         let sequence = loop {
+            check_input()?;
             self.status("已到达紫点 · 发送采集键");
             self.state.lock().prompts.clear();
             self.tap_once(key, 0, phase)?;
             self.wait(55, true)?;
-            match self.scan(true, &mut detector)? {
+            let scan = self.scan(ScanMode::Collect, &mut detector, check_input)?;
+            check_input()?;
+            match scan {
                 Scan::Confirmed(seq) => break seq,
                 Scan::Timeout { note, retryable } => {
                     if !retryable || retries >= self.options.collect_retries {
-                        return Err(PromptTimeout(format!(
-                            "方向识别超时 · {note}，已重试 {retries} 次，未发送方向"
-                        ))
+                        let message =
+                            format!("方向识别超时 · {note}，已重试 {retries} 次，未发送方向");
+                        return Err(if retryable && retries > 0 {
+                            CollectionStopped::Exhausted(message, Box::new(arrival.clone()))
+                        } else {
+                            CollectionStopped::Stop(message)
+                        }
                         .into());
                     }
                     retries += 1;
@@ -262,7 +360,27 @@ impl Worker {
                         self.options.collect_retries
                     ));
                     self.wait(3000, true)?;
+                    check_input()?;
                     self.review_arrival(arrival)?;
+                    self.event(
+                        "nav_retry",
+                        format!("attempt={retries} position_verified=true"),
+                    );
+                    match self.scan(ScanMode::BeforeRetry, &mut detector, check_input)? {
+                        Scan::Confirmed(seq) => {
+                            self.event("nav_retry", "prompt_confirmed=true skipped_collect=true");
+                            break seq;
+                        }
+                        Scan::Timeout {
+                            retryable: true, ..
+                        } => (),
+                        Scan::Timeout { note, .. } => {
+                            return Err(CollectionStopped::Stop(format!(
+                                "重试前方向提示未通过复核 · {note}，未重按采集键"
+                            ))
+                            .into());
+                        }
+                    }
                 }
             }
         };
@@ -271,8 +389,10 @@ impl Worker {
             let delay = arrow_interval();
             self.event("nav_delay", format!("index={} delay_ms={delay}", i + 1));
             self.wait(delay, true)?;
+            check_input()?;
             self.tap_once(k, i + 1, phase)?;
             self.state.lock().sent = i + 1;
+            check_input()?;
         }
         self.check(true)?;
         self.event("nav_sequence", "sent=4");
@@ -301,6 +421,177 @@ impl Worker {
 // First arrow and all subsequent arrows share one independent timing profile.
 fn arrow_interval() -> u64 {
     u64::from(crate::humanizer::next_delay(750, 250, usize::MAX).clamp(500, 1000))
+}
+
+#[test]
+fn single_complete_frame_requires_new_evidence_before_retry() {
+    let mut detector = Detector::default();
+    let read = |detector: &mut Detector, keys: &[u16]| detector.read(&arrows::tests::prompt(keys));
+    let full = read(&mut detector, &[39, 37, 37, 40]);
+    let partial = read(&mut detector, &[39]);
+    let other = read(&mut detector, &[39, 37, 37, 38]);
+    assert!(full.sequence.is_some() && other.sequence.is_some());
+    let retry = |e: &Evidence| {
+        matches!(
+            e.timeout(String::new()),
+            Scan::Timeout {
+                retryable: true,
+                ..
+            }
+        )
+    };
+    let mut e = Evidence::default();
+    e.observe(&partial);
+    e.observe(&partial);
+    e.observe(&full);
+    assert!(!retry(&e));
+    e.observe(&partial);
+    assert!(!retry(&e));
+    e.observe(&Detection::default());
+    e.observe(&partial);
+    assert!(!retry(&e));
+    e.observe(&partial);
+    assert!(retry(&e));
+    e.observe(&full);
+    assert!(!retry(&e));
+    e.observe(&partial);
+    e.observe(&partial);
+    assert!(retry(&e));
+    e.observe(&other);
+    e.observe(&partial);
+    e.observe(&partial);
+    assert!(!retry(&e));
+}
+
+#[test]
+fn conflicting_positions_or_masked_prompt_block_a_retry_after_a_flash() {
+    let mut detector = Detector::default();
+    let mut full = detector.read(&arrows::tests::prompt(&[39, 37, 37, 40]));
+    let partial = detector.read(&arrows::tests::prompt(&[39]));
+    for masked in [false, true] {
+        let mut e = Evidence::default();
+        e.observe(&full);
+        e.observe(&partial);
+        if masked {
+            e.observe(&Detection {
+                conflict: Some("masked_prompt"),
+                ..Default::default()
+            });
+        } else {
+            full.sequence.as_mut().unwrap().offset(100, 0);
+        }
+        e.observe(&full);
+        e.observe(&partial);
+        e.observe(&partial);
+        assert!(e.conflict);
+        assert!(matches!(
+            e.timeout(String::new()),
+            Scan::Timeout {
+                retryable: false,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn empty_candidates_need_visible_frames_and_no_conflicting_reading() {
+    let mut evidence = Evidence::default();
+    let visible = Detection {
+        components: 416,
+        best_rejected: 75,
+        ..Default::default()
+    };
+    let retries = |e: &Evidence| {
+        matches!(
+            e.timeout(String::new()),
+            Scan::Timeout {
+                retryable: true,
+                ..
+            }
+        )
+    };
+    evidence.observe(&visible);
+    assert!(!retries(&evidence));
+    evidence.observe(&visible);
+    assert!(retries(&evidence));
+    evidence.observe(&Detection::default());
+    assert!(!retries(&evidence));
+    evidence.observe(&Detection {
+        conflict: Some("masked_prompt"),
+        ..Default::default()
+    });
+    evidence.observe(&visible);
+    evidence.observe(&visible);
+    assert!(!retries(&evidence));
+}
+
+#[test]
+fn occluded_goal_at_logged_arrival_requires_the_same_position_and_terrain() {
+    let arrival = Scene {
+        frame: [11, 102, 277, 117],
+        player: Some((136, 94)),
+        goal: Some((138, 93)),
+        tracked: true,
+        terrain: plan::Terrain {
+            anchored: true,
+            shelves: vec![plan::Shelf {
+                l: 110,
+                r: 160,
+                y: 95,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (origin, target) = arrival.pair().unwrap();
+    let valid = |s: &Scene| retry_position_matches(&arrival, s, origin, target);
+    let mut s = Scene {
+        goal: None,
+        tracked: false,
+        ..arrival.clone()
+    };
+    assert!(valid(&s));
+    s.player = Some((132, 94));
+    assert!(!valid(&s));
+    s.player = arrival.player;
+    s.goal = Some((150, 93));
+    assert!(!valid(&s));
+    s.goal = None;
+    s.terrain.shelves[0].y = 82;
+    assert!(!valid(&s));
+}
+
+#[test]
+fn collection_retry_rejects_a_player_slipping_onto_the_rope() {
+    let origin = (50, 32);
+    let target = (50, 30);
+    let arrival = Scene {
+        frame: [0, 0, 220, 150],
+        player: Some(origin),
+        goal: Some(target),
+        terrain: plan::Terrain {
+            dark: true,
+            anchored: true,
+            shelves: [30, 55].map(|y| plan::Shelf { l: 10, r: 90, y }).to_vec(),
+            ropes: vec![plan::Rope {
+                x: 50,
+                upper: 0,
+                lower: 1,
+                score: 95,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut current = arrival.clone();
+    for (y, expected) in [(32, true), (33, true), (34, false)] {
+        current.player = Some((50, y));
+        assert_eq!(
+            retry_position_matches(&arrival, &current, origin, target),
+            expected
+        );
+    }
 }
 
 #[test]

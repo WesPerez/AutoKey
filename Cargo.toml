@@ -19,6 +19,10 @@ winres = "0.1"
 lucide-icons = "1.91.0"
 screen-watch-detector = { path = "vendor/screen-watch-detector" }
 windows = { version = "0.58", features = [
+    "Foundation_Collections",
+    "AI_MachineLearning",
+    "Storage_Streams",
+    "Win32_System_WinRT_ML",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",

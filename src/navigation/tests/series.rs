@@ -13,7 +13,8 @@ const SEQUENCE: [u16; 4] = [keys::LEFT, keys::UP, keys::UP, keys::DOWN];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Normal,
-    FollowFailed,
+    FollowMiss,
+    CaptureFailed,
     FollowLostFocus,
     FollowStopped,
     AlreadyRunning,
@@ -22,15 +23,24 @@ enum Case {
     NoCollect,
     NoPrompt,
     Unstable,
+    InterruptedCollect,
     CancelKey,
     Rebind,
+    EditedWhileWaiting,
     ChangedTask,
     MissingTask,
     Preview,
     Incomplete,
     Retry,
+    SingleFrameRetry,
+    PromptReturned,
+    ManualAnswer,
+    ManualDuringSequence,
     UnevenRetry,
+    EmptyRetry,
     Exhausted,
+    Revisit,
+    ManualAfterTimeout,
     LostOnRetry,
     GlobalStop,
     LongDelay,
@@ -49,17 +59,54 @@ pub(super) struct Prompt {
     scans: usize,
     events: Vec<(u16, bool)>,
 }
+impl Case {
+    fn retries(self) -> bool {
+        matches!(
+            self,
+            Self::Retry | Self::EmptyRetry | Self::UnevenRetry | Self::SingleFrameRetry
+        )
+    }
+}
 impl Prompt {
     pub fn second_round(&self) -> bool {
-        self.between_frames >= 4
+        self.case == Case::Normal && self.between_frames >= 4
     }
 
     pub fn advance_round(&mut self, events: usize, x: &mut i32) {
+        if matches!(self.case, Case::Revisit | Case::ManualAfterTimeout) && !self.gate.navigating()
+        {
+            if events == 4 {
+                self.between_frames += 1;
+                if self.between_frames == 3 {
+                    *x = 102;
+                    if self.case == Case::ManualAfterTimeout {
+                        crate::release_recovery::passed_input(self.collect, true);
+                        crate::release_recovery::passed_input(self.collect, false);
+                        return;
+                    }
+                    self.events.clear();
+                    self.started = false;
+                    self.scans = 0;
+                }
+            }
+            if events == 16 || self.between_frames > 15 {
+                self.cancel.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if self.case == Case::PromptReturned && self.events.len() == 2 {
+            self.between_frames += 1;
+        }
+        if self.case == Case::EditedWhileWaiting && events == 0 && self.between_frames == 0 {
+            self.tasks.book.write().tasks[0].name.push('!');
+            self.between_frames = 1;
+        }
         if (matches!(
             self.case,
-            Case::FollowFailed | Case::FollowLostFocus | Case::FollowStopped
+            Case::FollowMiss | Case::CaptureFailed | Case::FollowLostFocus | Case::FollowStopped
         ) && self.events.len() == 10)
-            || (self.case == Case::LostOnRetry && self.events.len() == 2)
+            || (matches!(self.case, Case::LostOnRetry | Case::InterruptedCollect)
+                && self.events.len() == 2)
         {
             self.between_frames += 1;
             if self.between_frames >= 3 {
@@ -90,7 +137,10 @@ impl Prompt {
         assert!(!self.running.load(Ordering::Acquire));
         self.started = true;
         self.events.push((key, up));
-        let offset = if matches!(self.case, Case::Retry | Case::UnevenRetry | Case::Exhausted) {
+        let offset = if self.case.retries()
+            || matches!(self.case, Case::Exhausted | Case::ManualAfterTimeout)
+            || (self.case == Case::Revisit && self.between_frames == 0)
+        {
             4
         } else {
             2
@@ -107,6 +157,10 @@ impl Prompt {
             assert_eq!(key, SEQUENCE[(self.events.len() - offset - 1) / 2]);
         }
         match self.case {
+            Case::ManualDuringSequence if self.events.len() == 4 => {
+                crate::release_recovery::passed_input(self.collect, true);
+                crate::release_recovery::passed_input(self.collect, false);
+            }
             Case::CancelKey if self.events.len() == 5 => self.cancel.store(true, Ordering::Release),
             Case::ChangedTask if self.events.len() == 8 => {
                 self.tasks.book.write().tasks[0].name.push('!')
@@ -129,6 +183,18 @@ impl Prompt {
         }
         match self.case {
             Case::NoPrompt => return Ok(prompt(&[])),
+            Case::EmptyRetry if self.events.len() == 2 => {
+                // Visible background features, no valid arrow before the second press.
+                let mut page = prompt(&[]);
+                for y in 0i32..41 {
+                    for x in 0i32..41 {
+                        if (x - 20).abs() + (y - 20).abs() <= 20 {
+                            page[(50 + x as u32, 40 + y as u32)] = image::Rgba([220, 110, 20, 255]);
+                        }
+                    }
+                }
+                return Ok(page);
+            }
             Case::UnevenRetry if self.events.len() == 2 => {
                 let mut page = RgbaImage::from_pixel(600, 150, image::Rgba([23, 44, 74, 255]));
                 for (x, key) in [20, 210, 265, 455].into_iter().zip(SEQUENCE) {
@@ -138,8 +204,26 @@ impl Prompt {
                 }
                 return Ok(page);
             }
+            Case::PromptReturned if self.between_frames >= 2 => return Ok(prompt(&SEQUENCE)),
+            Case::SingleFrameRetry | Case::ManualAnswer | Case::PromptReturned
+                if self.events.len() == 2 =>
+            {
+                // The first prompt flashed once, then fell back to one candidate.
+                // On retry we must use only the new prompt's directions.
+                if self.scans == 2 {
+                    return Ok(prompt(&[39, 37, 37, 40]));
+                }
+                if self.case == Case::ManualAnswer && self.scans == 3 {
+                    crate::release_recovery::passed_input(keys::RIGHT, true);
+                    crate::release_recovery::passed_input(keys::RIGHT, false);
+                }
+                return Ok(prompt(&[39]));
+            }
             Case::Retry if self.events.len() == 2 => return Ok(prompt(&SEQUENCE[..2])),
-            Case::Exhausted | Case::LostOnRetry => return Ok(prompt(&SEQUENCE[..3])),
+            Case::Revisit if self.between_frames == 0 => return Ok(prompt(&SEQUENCE[..3])),
+            Case::Exhausted | Case::ManualAfterTimeout | Case::LostOnRetry => {
+                return Ok(prompt(&SEQUENCE[..3]))
+            }
             Case::Incomplete => return Ok(prompt(&SEQUENCE[..3])),
             Case::Unstable if self.scans % 2 == 1 => return Ok(prompt(&[keys::RIGHT; 4])),
             Case::Rebind if self.scans == 2 => self.binding.clear(),
@@ -156,7 +240,8 @@ pub(super) fn exercise() {
     let _lock = workflow::scheduler::TEST_LOCK.lock();
     for case in [
         Case::Normal,
-        Case::FollowFailed,
+        Case::FollowMiss,
+        Case::CaptureFailed,
         Case::FollowLostFocus,
         Case::FollowStopped,
         Case::AlreadyRunning,
@@ -165,27 +250,55 @@ pub(super) fn exercise() {
         Case::NoCollect,
         Case::NoPrompt,
         Case::Unstable,
+        Case::InterruptedCollect,
         Case::CancelKey,
         Case::Rebind,
+        Case::EditedWhileWaiting,
         Case::ChangedTask,
         Case::MissingTask,
         Case::Preview,
         Case::Incomplete,
         Case::Retry,
+        Case::SingleFrameRetry,
+        Case::PromptReturned,
+        Case::ManualAnswer,
+        Case::ManualDuringSequence,
         Case::UnevenRetry,
+        Case::EmptyRetry,
         Case::Exhausted,
+        Case::Revisit,
+        Case::ManualAfterTimeout,
         Case::LostOnRetry,
         Case::GlobalStop,
         Case::LongDelay,
         Case::LostAtArrival,
     ] {
         let win = HiddenWindow::create(Default::default());
-        let binding = Arc::new(WindowBinding::for_hidden_window(win.0, win.0));
+        // Hidden windows have no message pump during navigation. Make an
+        // actual miss and an unavailable frame deterministic on all systems.
+        let mut binding = WindowBinding::for_hidden_window(win.0, win.0);
+        binding.test_capture = match case {
+            Case::FollowMiss => Some(|| {
+                Ok(RgbaImage::from_pixel(
+                    40,
+                    40,
+                    image::Rgba([60, 60, 60, 255]),
+                ))
+            }),
+            Case::CaptureFailed => Some(|| anyhow::bail!("capture unavailable")),
+            _ => None,
+        };
+        let binding = Arc::new(binding);
         let gate = Arc::new(OutputGate::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let mut task = Task {
-            repeat_count: 1,
+            repeat_count: if case == Case::EditedWhileWaiting {
+                2
+            } else {
+                1
+            },
+            interval_ms: 900,
             start_delay_ms: if matches!(
                 case,
                 Case::LongDelay | Case::FollowLostFocus | Case::FollowStopped
@@ -205,13 +318,15 @@ pub(super) fn exercise() {
             }],
             ..Default::default()
         };
-        if case == Case::FollowFailed {
-            // The hidden receiver has no visible image. The preceding K
+        if matches!(case, Case::FollowMiss | Case::CaptureFailed) {
+            // In both cases the preceding K
             // should run once, the final B should never be sent.
             task.steps.push(Step::new(Action::Find {
                 templates: vec![workflow::Picture::from_image(
                     "missing".into(),
-                    &prompt(&SEQUENCE),
+                    &RgbaImage::from_fn(12, 12, |x, y| {
+                        image::Rgba([(x * 20) as u8, (y * 19) as u8, 110, 255])
+                    }),
                 )
                 .unwrap()],
                 threshold: 999,
@@ -246,7 +361,13 @@ pub(super) fn exercise() {
         let mut config = crate::config::Config::default();
         if matches!(
             case,
-            Case::Normal | Case::FollowFailed | Case::FollowLostFocus | Case::FollowStopped
+            Case::Normal
+                | Case::SingleFrameRetry
+                | Case::EditedWhileWaiting
+                | Case::FollowMiss
+                | Case::CaptureFailed
+                | Case::FollowLostFocus
+                | Case::FollowStopped
         ) {
             config.keys[0] = crate::config::KeyConfig {
                 enabled: true,
@@ -273,7 +394,7 @@ pub(super) fn exercise() {
             gate.clone(),
         )
         .unwrap();
-        if case == Case::FollowFailed {
+        if matches!(case, Case::FollowMiss | Case::CaptureFailed) {
             // Real order from run 256: A was active before both points appeared.
             tx.send(crate::AppCommand::Start).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -300,6 +421,11 @@ pub(super) fn exercise() {
                 },
                 on_top: !start_below,
                 busy_once: case == Case::Normal,
+                interrupt_once: match case {
+                    Case::Normal => Some(keys::LEFT),
+                    Case::InterruptedCollect => Some(collect),
+                    _ => None,
+                },
                 // Wait, detect, confirm, re-read with output lease, then lose
                 // the goal only on the final arrival review.
                 hide_goal_on_frame: match case {
@@ -375,14 +501,7 @@ pub(super) fn exercise() {
                 if case == Case::FollowStopped {
                     tx.send(crate::AppCommand::StopTask(id)).unwrap();
                 } else if case == Case::FollowLostFocus {
-                    let until = Instant::now() + Duration::from_secs(1);
-                    while !running.load(Ordering::Acquire) {
-                        if Instant::now() > until {
-                            cancel.store(true, Ordering::Release);
-                            panic!("schedule must start before the follow-up finishes");
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                    }
+                    assert!(!running.load(Ordering::Acquire));
                     assert!(output.automatic_paused());
                     binding.set_test_foreground(false);
                     thread::sleep(Duration::from_millis(950));
@@ -395,36 +514,71 @@ pub(super) fn exercise() {
             })
         });
         let result = if case == Case::Preview {
-            worker.scan_prompt(false).map(|s| s.text())
+            worker.scan_prompt().map(|s| s.text())
         } else if matches!(
             case,
-            Case::FollowFailed | Case::FollowLostFocus | Case::FollowStopped | Case::LostOnRetry
+            Case::FollowMiss
+                | Case::CaptureFailed
+                | Case::FollowLostFocus
+                | Case::FollowStopped
+                | Case::LostOnRetry
+                | Case::InterruptedCollect
         ) {
             let stopped = worker.monitor();
             assert!(stopped.is_err());
             let expected = match case {
-                Case::FollowFailed => "后续任务失败",
+                Case::FollowMiss => "后续任务首轮已跳过",
+                Case::CaptureFailed => "capture unavailable",
                 Case::FollowStopped => "后续任务已取消",
                 _ => "本轮采集不重复执行",
             };
-            assert!(
-                worker.state.lock().message.contains(expected),
-                "{stopped:?}"
-            );
+            let message = worker.state.lock().message.clone();
+            assert!(message.contains(expected), "{case:?} {message} {stopped:?}");
             SIM.with_borrow(|s| assert_eq!(s.collection.as_ref().unwrap().between_frames, 3));
-            if case == Case::LostOnRetry {
+            if case == Case::InterruptedCollect {
+                SIM.with_borrow(|s| {
+                    assert!(s.interrupt_once.is_none());
+                    assert_eq!(s.collection.as_ref().unwrap().scans, 0);
+                    assert_eq!(s.events, [(collect, false), (collect, true)]);
+                });
+                stopped
+            } else if case == Case::LostOnRetry {
                 assert!(worker.state.lock().message.contains("取消重试"));
                 stopped
             } else {
                 Ok("listening after failed follow".into())
             }
+        } else if case == Case::ManualAfterTimeout {
+            let stopped = worker.monitor();
+            assert!(stopped.is_err() && worker.cancel.load(Ordering::Acquire));
+            assert!(worker.state.lock().message.contains("已取消原目标重试"));
+            SIM.with_borrow(|s| assert_eq!(s.events.len(), 4));
+            stopped
+        } else if case == Case::Revisit {
+            let stopped = worker.monitor();
+            assert!(stopped.is_err() && worker.cancel.load(Ordering::Acquire));
+            SIM.with_borrow(|s| {
+                assert_eq!(s.events.len(), 16);
+                assert_eq!(
+                    s.events[..6],
+                    [
+                        (90, false),
+                        (90, true),
+                        (90, false),
+                        (90, true),
+                        (keys::LEFT, false),
+                        (keys::LEFT, true)
+                    ]
+                );
+            });
+            Ok("returned to the same visible goal after moving".into())
         } else if case == Case::Normal {
             let stopped = worker.monitor();
             assert!(worker.escape.is_none(), "Esc must disarm between goals");
             assert!(worker.cancel.load(Ordering::Acquire), "{stopped:?}");
             assert!(stopped.is_err());
             SIM.with_borrow(|s| {
-                assert!(!s.busy_once);
+                assert!(!s.busy_once && s.interrupt_once.is_none());
                 assert_eq!(s.events.len(), 22);
                 assert_eq!(s.events[..2], [(keys::LEFT, false), (keys::LEFT, true)]);
             });
@@ -437,7 +591,13 @@ pub(super) fn exercise() {
         }
         if matches!(
             case,
-            Case::Normal | Case::FollowFailed | Case::FollowLostFocus | Case::FollowStopped
+            Case::CaptureFailed | Case::FollowLostFocus | Case::FollowStopped
+        ) {
+            assert!(!running.load(Ordering::Acquire), "{case:?}");
+        }
+        if matches!(
+            case,
+            Case::Normal | Case::SingleFrameRetry | Case::EditedWhileWaiting | Case::FollowMiss
         ) {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !running.load(Ordering::Acquire) {
@@ -449,20 +609,59 @@ pub(super) fn exercise() {
             }
             thread::sleep(Duration::from_millis(80));
         }
+        if case == Case::EditedWhileWaiting {
+            // Real receiver, not just the green running indicator. Stop and
+            // restart using the same toggle as Left Alt during the countdown.
+            assert!(!gate.automatic_paused());
+            let wait_running = |expected| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while running.load(Ordering::Acquire) != expected {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            worker
+                .tasks
+                .commands
+                .send(crate::AppCommand::ToggleRunning)
+                .unwrap();
+            wait_running(false);
+            let first: Vec<_> = std::iter::from_fn(|| win.key_message())
+                .map(|m| m.wParam.0)
+                .collect();
+            assert!(first.starts_with(&[75, 75, 65, 65]), "{first:?}");
+            assert!(first[2..].iter().all(|&vk| vk == 65));
+            worker
+                .tasks
+                .commands
+                .send(crate::AppCommand::ToggleRunning)
+                .unwrap();
+            wait_running(true);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while workflow::scheduler::RUNTIME.read()[&id].active {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
         engine.join();
         assert!(!gate.automatic_paused() && gate.continuation.lock().is_none());
         assert!(!keys::unreleased());
         let success = matches!(
             case,
             Case::Normal
-                | Case::FollowFailed
+                | Case::FollowMiss
+                | Case::CaptureFailed
                 | Case::FollowLostFocus
                 | Case::FollowStopped
                 | Case::AlreadyRunning
+                | Case::EditedWhileWaiting
+                | Case::MissingTask
+                | Case::ChangedTask
                 | Case::Climb
-                | Case::Retry
-                | Case::UnevenRetry
-        );
+                | Case::PromptReturned
+                | Case::Revisit
+        ) || case.retries();
         println!(
             "case={case:?} result={result:?} sent={} frames={}",
             worker.state.lock().sent,
@@ -478,11 +677,7 @@ pub(super) fn exercise() {
             let p = s.collection.as_ref().unwrap();
             if matches!(
                 case,
-                Case::MissingTask
-                    | Case::NoCollect
-                    | Case::NoJump
-                    | Case::Preview
-                    | Case::LostAtArrival
+                Case::NoCollect | Case::NoJump | Case::Preview | Case::LostAtArrival
             ) {
                 if case == Case::LostAtArrival {
                     assert_eq!(s.frames, 6);
@@ -491,17 +686,10 @@ pub(super) fn exercise() {
                 if case != Case::Preview {
                     assert_eq!(p.scans, 0);
                 }
-            } else if success || matches!(case, Case::ChangedTask | Case::LongDelay) {
-                assert_eq!(
-                    p.events.len(),
-                    if matches!(case, Case::Retry | Case::UnevenRetry) {
-                        12
-                    } else {
-                        10
-                    }
-                );
+            } else if success || case == Case::LongDelay {
+                assert_eq!(p.events.len(), if case.retries() { 12 } else { 10 });
                 assert_eq!(worker.state.lock().sent, 4);
-                if matches!(case, Case::Retry | Case::UnevenRetry) {
+                if case.retries() || case == Case::PromptReturned {
                     assert!(p.scans >= 4);
                 } else {
                     assert_eq!(p.scans, if case == Case::Normal { 5 } else { 2 });
@@ -512,38 +700,75 @@ pub(super) fn exercise() {
                         [(32, false), (keys::UP, false), (32, true), (keys::UP, true)]
                     );
                 }
-            } else if case == Case::CancelKey {
-                assert_eq!(p.events.len(), 6);
+            } else if matches!(case, Case::CancelKey | Case::ManualDuringSequence) {
+                assert_eq!(p.events.len(), if case == Case::CancelKey { 6 } else { 4 });
                 assert_eq!(worker.state.lock().sent, 1);
             } else {
-                assert_eq!(p.events.len(), if case == Case::Exhausted { 4 } else { 2 });
+                assert_eq!(
+                    p.events.len(),
+                    if matches!(case, Case::Exhausted | Case::ManualAfterTimeout) {
+                        4
+                    } else {
+                        2
+                    }
+                );
                 assert_eq!(worker.state.lock().sent, 0);
             }
         });
-        if case == Case::AlreadyRunning {
+        if matches!(case, Case::ManualAnswer | Case::ManualDuringSequence) {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("外部采集键或方向键输入"));
+            assert!(!workflow::scheduler::RUNTIME.read().contains_key(&id));
+        } else if matches!(case, Case::ChangedTask | Case::MissingTask) {
+            assert!(result.unwrap().contains("跳过后续任务"));
+            assert!(!workflow::scheduler::RUNTIME.read().contains_key(&id));
+        } else if case == Case::AlreadyRunning {
             assert!(result.unwrap().contains("未重复启动"));
             assert!(workflow::scheduler::RUNTIME.read()[&id].active);
         } else if matches!(case, Case::FollowLostFocus | Case::FollowStopped) {
             let views = workflow::scheduler::RUNTIME.read();
             assert_eq!(views[&id].finished_rounds(), 0);
             assert!(!views[&id].active);
+        } else if case == Case::EditedWhileWaiting {
+            let events: Vec<_> = std::iter::from_fn(|| win.key_message())
+                .map(|m| m.wParam.0)
+                .collect();
+            let k = events.iter().position(|&vk| vk == 75).unwrap();
+            assert!(
+                k >= 2 && events[..k].iter().all(|&vk| vk == 65),
+                "{events:?}"
+            );
+            assert_eq!(events[k..k + 2], [75, 75]);
+            assert!(
+                events.len() >= k + 4 && events[k + 2..].iter().all(|&vk| vk == 65),
+                "{events:?}"
+            );
+            let views = workflow::scheduler::RUNTIME.read();
+            assert!(views[&id].name.ends_with('!'));
+            assert_eq!((views[&id].runs, views[&id].total_runs), (2, Some(2)));
         } else if success {
             let mut first = win.key_message().unwrap();
-            while case == Case::FollowFailed && first.wParam.0 == 65 {
+            let skipped = matches!(case, Case::FollowMiss | Case::CaptureFailed);
+            while skipped && first.wParam.0 == 65 {
                 first = win.key_message().unwrap();
             }
             assert_eq!(first.wParam.0, 75);
             assert_eq!(win.key_message().unwrap().wParam.0, 75);
             let views = workflow::scheduler::RUNTIME.read();
-            assert_eq!(views[&id].runs, u64::from(case != Case::FollowFailed));
-            assert_eq!(views[&id].skipped, u64::from(case == Case::FollowFailed));
+            if matches!(case, Case::FollowMiss | Case::SingleFrameRetry) {
+                assert_eq!(win.key_message().unwrap().wParam.0, 65);
+                while let Some(message) = win.key_message() {
+                    assert_eq!(message.wParam.0, 65);
+                }
+            }
+            assert_eq!(views[&id].runs, u64::from(!skipped));
+            assert_eq!(views[&id].skipped, u64::from(skipped));
             assert_eq!(views[&id].total_runs, Some(1));
             assert!(!views[&id].active);
         }
-        if matches!(
-            case,
-            Case::Normal | Case::FollowFailed | Case::FollowLostFocus | Case::FollowStopped
-        ) {
+        if case == Case::Normal {
             let mut keys = Vec::new();
             while let Some(m) = win.key_message() {
                 keys.push(m.wParam.0);
@@ -552,11 +777,7 @@ pub(super) fn exercise() {
             assert_eq!(keys.last(), Some(&65));
             assert_eq!(
                 keys.into_iter().filter(|&k| k != 65).collect::<Vec<_>>(),
-                if case == Case::Normal {
-                    vec![75, 75]
-                } else {
-                    vec![]
-                }
+                vec![75, 75]
             );
         }
         assert!(

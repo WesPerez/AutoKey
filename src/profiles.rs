@@ -447,6 +447,7 @@ mod tests {
         .unwrap();
         tasks.write().tasks.push(crate::workflow::Task {
             name: "独立任务".into(),
+            repeat_count: 2,
             ..Default::default()
         });
         let handle = worker.handle();
@@ -515,6 +516,7 @@ mod tests {
         )
         .unwrap();
         tasks.write().tasks[0].name = "独立保存成功".into();
+        tasks.write().tasks[0].repeat_count = 1;
         assert!(handle
             .flush()
             .recv_timeout(Duration::from_secs(5))
@@ -525,6 +527,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.tasks[0].name, "独立保存成功");
+        assert_eq!(saved.tasks[0].repeat_count, 1);
         // Restore the automatic snapshot so the remaining assertions test switching.
         *config.write() = before.clone();
         drop(worker); // drains all prior requests before shutting down

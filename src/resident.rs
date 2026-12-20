@@ -31,7 +31,12 @@ pub fn master_enabled() -> bool {
     master_state().0
 }
 pub fn toggle_master() {
-    MASTER.fetch_add(1, Ordering::AcqRel);
+    let was_enabled = MASTER.fetch_add(1, Ordering::AcqRel) & 1 == 0;
+    crate::alt_diagnostics::combo(if was_enabled {
+        "event=master enabled=false"
+    } else {
+        "event=master enabled=true"
+    });
     settings_changed();
 }
 static ACTIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -202,6 +207,11 @@ impl Rule {
     }
 }
 
+// The scheduler yields sustained holds on its next 20 ms check, even
+// during the one-second hold. Ordinary taps can take 100 ms plus scheduling
+// jitter. Never replay a released tap after a long stall.
+const TAP_HANDOFF_LIMIT: Duration = Duration::from_millis(250);
+
 struct ManualChord {
     rule: Rule,
     watch: rapid_fire::ComboWatch,
@@ -209,6 +219,7 @@ struct ManualChord {
     pressed: bool,
     receiver: Option<input::ChordReceiver>,
     chord: Option<crate::combo::Chord>,
+    handoff_until: Option<Instant>,
     release_due: Option<Instant>,
     due: Option<Instant>,
     snapshot: window::BindingSnapshot,
@@ -244,6 +255,7 @@ impl ManualChord {
             self.hold_intent(false);
         }
         self.pressed = false;
+        self.handoff_until = None;
         self.due = None;
         self.release_due = None;
     }
@@ -272,6 +284,23 @@ impl ManualChord {
             if !current() {
                 break;
             }
+            // An automatic hold may need a scheduler tick to yield. Do not
+            // consume a queued Up before the initial batch gets that chance.
+            // Discard stale taps instead of replaying them after a long wait.
+            if let Some(until) = self.handoff_until {
+                if self.watch.has_edges() && now >= until {
+                    self.finish();
+                    self.watch.discard_completed_taps();
+                    crate::alt_diagnostics::combo("event=manual_handoff_expired");
+                    continue;
+                }
+                if self.due.is_some_and(|at| at <= now) {
+                    self.send_batch(now, interval, &current, binding)?;
+                }
+                if self.chord.is_none() {
+                    return Ok(());
+                }
+            }
             let Some(edge) = self.watch.pop() else {
                 break;
             };
@@ -288,6 +317,7 @@ impl ManualChord {
                     } else {
                         // Focus was lost between the hook and the resident.
                         // No receiver exists to check on a subsequent tick.
+                        crate::alt_diagnostics::combo("event=focus_lost_before_output");
                         self.watch.cancel_capture();
                         break;
                     }
@@ -324,9 +354,11 @@ impl ManualChord {
             );
         }
         let Some(chord) = &mut self.chord else {
+            self.handoff_until.get_or_insert(now + TAP_HANDOFF_LIMIT);
             self.due = Some(now + Duration::from_millis(8));
             return Ok(());
         };
+        self.handoff_until = None;
         let mut down = |vk| {
             let minimum = self.rule.minimum(vk);
             let sent = binding.with_current_target(&self.snapshot, |_| {
@@ -353,6 +385,9 @@ impl ManualChord {
             // A short tap still gets one complete initial down/up sequence.
             while !chord.complete() && current() {
                 chord.advance_if(&mut down)?;
+            }
+            if chord.complete() {
+                crate::alt_diagnostics::combo("event=manual_batch_processed");
             }
         }
         self.due = if chord.complete() {
@@ -508,6 +543,7 @@ fn run(
                             pressed: false,
                             receiver: None,
                             chord: None,
+                            handoff_until: None,
                             release_due: None,
                             due: None,
                             snapshot: snapshot.clone(),
@@ -541,7 +577,11 @@ fn run(
             if let Err(error) = combo.tick(
                 now,
                 interval,
-                || master_enabled() && revision == settings_revision(),
+                || {
+                    !stop.load(Ordering::Acquire)
+                        && master_enabled()
+                        && revision == settings_revision()
+                },
                 binding,
             ) {
                 combo.finish();
@@ -685,7 +725,7 @@ mod tests {
             }
             let epoch = loop {
                 if let Some(epoch) =
-                    rapid_fire::capture_combo_down(83, || root.0 .0 as isize, || true)
+                    rapid_fire::capture_combo_down(83, false, || root.0 .0 as isize, || true)
                 {
                     break Some(epoch);
                 }
@@ -817,6 +857,7 @@ mod tests {
             pressed: false,
             receiver: None,
             chord: None,
+            handoff_until: None,
             release_due: None,
             due: None,
             snapshot: binding.snapshot().unwrap(),
@@ -868,20 +909,62 @@ mod tests {
         tick(&mut live, 1201);
         assert_eq!(messages(), up);
 
+        // The hook can enqueue both edges while the automatic row still
+        // owns S. Keep the tap until the scheduler yields its hold.
+        assert!(gate.sustained_down(83, || Ok(())).unwrap());
+        live.watch.press_in_test_window(hwnd);
+        live.watch.release_in_test_window();
+        tick(&mut live, 1210);
+        assert!(messages().is_empty());
+        assert!(gate.has_manual_input(&[83]), "tap lost before handoff");
+        tick(&mut live, 1340);
+        assert!(gate.has_manual_input(&[83]));
+        gate.sustained_up(83, || Ok(())).unwrap();
+        tick(&mut live, 1350);
+        assert_eq!(messages(), [down, up].concat());
+        assert!(!gate.has_manual_input(&[83]));
+
+        assert!(gate.auto_down(65, || Ok(())).unwrap());
+        live.watch.press_in_test_window(hwnd);
+        live.watch.release_in_test_window();
+        tick(&mut live, 1360);
+        live.watch.press_in_test_window(hwnd);
+        live.watch.release_in_test_window();
+        tick(&mut live, 1609);
+        assert!(gate.has_manual_input(&[83]));
+        tick(&mut live, 1610);
+        assert!(!gate.has_manual_input(&[83]));
+        gate.auto_up(65, || Ok(())).unwrap();
+        tick(&mut live, 1611);
+        tick(&mut live, 1620);
+        assert!(messages().is_empty());
+
+        assert!(gate.auto_down(65, || Ok(())).unwrap());
+        live.watch.press_in_test_window(hwnd);
+        live.watch.release_in_test_window();
+        tick(&mut live, 1630);
+        live.watch.press_in_test_window(hwnd);
+        gate.auto_up(65, || Ok(())).unwrap();
+        tick(&mut live, 1880);
+        assert_eq!(messages(), down, "keep only the live press");
+        live.watch.release_in_test_window();
+        tick(&mut live, 1881);
+        assert_eq!(messages(), up);
+
         // G was sent just above, so its ten-second cooldown is active.
         // An overlapping automatic G press must not delay the manual S batch.
         live.rule.repeat = true;
         live.rule.minimums.insert(71, 10_000);
         assert!(gate.auto_down(71, || Ok(())).unwrap());
         live.watch.press_in_test_window(hwnd);
-        tick(&mut live, 1300);
+        tick(&mut live, 1900);
         assert_eq!(messages(), [down[0], down[1], down[3]]);
-        for ms in (1320..=1580).step_by(20) {
+        for ms in (1920..=2080).step_by(20) {
             tick(&mut live, ms);
             assert_eq!(messages(), [repeat[0], repeat[1], repeat[3]]);
         }
         gate.auto_up(71, || Ok(())).unwrap();
-        tick(&mut live, 1600);
+        tick(&mut live, 2100);
         assert_eq!(messages(), [repeat[0], repeat[1], repeat[3]]);
         // G remains independently usable while the combo is still held.
         assert!(gate.auto_down(71, || Ok(())).unwrap());

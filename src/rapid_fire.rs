@@ -21,8 +21,11 @@ const COMBO_HELD: u64 = 1 << 9;
 const COMBO_ARMED: u64 = 1 << 10;
 const COMBO_BLOCKED: u64 = 1 << 11;
 const COMBO_PENDING_UP: u64 = 1 << 12;
+// The source belongs to the captured press, not the configuration. A remote
+// repeat stays swallowed and its matching Up ends the gesture immediately.
+const COMBO_INJECTED: u64 = 1 << 13;
 // A source switch can report a synthetic break/make pair inside a physical
-// hold. Pause repeats during the gap. Never start a hold from injected input.
+// hold. Pause repeats during that gap only.
 pub(crate) const SOURCE_GAP_MS: u32 = 32;
 fn elapsed_ms() -> u32 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -105,6 +108,7 @@ impl ComboMailbox {
 
     fn capture_down(
         &self,
+        injected: bool,
         foreground: impl FnOnce() -> isize,
         unmodified: impl FnOnce() -> bool,
         authority: impl Fn() -> Option<(u64, u64)>,
@@ -121,7 +125,15 @@ impl ComboMailbox {
         }
         let epoch = state & COMBO_EPOCH_MASK;
         let hwnd = self.hwnd.load(Ordering::Relaxed);
-        if hwnd == 0 || foreground() != hwnd || !unmodified() {
+        if hwnd == 0 || foreground() != hwnd {
+            return None;
+        }
+        if !unmodified() {
+            if injected {
+                crate::alt_diagnostics::combo(
+                    "event=remote_bypassed reason=modified_or_already_down",
+                );
+            }
             return None;
         }
         self.state
@@ -136,6 +148,9 @@ impl ComboMailbox {
                 // Leave a slot for the matching Up. If full, let this entire
                 // physical cycle pass through normally instead of losing a tap.
                 let mut next = (state + 1) | COMBO_HELD;
+                if injected {
+                    next |= COMBO_INJECTED;
+                }
                 if state & COMBO_COUNT == 0 {
                     next |= COMBO_HEAD_DOWN;
                 }
@@ -160,7 +175,7 @@ impl ComboMailbox {
                 {
                     return None;
                 }
-                let mut next = (state + 1) & !(COMBO_HELD | COMBO_PENDING_UP);
+                let mut next = (state + 1) & !(COMBO_HELD | COMBO_PENDING_UP | COMBO_INJECTED);
                 if state & COMBO_COUNT == 0 {
                     next &= !COMBO_HEAD_DOWN;
                 }
@@ -169,14 +184,14 @@ impl ComboMailbox {
             .is_ok()
     }
 
-    fn held_epoch(&self) -> Option<u64> {
+    fn held(&self) -> Option<(u64, bool)> {
         let state = self.state.load(Ordering::Acquire);
         (state & (COMBO_ARMED | COMBO_HELD) == COMBO_ARMED | COMBO_HELD)
-            .then_some(state & COMBO_EPOCH_MASK)
+            .then_some((state & COMBO_EPOCH_MASK, state & COMBO_INJECTED != 0))
     }
 
     fn defer_up(&self, epoch: u64, now: u32, event_time: u32) -> bool {
-        if self.held_epoch() != Some(epoch)
+        if self.held() != Some((epoch, false))
             || self.state.load(Ordering::Acquire) & COMBO_PENDING_UP != 0
         {
             return false;
@@ -275,7 +290,7 @@ impl ComboWatch {
         let master = self.mailbox.master_epoch.load(Ordering::Acquire);
         assert_eq!(
             self.mailbox
-                .capture_down(|| hwnd, || true, || Some((revision, master))),
+                .capture_down(false, || hwnd, || true, || Some((revision, master))),
             Some(self.epoch)
         );
     }
@@ -292,6 +307,25 @@ impl ComboWatch {
     pub fn has_edges(&self) -> bool {
         let state = self.mailbox.state.load(Ordering::Acquire);
         state & COMBO_EPOCH_MASK == self.epoch && state & COMBO_COUNT != 0
+    }
+
+    // A timed-out handoff invalidates completed gestures in that backlog.
+    // Atomically preserve a final live Down and any later hook events.
+    pub fn discard_completed_taps(&self) {
+        let _ = self
+            .mailbox
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state & COMBO_EPOCH_MASK != self.epoch || state & COMBO_COUNT == 0 {
+                    return None;
+                }
+                let empty = state & !(COMBO_COUNT | COMBO_HEAD_DOWN);
+                Some(if state & COMBO_HELD != 0 {
+                    empty | COMBO_HEAD_DOWN | 1
+                } else {
+                    empty
+                })
+            });
     }
 
     pub fn awaiting_release(&self) -> bool {
@@ -324,15 +358,17 @@ impl Drop for ComboWatch {
 
 pub fn capture_combo_down(
     vk: u16,
+    injected: bool,
     foreground: impl FnOnce() -> isize,
     unmodified: impl FnOnce() -> bool,
 ) -> Option<u64> {
-    let epoch = COMBOS
-        .get(usize::from(vk))?
-        .capture_down(foreground, unmodified, || {
-            let (enabled, epoch) = crate::resident::master_state();
-            enabled.then(|| (crate::resident::settings_revision(), epoch))
-        })?;
+    let epoch =
+        COMBOS
+            .get(usize::from(vk))?
+            .capture_down(injected, foreground, unmodified, || {
+                let (enabled, epoch) = crate::resident::master_state();
+                enabled.then(|| (crate::resident::settings_revision(), epoch))
+            })?;
     crate::resident::wake();
     Some(epoch)
 }
@@ -351,8 +387,8 @@ pub fn observe_combo_release(vk: u16) {
 
 // Existing releases belong to the captured epoch, even while the resident
 // worker is refreshing unchanged rules. Only a new Down needs a current revision.
-pub fn held_combo(vk: u16) -> Option<u64> {
-    COMBOS.get(usize::from(vk))?.held_epoch()
+pub fn held_combo(vk: u16) -> Option<(u64, bool)> {
+    COMBOS.get(usize::from(vk))?.held()
 }
 
 // A captured Down is invisible to GetAsyncKeyState. Even if the profile now
@@ -637,7 +673,7 @@ mod tests {
         let mailbox = ComboMailbox::new();
         let start = u32::MAX - 10;
         let epoch = mailbox.arm(42, 1, 0);
-        let press = || mailbox.capture_down(|| 42, || true, || Some((1, 0)));
+        let press = || mailbox.capture_down(false, || 42, || true, || Some((1, 0)));
         assert_eq!(press(), Some(epoch));
         assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Down));
         assert!(mailbox.defer_up(epoch, start, start));
@@ -667,11 +703,17 @@ mod tests {
         let mailbox = ComboMailbox::new();
         let epoch = mailbox.arm(42, 12, 2);
         let authority = || Some((12, 2));
-        assert_eq!(mailbox.capture_down(|| 10, || true, authority), None);
-        assert_eq!(mailbox.capture_down(|| 42, || false, authority), None);
+        assert_eq!(mailbox.capture_down(false, || 10, || true, authority), None);
+        assert_eq!(
+            mailbox.capture_down(false, || 42, || false, authority),
+            None
+        );
         for _ in 0..2 {
-            assert_eq!(mailbox.capture_down(|| 42, || true, authority), Some(epoch));
-            assert_eq!(mailbox.capture_down(|| 42, || true, authority), None);
+            assert_eq!(
+                mailbox.capture_down(false, || 42, || true, authority),
+                Some(epoch)
+            );
+            assert_eq!(mailbox.capture_down(false, || 42, || true, authority), None);
             assert!(mailbox.capture_up(epoch));
         }
         assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Down));
@@ -688,12 +730,18 @@ mod tests {
         let authority = || Some((12, 2));
         let tap_capacity = (COMBO_COUNT / 2) as usize;
         for _ in 0..tap_capacity {
-            assert_eq!(mailbox.capture_down(|| 42, || true, authority), Some(epoch));
+            assert_eq!(
+                mailbox.capture_down(false, || 42, || true, authority),
+                Some(epoch)
+            );
             assert!(mailbox.capture_up(epoch));
         }
-        assert_eq!(mailbox.capture_down(|| 42, || true, authority), None);
+        assert_eq!(mailbox.capture_down(false, || 42, || true, authority), None);
         assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Down));
-        assert_eq!(mailbox.capture_down(|| 42, || true, authority), Some(epoch));
+        assert_eq!(
+            mailbox.capture_down(false, || 42, || true, authority),
+            Some(epoch)
+        );
         assert!(mailbox.capture_up(epoch));
         assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Up));
         assert_eq!(mailbox.pop(epoch), Some(ComboEdge::Down));
@@ -704,7 +752,7 @@ mod tests {
         let mailbox = ComboMailbox::new();
         let original = mailbox.arm(42, 12, 2);
         assert_eq!(
-            mailbox.capture_down(|| 42, || true, || Some((12, 2))),
+            mailbox.capture_down(false, || 42, || true, || Some((12, 2))),
             Some(original)
         );
         mailbox.disarm(original);
@@ -712,13 +760,13 @@ mod tests {
         let authority = || Some((13, 2));
         assert_ne!(original, rebound);
         assert_eq!(mailbox.pop(original), None);
-        assert_eq!(mailbox.capture_down(|| 42, || true, authority), None);
+        assert_eq!(mailbox.capture_down(false, || 42, || true, authority), None);
         // Rebinding a still-held key must not capture an OS repeat.
-        assert_eq!(mailbox.capture_down(|| 43, || true, authority), None);
+        assert_eq!(mailbox.capture_down(false, || 43, || true, authority), None);
         assert!(!mailbox.capture_up(original));
         mailbox.observe_release();
         assert_eq!(
-            mailbox.capture_down(|| 43, || true, authority),
+            mailbox.capture_down(false, || 43, || true, authority),
             Some(rebound)
         );
         assert!(!mailbox.capture_up(original));
@@ -733,7 +781,7 @@ mod tests {
         let mailbox = ComboMailbox::new();
         let old = mailbox.arm(42, 12, 2);
         let current = Cell::new(Some((12, 2)));
-        let capture = || mailbox.capture_down(|| 42, || true, || current.get());
+        let capture = || mailbox.capture_down(false, || 42, || true, || current.get());
         assert_eq!(capture(), Some(old));
         current.set(None);
         assert!(mailbox.capture_up(old));

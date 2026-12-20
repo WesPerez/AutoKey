@@ -904,12 +904,13 @@ impl HookState {
                 let decision = self.input.alt_up(injected, Foreground::at(foreground));
                 self.finish_alt(decision, foreground);
             }
-            if let Some(capture) = crate::rapid_fire::held_combo(key) {
+            if let Some((capture, remote)) = crate::rapid_fire::held_combo(key) {
                 // An unrelated injected Down can pass through during a captured
                 // hold. Windows must get its Up even if the combo also ends.
                 let passed = crate::release_recovery::passed_input_is_held(key);
                 if !passed
                     && injected
+                    && !remote
                     && crate::rapid_fire::defer_combo_up(key, capture, event.time)
                 {
                     return true;
@@ -944,14 +945,15 @@ impl HookState {
         if key != VK_LEFT_ALT {
             self.input.cancel_alt();
         }
-        if let Some(capture) = crate::rapid_fire::held_combo(key) {
-            let resumed = injected
+        if let Some((capture, remote)) = crate::rapid_fire::held_combo(key) {
+            let resumed = !remote
+                && injected
                 && crate::rapid_fire::resume_combo(key, capture, event.time, foreground_window);
             if !resumed {
                 crate::rapid_fire::finish_pending_up(key, capture);
             }
-            if crate::rapid_fire::held_combo(key) == Some(capture) {
-                if injected && !resumed {
+            if crate::rapid_fire::held_combo(key) == Some((capture, remote)) {
+                if injected && !remote && !resumed {
                     return false;
                 }
                 crate::rapid_fire::stamp_combo_down(key, event.time);
@@ -1026,18 +1028,29 @@ impl HookState {
             // Registered task shortcuts must reach Windows, without arming rapid fire.
             return false;
         }
-        // Injection and repeats from a cancelled combo cannot start a new hold.
-        if injected || crate::rapid_fire::waiting_for_combo_release(key) {
+        // External remote input may start a configured foreground chord.
+        // Our own generated input was filtered at keyboard_proc.
+        if crate::rapid_fire::waiting_for_combo_release(key) {
             return false;
         }
         if crate::resident::master_enabled() && !crate::output_gate::workflow_active() {
-            let capture = crate::rapid_fire::capture_combo_down(key, foreground_window, || {
-                !key_is_down(key) && modifiers == 0
-            });
+            let capture =
+                crate::rapid_fire::capture_combo_down(key, injected, foreground_window, || {
+                    !key_is_down(key) && modifiers == 0
+                });
             if capture.is_some() {
                 crate::rapid_fire::stamp_combo_down(key, event.time);
+                crate::alt_diagnostics::combo(if injected {
+                    "event=captured injected=true"
+                } else {
+                    "event=captured injected=false"
+                });
                 return true;
             }
+        }
+        // Standalone repeat still requires a physical press.
+        if injected {
+            return false;
         }
         crate::rapid_fire::observe(key, true);
         if !is_modifier(key) {
@@ -1185,6 +1198,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "build.bat runs this alone because workflow activity and resident revisions are process-wide"]
     fn injected_up_and_independent_raw_up_retire_combo_capture() {
         struct Restore;
         impl Drop for Restore {

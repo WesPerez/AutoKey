@@ -17,6 +17,7 @@ struct Pulse {
     action: Move,
     ms: u64,
     released: Instant,
+    rope_approach: bool,
     last: Option<(Point, Instant)>,
 }
 #[derive(Debug, PartialEq)]
@@ -27,8 +28,50 @@ pub(super) enum Feedback {
     Oscillating,
     Unstable,
 }
+
+// A tap may reach the lip but stop short of crossing it. Only top up a
+// measured advance, from the same stable floor toward the same clear landing.
+pub(super) fn edge_correction(
+    scene: &Scene,
+    step: Move,
+    from: Point,
+    at: Point,
+    tap: u64,
+) -> Option<u64> {
+    let Action::Edge(key) = step.action else {
+        return None;
+    };
+    let map = &scene.terrain;
+    if !map.dark || !map.anchored || scene.tracked || scene.pair()?.0 != at {
+        return None;
+    }
+    let row = map.footing(from)?;
+    let shelf = map.shelves[row];
+    let lower = map.shelves[map.on(step.to)?];
+    let sign = if key == keys::LEFT { -1 } else { 1 };
+    let lip = if sign < 0 { shelf.l } else { shelf.r };
+    let moved = (at.0 - from.0) * sign;
+    let left = (step.to.0 - at.0) * sign;
+    if map.footing(at) != Some(row)
+        || at.1.abs_diff(from.1) > 1
+        || moved < 2
+        || at.0.abs_diff(lip) > 2
+        || !(1..=5).contains(&left)
+        || lower.y <= shelf.y + 9
+        || !lower.safe(step.to.0)
+    {
+        return None;
+    }
+    Some((tap * left as u64 / moved as u64).clamp(25, 120))
+}
 impl Motion {
-    pub fn clear_turns(&mut self) {
+    pub fn end_segment(&mut self) {
+        self.pulse = None;
+        self.clear_turns();
+        self.misses = 0;
+        self.retry = None;
+    }
+    fn clear_turns(&mut self) {
         self.turn = None;
         self.reversals = 0;
         self.last_direction = None;
@@ -53,10 +96,10 @@ impl Motion {
         if let Some((old, ms)) = self.retry.take() {
             if old.same_passage(m) {
                 tap = tap.max(ms);
-                // A braking pulse can be shorter than the minimum movement
-                // response. Reach the configured baseline on the third try.
+                // After two stationary braking pulses, reuse an effective
+                // stride from this run before declaring a blocked passage.
                 if continuous && self.misses == 2 {
-                    tap = tap.max(options.tap.min(70));
+                    tap = tap.max(options.tap.min(70)).max(self.stride.min(120));
                 }
             } else {
                 self.misses = 0;
@@ -64,12 +107,20 @@ impl Motion {
         }
         tap
     }
-    pub fn released(&mut self, m: Move, p: Point, ms: u64, released: Instant) {
+    pub fn released(
+        &mut self,
+        m: Move,
+        p: Point,
+        ms: u64,
+        released: Instant,
+        next: Option<Action>,
+    ) {
         self.pulse = Some(Pulse {
             from: p,
             action: m,
             ms,
             released,
+            rope_approach: matches!(next, Some(Action::Climb | Action::Descend)),
             last: None,
         });
     }
@@ -89,10 +140,17 @@ impl Motion {
             w.last = Some((p, now));
         }
         let still = now.duration_since(w.last.unwrap().1).as_millis();
-        if braking && still < 85 && age >= 800 {
+        // A final pixel of coasting after a brief pause can carry the
+        // player past the strand during takeoff. Only wait longer at its mouth.
+        let settle_ms = if w.rope_approach && remaining.abs() <= 2 {
+            160
+        } else {
+            85
+        };
+        if braking && still < settle_ms && age >= 800 {
             return Feedback::Unstable;
         }
-        if (stationary && age < 155) || (braking && still < 85) {
+        if (stationary && age < 155) || (braking && still < settle_ms) {
             return Feedback::Wait;
         }
         let w = self.pulse.take().unwrap();
@@ -163,7 +221,7 @@ impl Corridor {
             if old.frame == scene.frame
                 && old.goal == Some(q)
                 && old.terrain == scene.terrain
-                && scene.terrain.on(p) == old.player.and_then(|a| old.terrain.on(a))
+                && scene.terrain.footing(p) == old.player.and_then(|a| old.terrain.footing(a))
                 && (m.to.0 > p.0) == (m.action.key() == keys::RIGHT)
                 && m.to.0.abs_diff(p.0) > 3
             {

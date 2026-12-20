@@ -324,6 +324,8 @@ struct BindingState {
 #[derive(Default)]
 pub struct WindowBinding {
     state: RwLock<BindingState>,
+    #[cfg(test)]
+    pub(crate) test_capture: Option<fn() -> Result<image::RgbaImage>>,
 }
 
 impl WindowBinding {
@@ -332,6 +334,7 @@ impl WindowBinding {
         let mut target = BoundWindow::capture_for_test(hwnd).unwrap();
         target.test_focus = Some(Arc::new(AtomicIsize::new(focus.0 as isize)));
         Self {
+            test_capture: None,
             state: RwLock::new(BindingState {
                 generation: 1,
                 target: Some(target),
@@ -340,13 +343,19 @@ impl WindowBinding {
     }
     #[cfg(test)]
     pub(crate) fn set_test_foreground(&self, focused: bool) {
+        let hwnd = self.snapshot().unwrap().target().hwnd();
+        self.set_test_focus(if focused { hwnd } else { -1 });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_focus(&self, hwnd: isize) {
         let state = self.state.read();
         let target = state.target.as_ref().unwrap();
         target
             .test_focus
             .as_ref()
             .unwrap()
-            .store(if focused { target.hwnd } else { -1 }, Ordering::Release);
+            .store(hwnd, Ordering::Release);
     }
 
     #[cfg(test)]

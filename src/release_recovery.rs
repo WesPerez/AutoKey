@@ -142,6 +142,20 @@ pub(crate) fn post(
         // Unit tests without a process service still use the ordinary native path.
         post_native(recipient, vk, message, flags)
     };
+    if crate::logging::current_task_step().is_some() && !crate::direction::arrow(vk) {
+        // Workflow diagnostics describe the route, never the typed key or text.
+        crate::logging::navigation(
+            "workflow_keyboard",
+            &format!(
+                "event={} route=message root={:x} recipient={:x} foreground={} queued={}",
+                if message == WM_KEYUP { "up" } else { "down" },
+                bound.hwnd(),
+                recipient.hwnd.0 as isize,
+                crate::direction::focused(bound),
+                result.is_ok()
+            ),
+        );
+    }
     if crate::direction::arrow(vk) && (flags & (1 << 30) == 0 || message == WM_KEYUP) {
         crate::logging::navigation(
             "direction_message",

@@ -170,6 +170,7 @@ struct Scheduled {
     round: Round,
     due: Instant,
     remaining: Option<u32>,
+    between_rounds: bool,
 }
 #[derive(Default)]
 struct Queue {
@@ -198,6 +199,7 @@ impl Queue {
             round: Round::default(),
             due,
             remaining,
+            between_rounds: false,
         });
         Ok(true)
     }
@@ -228,7 +230,10 @@ impl Queue {
                 if let Some(remaining) = &mut t.remaining {
                     *remaining -= 1;
                 }
+                // The caller retains the window guard across rounds. Discard
+                // this round's detectors, pixel caches and paused steps.
                 t.round = Round::default();
+                t.between_rounds = true;
                 t.due = now + Duration::from_millis(u64::from(t.interval_ms));
             }
         }
@@ -362,8 +367,7 @@ fn run_with_executor(
             } else {
                 source
             };
-            // Navigation guards the first round only. The task itself uses
-            // the same configured start and repeat budget as the Start button.
+            // Use the Start button's repeat budget. Navigation waits for round one.
             let mut follow = None;
             let command = if let AppCommand::RunNavigationTask(id, run) = command {
                 let Some(request) = crate::navigation::Continuation::take(output, id, run) else {
@@ -507,12 +511,12 @@ fn run_with_executor(
                                         "nav_follow",
                                         "skipped=already_running",
                                     );
-                                    request.finish(Ok(()));
+                                    request.reject("后续任务已在运行，未重复启动".into());
                                 }
                             }
                             Err(e) => {
                                 if let Some(request) = follow.take() {
-                                    request.finish(Err(e.to_string()));
+                                    request.reject(e.to_string());
                                 }
                                 RUNTIME.write().insert(
                                     id,
@@ -550,7 +554,15 @@ fn run_with_executor(
         // Include parked image waits and the optional start delay in cancellation.
         queue.tasks.retain_mut(|scheduled| {
             if let Some(request) = &scheduled.round.follow {
-                if let Err(error) = request.check(output, binding, &snapshot) {
+                if scheduled.due <= Instant::now() {
+                    scheduled.between_rounds = false;
+                }
+                let state = if scheduled.between_rounds || scheduled.round.awaiting_focus() {
+                    request.check_live(output, binding, &snapshot)
+                } else {
+                    request.check(output, binding, &snapshot)
+                };
+                if let Err(error) = state {
                     if let Some(view) = RUNTIME.write().get_mut(&scheduled.id) {
                         view.active = false;
                         view.deadline = None;
@@ -663,7 +675,7 @@ fn run_with_executor(
         } else {
             queue.finish(id, Instant::now());
         }
-        let next = queue.tasks.iter().find(|t| t.id == id);
+        let next = queue.tasks.iter_mut().find(|t| t.id == id);
         let active = next.is_some();
         let message = match &outcome.result {
             Err(e) if cancelled => format!("第 {run_number} 轮已停止：{e:#}"),
@@ -688,7 +700,7 @@ fn run_with_executor(
             &format!(
                 "task_id={id} event=run_finished source={source} round={run_number} success={} skipped={} cancelled={cancelled} active={active} next_delay_ms={}",
                 outcome.result.is_ok() && !cancelled, outcome.result.is_err() && !cancelled,
-                next.map_or(0, |t| t.interval_ms)
+                next.as_ref().map_or(0, |t| t.interval_ms)
             ),
         );
         {
@@ -714,15 +726,18 @@ fn run_with_executor(
                     "已结束"
                 }
                 .into();
-                view.next_due = next.map(|t| t.due);
+                view.next_due = next.as_ref().map(|t| t.due);
                 view.message = message;
             }
         }
-        if let Some(request) = continuation {
+        if let Some(mut request) = continuation {
             if cancelled {
                 request.cancel(outcome.result.err().unwrap_or_else(|| "任务已取消".into()));
             } else {
-                request.finish(outcome.result.map(|_| ()));
+                request.round_finished(outcome.result.map(|_| ()), outcome.image_miss);
+                if let Some(next) = next {
+                    next.round.follow = Some(request);
+                }
             }
         }
         pending.extend(pending_commands);
@@ -801,6 +816,7 @@ mod tests {
                 assert_eq!(commands.try_recv().unwrap(), AppCommand::StopTask(id));
                 Outcome {
                     result: Ok(Progress::Complete),
+                    image_miss: false,
                     stopped: true,
                     stop_all: false,
                     exit: false,

@@ -487,11 +487,13 @@ fn run_engine(
             continue;
         };
         if let AppCommand::ResumeAutomatic {
-            generation, epoch, ..
+            generation,
+            epoch,
+            run,
         } = command
         {
             if binding_snapshot.generation() != generation
-                || crate::control_keys::start_epoch() != epoch.wrapping_add(1)
+                || !crate::control_keys::resumed_by(epoch, run)
             {
                 rejected("superseded");
                 continue;
@@ -532,8 +534,8 @@ fn run_engine(
         is_running.store(true, Ordering::Release);
         crate::alt_diagnostics::engine(source, "started");
         crate::logging::log_event("automatic_run", &format!(
-            "event=started source={source} root={:x} generation={} slots={} independent_loop={} max_loops={} rapid_interval_ms={} per_press_logging=false",
-            run_binding.snapshot.target().hwnd(), run_binding.snapshot.generation(), keys.len(), snapshot.independent_loop, snapshot.max_loops, snapshot.rapid_interval_ms
+            "event=started source={source} root={:x} generation={} slots={} independent_loop={} max_loops={} rapid_interval_ms={} per_press_logging=false combo_master={}",
+            run_binding.snapshot.target().hwnd(), run_binding.snapshot.generation(), keys.len(), snapshot.independent_loop, snapshot.max_loops, snapshot.rapid_interval_ms, crate::resident::master_enabled()
         ));
         for key in &keys {
             crate::logging::log_event("automatic_config", &format!(
@@ -806,10 +808,13 @@ impl<'a, T: PressTarget> HeldKeys<'a, T> {
         let Some(gate) = self.target.combo_gate() else {
             return false;
         };
-        let main = (!separate_main).then_some(key.vk_code);
-        let Some(chord) = Chord::try_start_automatic(gate, key.active_combo_prefix(), main, |vk| {
-            separate_main || key.combo_min_interval_ms.contains_key(&vk)
-        }) else {
+        let Some(chord) = Chord::try_start_automatic(
+            gate,
+            key.active_combo_prefix(),
+            key.vk_code,
+            separate_main,
+            |vk| key.combo_min_interval_ms.get(&vk).copied().unwrap_or(0) > 0,
+        ) else {
             return false;
         };
         self.chords[index] = Some(ActiveChord {
@@ -1829,6 +1834,50 @@ mod tests {
         let sustained = SustainedKeys::new(&target, &keys);
         assert!(sustained.eligible(0));
         assert!(sustained.eligible(1));
+    }
+
+    #[test]
+    fn rapid_combo_reserves_required_prefix_before_sending_any_member() {
+        let gate = Arc::new(OutputGate::default());
+        let target = FakeTarget {
+            gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let mut key = test_keys(&[83], 6000).remove(0).config;
+        key.rapid_fire = true;
+        key.combo_prefix = vec![65, 68, 49];
+        let mut held = HeldKeys::new(&target, 1);
+        gate.manual(68, true);
+        assert!(
+            !held.start_chord(0, &key, 0, true),
+            "required prefix unavailable"
+        );
+        assert!(target.events.lock().is_empty());
+        gate.manual(68, false);
+        gate.manual(83, true);
+        assert!(!held.start_chord(0, &key, 0, true), "main key unavailable");
+        gate.manual(83, false);
+        gate.manual_combo_intent(&[], 83, true);
+        assert!(!held.start_chord(0, &key, 0, true), "pending manual main");
+        gate.manual_combo_intent(&[], 83, false);
+        assert!(gate.reserve_chord(&[83], true));
+        assert!(!held.start_chord(0, &key, 0, true), "main in another chord");
+        gate.free_chord(&[83]);
+        assert!(held.start_chord(0, &key, 0, true));
+        assert!(!target.auto_down(65).unwrap());
+        while matches!(held.advance_chord(0, &key).unwrap(), ChordProgress::Pending) {}
+        held.up(0, 83).unwrap();
+        assert_eq!(
+            *target.events.lock(),
+            [
+                (65, true),
+                (68, true),
+                (49, true),
+                (49, false),
+                (68, false),
+                (65, false)
+            ]
+        );
     }
 
     #[test]

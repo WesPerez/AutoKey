@@ -1,5 +1,6 @@
 //! Serial input execution with explicit yield points at read-only image waits.
 use super::*;
+use search::Search;
 
 // Keep the original recipient for every held key, even after a later mouse step.
 // The guard releases in reverse order on cancellation, errors and unwinding.
@@ -122,64 +123,67 @@ impl Control<'_> {
         Ok(())
     }
     fn wait(&mut self, ms: u32) -> Result<()> {
-        let until = Instant::now() + Duration::from_millis(u64::from(ms));
-        loop {
-            self.check()?;
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(());
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
+        search::wait(Duration::from_millis(ms.into()), &mut || self.check())
     }
 }
 
-#[derive(Debug)]
-struct ImageTimeout;
-impl std::fmt::Display for ImageTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("识图等待超时")
-    }
-}
-impl std::error::Error for ImageTimeout {}
-
-// Only the read-only part of a timed navigation follow-up may be extended.
-// No step is replayed and a single-frame search stays single-frame.
+// Focus handling belongs to execution. The editor never acquires a
+// foreground lease or schedules a second review.
 struct SearchWindow {
-    deadline: Instant,
-    extra: Option<Duration>,
+    search: Search,
+    focus_left: Duration,
 }
 impl SearchWindow {
     fn new(timeout_ms: u32, follow: bool) -> Self {
-        let budget = Duration::from_millis(if timeout_ms == 0 {
-            5000
-        } else {
-            timeout_ms.into()
-        });
         Self {
-            deadline: Instant::now() + budget,
-            extra: (follow && timeout_ms > 0).then_some(budget.min(Duration::from_secs(3))),
+            search: Search::new(timeout_ms, follow),
+            focus_left: FOCUS_GRACE,
         }
     }
-    fn review(&mut self, task_id: u64, frames: u32) -> Result<()> {
-        let extra = self.extra.take().context(ImageTimeout)?;
-        self.deadline = Instant::now() + extra;
-        scheduler::phase(task_id, "识图超时 · 原地复查一次", Some(self.deadline));
-        crate::logging::log_event(
-            "workflow_image",
-            &format!(
-                "event=follow_review frames={frames} extra_ms={}",
-                extra.as_millis()
-            ),
+
+    fn probe(
+        &mut self,
+        action: &Action,
+        matcher: &vision::Matcher,
+        control: &mut Control<'_>,
+        capture: &mut impl FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+    ) -> Result<Option<((u32, u32), vision::Hit)>> {
+        let spec = action.recognition().context("缺少识图配置")?;
+        let timeout_ms = spec.timeout_ms.context("缺少识图超时")?;
+        let proceed = action.continue_on_miss();
+        let started = Instant::now();
+        scheduler::phase(
+            control.task_id,
+            "等待画面刷新",
+            Some(started + Duration::from_millis(100)),
         );
-        Ok(())
-    }
-    fn pause(&self, poll_ms: u32) -> u32 {
-        poll_ms.min(
-            self.deadline
-                .saturating_duration_since(Instant::now())
-                .as_nanos()
-                .div_ceil(1_000_000) as u32,
+        let settled = control.wait(100);
+        self.search.deadline += started.elapsed();
+        settled?;
+        scheduler::phase(control.task_id, "寻找图像", Some(self.search.deadline));
+        crate::logging::log_event("workflow_image", &format!(
+            "event=search_started templates={} threshold={} timeout_ms={timeout_ms} poll_ms={} region={:?} continue_on_miss={proceed}",
+            matcher.len(), spec.threshold, spec.poll_ms, spec.region
+        ));
+        let snap = control.snapshot.clone();
+        self.search.run(
+            &spec,
+            matcher,
+            Some(control.task_id),
+            || {
+                control.check()?;
+                if let Action::ImageClick { click, .. } = action {
+                    platform::ensure_image_foreground(&snap, click)?;
+                }
+                Ok(())
+            },
+            |check| capture(&snap, check),
+            |frame, hit| {
+                if hit.is_none() {
+                    crate::image_match::record_miss(&frame, true);
+                }
+                hit.map(|hit| (frame.dimensions(), hit))
+            },
         )
     }
 }
@@ -208,7 +212,38 @@ pub(super) struct Round {
     pub(super) follow: Option<crate::navigation::Continuation>,
     prepared: Vec<Option<vision::Matcher>>,
     waiting: Option<Waiting>,
+    paused: Option<PausedSearch>,
 }
+
+// Only a timed, read-only probe can yield here. Never retain pixels, a hit,
+// an input recipient or a lease across a foreground change.
+struct PausedSearch {
+    index: usize,
+    since: Instant,
+    paused_at: Instant,
+    window: SearchWindow,
+}
+impl PausedSearch {
+    fn resume(mut self) -> Result<SearchWindow> {
+        let elapsed = self.paused_at.elapsed();
+        let expired = elapsed > self.window.focus_left;
+        crate::logging::log_event(
+            "workflow_image",
+            &format!(
+                "event=focus_returned waited_ms={} frames={} expired={expired}",
+                elapsed.as_millis(),
+                self.window.search.frames
+            ),
+        );
+        ensure!(!expired, "累计失焦超过 5 秒，跳过本轮");
+        self.window.search.deadline += elapsed;
+        self.window.focus_left -= elapsed;
+        Ok(self.window)
+    }
+}
+const FOCUS_GRACE: Duration = Duration::from_secs(5);
+const FOCUS_POLL: Duration = Duration::from_millis(100);
+
 struct Waiting {
     index: usize,
     since: Instant,
@@ -220,7 +255,14 @@ impl Round {
         self.prepared.iter().flatten().count()
     }
     pub fn is_waiting(&self) -> bool {
-        self.waiting.is_some()
+        self.waiting.is_some() || self.awaiting_focus()
+    }
+    pub fn awaiting_focus(&self) -> bool {
+        self.paused.is_some()
+    }
+    #[cfg(test)]
+    pub fn expire_focus_wait(&mut self) {
+        self.paused.as_mut().unwrap().paused_at -= FOCUS_GRACE;
     }
     pub fn cached_bytes(&self) -> usize {
         self.waiting
@@ -240,6 +282,9 @@ pub(super) struct Outcome {
     pub stopped: bool,
     pub stop_all: bool,
     pub pending: Vec<AppCommand>,
+    // A skipped search can end the navigation handoff without authorizing
+    // any further workflow step. Input errors and cancellation cannot.
+    pub image_miss: bool,
     pub result: std::result::Result<Progress, String>,
 }
 #[cfg(test)]
@@ -303,6 +348,7 @@ pub(super) fn execute_slice(
 ) -> Outcome {
     let start = Instant::now();
     let mut current_step = 0usize;
+    let mut image_miss = false;
     let mut control = Control {
         follow: round.follow.as_ref().map(|f| (f, output.as_ref())),
         commands,
@@ -316,7 +362,11 @@ pub(super) fn execute_slice(
         last_identity: Instant::now() - Duration::from_secs(1),
     };
     let result = (|| -> Result<Progress> {
-        if round.waiting.is_none() {
+        if round.paused.is_some() && !crate::direction::focused(control.snapshot.target()) {
+            // The scheduler keeps checking cancellation and binding while parked.
+            return Ok(Progress::Waiting(Instant::now() + FOCUS_POLL));
+        }
+        if round.waiting.is_none() && round.paused.is_none() {
             workflow.validate_run()?;
             // Keep the original preflight before any input. For steps beyond a
             // wait, check pixels now but defer their detectors until needed.
@@ -348,7 +398,11 @@ pub(super) fn execute_slice(
         };
         let mut clicked_recipient = None;
         let mut last_match: Option<(usize, (u32, u32))> = None;
-        let resume = round.waiting.as_ref().map(|w| w.index);
+        let resume = round
+            .waiting
+            .as_ref()
+            .map(|w| w.index)
+            .or_else(|| round.paused.as_ref().map(|p| p.index));
         for (index, step) in workflow
             .steps
             .iter()
@@ -387,7 +441,9 @@ pub(super) fn execute_slice(
             let step_started = round
                 .waiting
                 .as_ref()
-                .map_or_else(Instant::now, |w| w.since);
+                .map(|w| w.since)
+                .or_else(|| round.paused.as_ref().map(|p| p.since))
+                .unwrap_or_else(Instant::now);
             let (kind, phase) = match &step.action {
                 Action::Keys { .. } | Action::KeySequence { .. } => ("keyboard", "发送按键"),
                 Action::Mouse { .. } | Action::Click { .. } => ("mouse", "移动并点击"),
@@ -602,138 +658,125 @@ pub(super) fn execute_slice(
                         }
                     }
                 }
-                Action::Find {
-                    templates: _,
-                    threshold,
-                    timeout_ms,
-                    poll_ms,
-                    region,
-                }
-                | Action::ImageClick {
-                    templates: _,
-                    threshold,
-                    timeout_ms,
-                    poll_ms,
-                    region,
-                    ..
-                } => {
-                    if let Action::ImageClick { click, .. } = &step.action {
-                        let snap = control.snapshot.clone();
-                        platform::prepare_image_click(binding, &snap, click, |ms| {
-                            control.wait(ms)
-                        })?;
-                    }
-                    // Posted keys may still be waiting for the target to repaint.
-                    // GDI returns immediately; give the first frame a cancellable
-                    // settling period without sending any input a second time.
-                    scheduler::phase(
-                        task_id,
-                        "等待画面刷新",
-                        Some(Instant::now() + Duration::from_millis(100)),
+                Action::Find { timeout_ms, .. } | Action::ImageClick { timeout_ms, .. } => {
+                    let can_pause =
+                        control.follow.is_some() && *timeout_ms > 0 && held_keys.keys.is_empty();
+                    let mut window = if let Some(paused) = round.paused.take() {
+                        // Never activate a window on resume. Only the already
+                        // focused, original binding may reach a fresh capture.
+                        paused.resume()?
+                    } else {
+                        if let Action::ImageClick { click, .. } = &step.action {
+                            let snap = control.snapshot.clone();
+                            platform::prepare_image_click(binding, &snap, click, |ms| {
+                                control.wait(ms)
+                            })?;
+                        }
+                        SearchWindow::new(*timeout_ms, control.follow.is_some())
+                    };
+                    let probe = window.probe(
+                        &step.action,
+                        prepared[index].as_ref().unwrap(),
+                        &mut control,
+                        &mut capture,
                     );
-                    control.wait(100)?;
-                    let mut search = SearchWindow::new(*timeout_ms, control.follow.is_some());
-                    scheduler::phase(task_id, "寻找图像", Some(search.deadline));
-                    let mut frames = 0u32;
-                    crate::logging::log_event("workflow_image", &format!(
-                        "event=search_started templates={} threshold={threshold} timeout_ms={timeout_ms} poll_ms={poll_ms} region={region:?}", prepared[index].as_ref().unwrap().len()
-                    ));
-                    loop {
-                        control.check()?;
-                        if Instant::now() >= search.deadline {
-                            search.review(task_id, frames)?;
+                    let frames = window.search.frames;
+                    let found = match probe {
+                        Err(error) if can_pause && error.is::<crate::direction::FocusLost>() => {
+                            let now = Instant::now();
+                            // Only this typed focus interruption can pause a read.
+                            // Stop, Esc and stale bindings remain terminal.
+                            control.stopped = false;
+                            let grace_ms = window.focus_left.as_millis();
+                            round.paused = Some(PausedSearch {
+                                index,
+                                since: step_started,
+                                paused_at: now,
+                                window,
+                            });
+                            scheduler::phase(task_id, "识图暂停 · 等待原窗口回到前台", None);
+                            crate::logging::log_event(
+                                "workflow_image",
+                                &format!("event=focus_paused frames={frames} grace_ms={grace_ms}"),
+                            );
+                            return Ok(Progress::Waiting(now + FOCUS_POLL));
                         }
-                        let snap = control.snapshot.clone();
-                        let mut check = || {
+                        Err(error) => {
+                            crate::logging::log_event(
+                                "workflow_image",
+                                &format!(
+                                    "event=search_failed frames={frames} completed={} elapsed_ms={} error={error:#}",
+                                    window.search.completed,
+                                    step_started.elapsed().as_millis()
+                                ),
+                            );
+                            return Err(error);
+                        }
+                        Ok(found) => found,
+                    };
+                    if let Some((dimensions, hit)) = found.filter(|(_, hit)| !hit.ambiguous) {
+                        crate::logging::log_event("workflow_image", &format!(
+                            "event=matched frames={frames} frame={}x{} candidate={} score={:.5} center={:?} ambiguous={} elapsed_ms={}",
+                            dimensions.0, dimensions.1, hit.candidate, hit.score, hit.center(), hit.ambiguous, step_started.elapsed().as_millis()
+                        ));
+                        if let Action::ImageClick { click, .. } = &step.action {
                             control.check()?;
-                            if let Action::ImageClick { click, .. } = &step.action {
-                                platform::ensure_image_foreground(&snap, click)?;
-                            }
-                            ensure!(Instant::now() < search.deadline, ImageTimeout);
-                            Ok(())
-                        };
-                        let frame = match capture(&snap, &mut check).context("识图截图阶段失败")
-                        {
-                            Ok(frame) => frame,
-                            Err(error) => {
-                                control.check()?;
-                                if error.is::<ImageTimeout>() && search.extra.is_some() {
-                                    continue;
-                                }
-                                if *timeout_ms == 0 || Instant::now() >= search.deadline {
-                                    return Err(error);
-                                }
-                                crate::logging::log_error("workflow_image_capture_retry", &error);
-                                control.wait(search.pause(*poll_ms))?;
-                                continue;
-                            }
-                        };
-                        frames += 1;
-                        let hit = match locate(
-                            &frame,
-                            prepared[index].as_ref().unwrap(),
-                            *region,
-                            &mut check,
-                        )
-                        .context("图像匹配阶段失败")
-                        {
-                            Err(error) if error.is::<ImageTimeout>() && search.extra.is_some() => {
-                                continue
-                            }
-                            other => other?,
-                        };
-                        if let Some(hit) = hit {
-                            crate::logging::log_event("workflow_image", &format!(
-                                "event=matched frames={frames} frame={}x{} score={:.5} center={:?} ambiguous={} elapsed_ms={}",
-                                frame.width(), frame.height(), hit.score, hit.center(), hit.ambiguous, step_started.elapsed().as_millis()
-                            ));
+                            let snap = control.snapshot.clone();
+                            ensure!(binding.is_current(&snap), "绑定窗口已更改");
+                            let target = snap.target();
                             ensure!(
-                                !hit.ambiguous,
-                                "识图发现多个相似位置，请缩小搜索区域或换用更完整的模板"
+                                platform::client_size(target)? == dimensions,
+                                "识图后窗口尺寸改变"
                             );
-                            if matches!(step.action, Action::ImageClick { .. }) {
-                                control.check()?;
-                                let snap = control.snapshot.clone();
-                                ensure!(binding.is_current(&snap), "绑定窗口已更改");
-                                let target = snap.target();
-                                ensure!(
-                                    platform::client_size(target)? == frame.dimensions(),
-                                    "识图后窗口尺寸改变"
-                                );
-                                let (x, y) = hit.center();
-                                let Action::ImageClick { click, .. } = &step.action else {
-                                    unreachable!()
-                                };
-                                platform::ensure_image_foreground(&snap, click)?;
-                                scheduler::phase(task_id, "已找到图像 · 准备点击", None);
-                                let recipient = platform::mouse_image_bound(
-                                    binding,
-                                    &snap,
-                                    x,
-                                    y,
-                                    MouseKind::LeftClick,
-                                    click,
-                                    |ms| control.wait(ms),
-                                )
-                                .context("识图命中后的鼠标点击阶段失败")?;
-                                // Real input changes focus asynchronously. Resolve it when the
-                                // next keyboard step starts, instead of caching the old focus.
-                                clicked_recipient =
-                                    (click.method != ClickMethod::Auto).then_some(recipient);
-                            }
-                            last_match = matches!(step.action, Action::Find { .. })
-                                .then_some((index, frame.dimensions()));
-                            *status.write() = format!(
-                                "第 {} 步命中 {:.1}%，中心 {:?}",
-                                index + 1,
-                                hit.score * 100.0,
-                                hit.center()
-                            );
-                            break;
+                            let (x, y) = hit.center();
+                            platform::ensure_image_foreground(&snap, click)?;
+                            scheduler::phase(task_id, "已找到图像 · 准备点击", None);
+                            let recipient = platform::mouse_image_bound(
+                                binding,
+                                &snap,
+                                x,
+                                y,
+                                MouseKind::LeftClick,
+                                click,
+                                |ms| control.wait(ms),
+                            )
+                            .context("识图命中后的鼠标点击阶段失败")?;
+                            // Real input changes focus asynchronously. Resolve it when the
+                            // next keyboard step starts, instead of caching the old focus.
+                            clicked_recipient =
+                                (click.method != ClickMethod::Auto).then_some(recipient);
                         }
-                        crate::image_match::record_miss(&frame, true);
-                        ensure!(*timeout_ms != 0, "识图未匹配，后续点击已停止");
-                        control.wait(search.pause(*poll_ms))?;
+                        last_match = matches!(step.action, Action::Find { .. })
+                            .then_some((index, dimensions));
+                        *status.write() = format!(
+                            "第 {} 步命中 {:.1}%，中心 {:?}",
+                            index + 1,
+                            hit.score * 100.0,
+                            hit.center()
+                        );
+                    } else {
+                        let proceed = step.action.continue_on_miss();
+                        let ambiguous = found.is_some();
+                        crate::logging::log_event("workflow_image", &format!(
+                            "event=not_matched frames={frames} ambiguous={ambiguous} best={:?} continue_on_miss={proceed} elapsed_ms={}",
+                            found.map(|(_, h)| (h.candidate, h.score)), step_started.elapsed().as_millis()
+                        ));
+                        if !proceed {
+                            image_miss = held_keys.keys.is_empty();
+                            ensure!(!ambiguous, "同一张图有多个相似位置，请缩小搜索区域");
+                            if *timeout_ms == 0 {
+                                bail!("识图未匹配，后续点击已停止");
+                            }
+                            bail!("识图等待结束，未命中");
+                        }
+                        last_match = None;
+                        clicked_recipient = None;
+                        let reason = if ambiguous {
+                            "匹配不唯一"
+                        } else {
+                            "未命中"
+                        };
+                        *status.write() = format!("第 {} 步{reason}，跳过点击并继续", index + 1);
                     }
                 }
                 Action::Click {
@@ -883,6 +926,7 @@ pub(super) fn execute_slice(
         stopped: control.stopped,
         stop_all: control.stop_all,
         pending: control.pending,
+        image_miss,
         result: result.map_err(|e| format!("{e:#}")),
     }
 }

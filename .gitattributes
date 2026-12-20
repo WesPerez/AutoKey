@@ -1,0 +1,3 @@
+vendor/ocr/*.onnx binary
+vendor/ocr/characters.txt -text
+vendor/ocr/TSCharacters.txt -text
