@@ -273,7 +273,7 @@ fn held_keys_through_handler_and_resident() {
             let mut remote = vec![];
             wait_until(|| {
                 remote.extend(drain());
-                remote.contains(&(S, 'R'))
+                remote.iter().filter(|&&e| e == (S, 'R')).count() >= 6
             });
             assert!(fire(S, false, true));
             wait_until(|| !resident::active(0));
@@ -286,9 +286,13 @@ fn held_keys_through_handler_and_resident() {
                     .collect::<Vec<_>>(),
                 batch
             );
-            assert!(remote
-                .windows(4)
-                .any(|w| w == [(65, 'R'), (68, 'R'), (49, 'R'), (S, 'R')]));
+            assert!(
+                remote
+                    .windows(4)
+                    .filter(|w| *w == [(65, 'R'), (68, 'R'), (49, 'R'), (S, 'R')])
+                    .count()
+                    >= 6
+            );
             tx.send(AppCommand::StopAutomatic).unwrap();
             wait_until(|| !running.load(Ordering::Acquire));
             config.write().rapid_interval_ms = 20;
@@ -369,17 +373,86 @@ fn held_keys_through_handler_and_resident() {
         }
         if combo {
             // An independent injected Down that reached Windows needs its own
-            // Up. A swallowed Up would leave the Windows key state stuck.
+            // Up, but the physical hold must keep repeating afterwards.
             wait_until(|| crate::rapid_fire::watch_ready(S, true));
             assert!(fire(S, true, false));
-            wait_until(|| resident::active(0));
+            wait_until(|| drain().contains(&(S, 'D')));
             assert!(!fire(S, true, true));
             assert!(key_is_down(S));
+            drain();
             assert!(!fire(S, false, true), "passed Down lost its matching Up");
             assert!(!key_is_down(S));
+            assert!(!fire(VK_LEFT_ALT, true, false));
+            assert!(!fire(VK_LEFT_ALT, false, false));
+            assert!(incoming.try_recv().is_err(), "overlay Up hid S from Alt");
+            let mut continued = vec![];
+            wait_until(|| {
+                continued.extend(drain());
+                assert!(
+                    resident::active(0),
+                    "independent Up cancelled the physical chord"
+                );
+                continued.contains(&(S, 'D')) && continued.last() == Some(&(S, 'R'))
+            });
+            assert!(continued.contains(&(S, 'D')), "resume a released trigger");
+            for prefix in [65, 68] {
+                assert!(!fire(prefix, true, false));
+                assert!(!fire(prefix, false, false));
+                let mut resumed = vec![];
+                wait_until(|| {
+                    resumed.extend(drain());
+                    resumed.contains(&(prefix, 'D')) && resumed.last() == Some(&(S, 'R'))
+                });
+                assert!(
+                    resumed.contains(&(prefix, 'D')),
+                    "prefix needs a fresh Down"
+                );
+                assert!(!resumed.iter().any(|e| e.1 == 'U'));
+            }
+            assert!(fire(S, false, false));
             wait_until(|| !resident::active(0));
             assert_eq!(drain().iter().filter(|e| **e == (S, 'U')).count(), 1);
+
+            // Reverse release order: a real Up ends the combo immediately.
+            // The later injected Up still goes to the system.
+            assert!(fire(S, true, false));
+            wait_until(|| drain().contains(&(S, 'D')));
+            assert!(!fire(S, true, true));
             assert!(!fire(S, false, false));
+            wait_until(|| !resident::active(0));
+            assert!(crate::rapid_fire::held_combo(S).is_none());
+            assert!(!fire(S, false, true));
+            assert!(!key_is_down(S));
+            drain();
+
+            // Holding a prefix independently must neither block the trigger
+            // nor post an Up for the key that the user is still holding.
+            config.write().keys[1].vk_code = 65;
+            config.write().keys[1].rapid_fire = true;
+            resident::settings_changed();
+            wait_until(|| {
+                crate::rapid_fire::watch_ready(S, true) && crate::rapid_fire::watch_ready(65, false)
+            });
+            assert!(!fire(65, true, false));
+            wait_until(|| resident::active(1));
+            drain();
+            assert!(fire(S, true, false));
+            let mut overlap = Vec::new();
+            wait_until(|| {
+                overlap.extend(drain());
+                overlap.contains(&(S, 'R'))
+            });
+            assert!(overlap.contains(&(68, 'D')) && overlap.contains(&(65, 'R')));
+            assert!(!overlap.contains(&(65, 'D')));
+            assert!(fire(S, false, false));
+            wait_until(|| !resident::active(0));
+            assert!(!drain().contains(&(65, 'U')));
+            assert!(!fire(65, false, false));
+            wait_until(|| !resident::active(1));
+            drain();
+            config.write().keys[1] = profile().keys[1].clone();
+            resident::settings_changed();
+            wait_until(|| crate::rapid_fire::watch_ready(S, true));
 
             // With no matching injected Down, the resident must release even
             // if no further input arrives and the row does not repeat.

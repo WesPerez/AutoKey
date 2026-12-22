@@ -154,6 +154,17 @@ impl OutputGate {
     }
 
     pub(crate) fn reserve_chord(&self, members: &[u16], manual: bool) -> bool {
+        self.reserve_members(members, manual, false)
+    }
+
+    // The resident owns both manual repeats and manual chords. A held
+    // prefix can share that physical Down. Its standalone repeat yields
+    // to chord_reserved until the chord ends. Never share pulses or arrows.
+    pub(crate) fn reserve_manual_hold(&self, members: &[u16]) -> bool {
+        self.reserve_members(members, true, true)
+    }
+
+    fn reserve_members(&self, members: &[u16], manual: bool, share_hold: bool) -> bool {
         let mut state = self.state.lock();
         if state.workflow
             || state.collecting
@@ -164,7 +175,7 @@ impl OutputGate {
         if members.iter().copied().any(|vk| {
             let i = usize::from(vk);
             state.automatic_holds[i] != 0
-                || state.manual_hold[i]
+                || (state.manual_hold[i] && (!share_hold || crate::direction::arrow(vk)))
                 || state.chord_reserved[i]
                 || (!manual && state.manual_combo_intent[i] != 0)
         }) {

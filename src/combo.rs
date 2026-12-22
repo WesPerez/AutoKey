@@ -70,7 +70,7 @@ impl Chord {
             .filter_map(|&(vk, optional)| (!optional).then_some(vk))
             .collect();
         let borrowed = if manual {
-            if !gate.reserve_chord(&reserved, true) {
+            if !gate.reserve_manual_hold(&reserved) {
                 return None;
             }
             Vec::new()

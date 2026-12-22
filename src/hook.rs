@@ -905,9 +905,16 @@ impl HookState {
                 self.finish_alt(decision, foreground);
             }
             if let Some((capture, remote)) = crate::rapid_fire::held_combo(key) {
-                // An unrelated injected Down can pass through during a captured
-                // hold. Windows must get its Up even if the combo also ends.
+                // A separate injected press passed through during this physical
+                // hold. Its Up belongs to Windows, not to the captured Down.
                 let passed = crate::release_recovery::passed_input_is_held(key);
+                if passed && injected && !remote && crate::rapid_fire::take_overlay(key, capture) {
+                    // release() removed this key above. Keep the physical
+                    // trigger visible to the solo-Alt check until its own Up.
+                    self.input.pressed.push(key);
+                    crate::alt_diagnostics::combo("event=overlay_released hold_continues=true");
+                    return false;
+                }
                 if !passed
                     && injected
                     && !remote
@@ -916,6 +923,11 @@ impl HookState {
                     return true;
                 }
                 crate::rapid_fire::capture_combo_up(key, capture);
+                crate::alt_diagnostics::combo(if injected {
+                    "event=released source=injected"
+                } else {
+                    "event=released source=keyboard"
+                });
                 crate::rapid_fire::observe_combo_release(key);
                 return !passed || swallowed;
             }
@@ -954,6 +966,7 @@ impl HookState {
             }
             if crate::rapid_fire::held_combo(key) == Some((capture, remote)) {
                 if injected && !remote && !resumed {
+                    crate::rapid_fire::mark_overlay(key, capture);
                     return false;
                 }
                 crate::rapid_fire::stamp_combo_down(key, event.time);

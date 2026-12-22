@@ -219,6 +219,10 @@ struct ManualChord {
     pressed: bool,
     receiver: Option<input::ChordReceiver>,
     chord: Option<crate::combo::Chord>,
+    // External releases can interrupt one member without ending the trigger.
+    stamps: Vec<u64>,
+    repeats: u64,
+    repairs: u64,
     handoff_until: Option<Instant>,
     release_due: Option<Instant>,
     due: Option<Instant>,
@@ -227,6 +231,12 @@ struct ManualChord {
 }
 
 impl ManualChord {
+    fn externally_held(vk: u16) -> bool {
+        !crate::direction::arrow(vk)
+            && crate::release_recovery::passed_input_is_held(vk)
+            && crate::hook::key_is_down(vk)
+    }
+
     fn hold_intent(&self, active: bool) {
         self.gate.manual_hold_intent(
             self.rule.members().filter(|&vk| self.rule.minimum(vk) == 0),
@@ -247,13 +257,30 @@ impl ManualChord {
 
     fn finish(&mut self) {
         if let (Some(mut chord), Some(receiver)) = (self.chord.take(), self.receiver.take()) {
-            if let Err(error) = chord.release(|vk| receiver.up(vk)) {
+            if let Err(error) = chord.release(|vk| {
+                if Self::externally_held(vk) && receiver.current() {
+                    return Ok(());
+                }
+                receiver.up(vk)
+            }) {
                 crate::logging::log_error("combo_release", &error);
             }
         }
         if self.pressed {
+            crate::logging::navigation(
+                "combo_hold",
+                &format!(
+                    "event=finished slot={} repeat_batches={} restored_members={}",
+                    self.rule.row + 1,
+                    self.repeats,
+                    self.repairs
+                ),
+            );
             self.hold_intent(false);
         }
+        self.stamps.clear();
+        self.repeats = 0;
+        self.repairs = 0;
         self.pressed = false;
         self.handoff_until = None;
         self.due = None;
@@ -275,6 +302,7 @@ impl ManualChord {
         }
         // Never resume an old hold in a different control or window.
         if self.receiver.as_ref().is_some_and(|r| !r.current()) {
+            crate::alt_diagnostics::combo("event=hold_cancelled reason=focus_changed");
             self.finish();
             self.watch.cancel_capture();
         }
@@ -371,23 +399,62 @@ impl ManualChord {
             Ok(sent)
         };
         if chord.complete() {
-            for vk in self.rule.members() {
+            let mut complete = true;
+            for (index, vk) in self.rule.members().enumerate() {
                 if !current() || self.watch.has_edges() {
+                    complete = false;
                     break;
                 }
                 if self.rule.minimum(vk) > 0 {
                     chord.pulse(vk, &mut down)?;
                 } else {
-                    binding.with_current_target(&self.snapshot, |_| receiver.repeat(vk))?;
+                    let stamp = crate::release_recovery::passed_input_stamp(vk);
+                    // A repeat has bit 30 set. After a real Up the recipient
+                    // needs a new initial Down, but only for that member.
+                    if stamp != self.stamps[index] && stamp & 1 == 0 && !crate::direction::arrow(vk)
+                    {
+                        if down(vk)? {
+                            self.stamps[index] = stamp;
+                            self.repairs += 1;
+                        }
+                    } else {
+                        complete &=
+                            binding.with_current_target(&self.snapshot, |_| receiver.repeat(vk))?;
+                    }
                 }
             }
+            self.repeats += u64::from(complete);
         } else {
             // A short tap still gets one complete initial down/up sequence.
+            if self.stamps.is_empty() {
+                self.stamps.extend(
+                    self.rule
+                        .members()
+                        .map(crate::release_recovery::passed_input_stamp),
+                );
+            }
             while !chord.complete() && current() {
-                chord.advance_if(&mut down)?;
+                chord.advance_if(|vk| {
+                    if self.rule.minimum(vk) == 0 && Self::externally_held(vk) {
+                        let sent =
+                            binding.with_current_target(&self.snapshot, |_| receiver.repeat(vk))?;
+                        anyhow::ensure!(sent, "组合接收窗口已切换");
+                        return Ok(true);
+                    }
+                    down(vk)
+                })?;
             }
             if chord.complete() {
-                crate::alt_diagnostics::combo("event=manual_batch_processed");
+                crate::logging::navigation(
+                    "combo_hold",
+                    &format!(
+                        "event=started slot={} members={} repeat={} interval_ms={}",
+                        self.rule.row + 1,
+                        self.stamps.len(),
+                        self.rule.repeat,
+                        interval.as_millis()
+                    ),
+                );
             }
         }
         self.due = if chord.complete() {
@@ -543,6 +610,9 @@ fn run(
                             pressed: false,
                             receiver: None,
                             chord: None,
+                            stamps: Vec::new(),
+                            repeats: 0,
+                            repairs: 0,
                             handoff_until: None,
                             release_due: None,
                             due: None,
@@ -857,6 +927,9 @@ mod tests {
             pressed: false,
             receiver: None,
             chord: None,
+            stamps: Vec::new(),
+            repeats: 0,
+            repairs: 0,
             handoff_until: None,
             release_due: None,
             due: None,

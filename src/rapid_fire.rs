@@ -24,6 +24,8 @@ const COMBO_PENDING_UP: u64 = 1 << 12;
 // The source belongs to the captured press, not the configuration. A remote
 // repeat stays swallowed and its matching Up ends the gesture immediately.
 const COMBO_INJECTED: u64 = 1 << 13;
+// An independent injected press was passed to Windows over a physical hold.
+const COMBO_OVERLAY: u64 = 1 << 14;
 // A source switch can report a synthetic break/make pair inside a physical
 // hold. Pause repeats during that gap only.
 pub(crate) const SOURCE_GAP_MS: u32 = 32;
@@ -175,7 +177,8 @@ impl ComboMailbox {
                 {
                     return None;
                 }
-                let mut next = (state + 1) & !(COMBO_HELD | COMBO_PENDING_UP | COMBO_INJECTED);
+                let mut next =
+                    (state + 1) & !(COMBO_HELD | COMBO_PENDING_UP | COMBO_INJECTED | COMBO_OVERLAY);
                 if state & COMBO_COUNT == 0 {
                     next &= !COMBO_HEAD_DOWN;
                 }
@@ -215,11 +218,14 @@ impl ComboMailbox {
         }
         // A second break can replace the first while we're polling. Recheck
         // the deadline on every CAS retry, including across a clock wrap.
-        self.finish_up(epoch, |state| {
+        let expired = self.finish_up(epoch, |state| {
             pending(state)
                 && now.wrapping_sub(self.pending_since.load(Ordering::Acquire)) as i32
                     >= SOURCE_GAP_MS as i32
         });
+        if expired {
+            crate::alt_diagnostics::combo("event=released source=unpaired_up");
+        }
         pending(self.state.load(Ordering::Acquire))
     }
 
@@ -391,6 +397,25 @@ pub fn held_combo(vk: u16) -> Option<(u64, bool)> {
     COMBOS.get(usize::from(vk))?.held()
 }
 
+pub fn mark_overlay(vk: u16, epoch: u64) {
+    let _ = COMBOS[usize::from(vk)]
+        .state
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s & (COMBO_EPOCH_MASK | COMBO_HELD | COMBO_INJECTED) == epoch | COMBO_HELD)
+                .then_some(s | COMBO_OVERLAY)
+        });
+}
+
+pub fn take_overlay(vk: u16, epoch: u64) -> bool {
+    COMBOS[usize::from(vk)]
+        .state
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s & (COMBO_EPOCH_MASK | COMBO_OVERLAY) == epoch | COMBO_OVERLAY)
+                .then_some(s & !COMBO_OVERLAY)
+        })
+        .is_ok()
+}
+
 // A captured Down is invisible to GetAsyncKeyState. Even if the profile now
 // selects single-key repeat, its next typematic Down is still part of the
 // cancelled combo until the hook or Raw Input observes the release.
@@ -450,7 +475,10 @@ pub fn raw_combo_up(vk: u16, time: u32) {
     let epoch = state & COMBO_EPOCH_MASK;
     let elapsed = time.wrapping_sub(mailbox.last_down_time.load(Ordering::Acquire)) as i32;
     if elapsed > 0 {
-        capture_combo_up(vk, epoch);
+        if mailbox.capture_up(epoch) {
+            crate::alt_diagnostics::combo("event=released source=raw_input");
+            crate::resident::wake();
+        }
         observe_combo_release(vk);
     }
 }
