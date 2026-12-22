@@ -181,6 +181,9 @@ fn navigation_first_hold_waits_for_transition_and_keeps_the_configured_duration(
     let before = Instant::now();
     let (command, reply) =
         crate::navigation::Continuation::enqueue_test(task.clone(), &binding, &gate);
+    // The original row stays visible across the deadline and then
+    // disappears. Only one press is allowed after the final review.
+    gate.continuation.lock().as_mut().unwrap().prompt_checks = [true, true, false].into();
     let (_tx, rx) = mpsc::channel();
     assert!(!run_with_executor(
         command,
@@ -192,7 +195,8 @@ fn navigation_first_hold_waits_for_transition_and_keeps_the_configured_duration(
         &gate,
         &Default::default(),
         |flow, round, commands, binding, snapshot, output, status, current| {
-            assert!(before.elapsed() >= Duration::from_millis(500));
+            assert!(before.elapsed() >= Duration::from_millis(600));
+            assert!(round.follow.as_ref().unwrap().prompt_checks.is_empty());
             let start = Instant::now();
             let result = execute_slice(
                 flow,
@@ -216,6 +220,12 @@ fn navigation_first_hold_waits_for_transition_and_keeps_the_configured_duration(
 
 #[test]
 fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
+    for mode in [KeyMode::Tap, KeyMode::Hold] {
+        verify_follow_keyboard_order(mode);
+    }
+}
+
+fn verify_follow_keyboard_order(mode: KeyMode) {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let _guard = TEST_LOCK.lock();
     let _dpi = platform::Dpi::enter();
@@ -223,10 +233,10 @@ fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
     let binding = Arc::new(WindowBinding::for_hidden_window(root.0, root.0));
     let gate = Arc::new(OutputGate::default());
     let size = platform::client_size(binding.snapshot().unwrap().target()).unwrap();
-    let hold = |vk| {
+    let key = |vk| {
         Step::new(Action::KeySequence {
             keys: vec![vk],
-            mode: KeyMode::Hold,
+            mode,
             interval_ms: 10,
             hold_ms: 500,
         })
@@ -250,9 +260,9 @@ fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
         repeat_count: 2,
         interval_ms: 100,
         steps: vec![
-            hold(0x74),
-            click(vec![first.clone()], 800),
-            hold(0x56),
+            key(0x74),
+            click(vec![first.clone(), other.clone()], 800),
+            key(0x56),
             click(vec![first, other], 600),
         ],
         ..Default::default()
@@ -266,17 +276,30 @@ fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
     let messages = || {
         let mut msg = MSG::default();
         let mut events = Vec::new();
+        let mut down = None;
         while unsafe {
             PeekMessageW(&mut msg, root.0, WM_KEYFIRST, WM_MOUSELAST, PM_REMOVE).as_bool()
         } {
             match msg.message {
-                WM_KEYDOWN | WM_KEYUP => events.push((msg.message, msg.wParam.0)),
+                WM_KEYDOWN => {
+                    assert!(down.replace(msg.time).is_none());
+                    events.push((msg.message, msg.wParam.0));
+                }
+                WM_KEYUP => {
+                    // MSG.time has the resolution of the Windows tick.
+                    let elapsed = msg.time.wrapping_sub(down.take().unwrap());
+                    let minimum = if mode == KeyMode::Hold { 500 } else { 30 };
+                    assert!(elapsed + 16 >= minimum, "short press: {elapsed} ms");
+                    println!("{mode:?} vk={} received_ms={elapsed}", msg.wParam.0);
+                    events.push((msg.message, msg.wParam.0));
+                }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
                     events.push((msg.message, msg.lParam.0 as usize))
                 }
                 _ => {}
             }
         }
+        assert!(down.is_none());
         events
     };
     let mouse =
@@ -318,7 +341,8 @@ fn navigation_f5_click_v_and_second_choice_reach_the_bound_receiver_in_order() {
                         match view.step {
                             2 => {
                                 if captures == 1 {
-                                    assert!(started.elapsed() >= Duration::from_millis(1000));
+                                    let minimum = if mode == KeyMode::Hold { 1000 } else { 500 };
+                                    assert!(started.elapsed() >= Duration::from_millis(minimum));
                                     assert_eq!(messages(), [(WM_KEYDOWN, 0x74), (WM_KEYUP, 0x74)]);
                                 } else {
                                     assert!(messages().is_empty(), "F5 was replayed");
@@ -1230,7 +1254,9 @@ fn presence_allows_duplicate_locations_and_respects_region() {
     let wait = wait_step(250);
     let spec = wait.action.recognition().unwrap();
     let matcher = spec.prepare(&mut 0, || Ok(())).unwrap();
-    let hit = locate(&frame, &matcher, None, || Ok(())).unwrap().unwrap();
+    let hit = locate(Arc::new(frame.clone()), &matcher, None, || Ok(()))
+        .unwrap()
+        .unwrap();
     assert!(!hit.ambiguous);
     let region = Some(Region {
         x: 0,
@@ -1238,7 +1264,7 @@ fn presence_allows_duplicate_locations_and_respects_region() {
         width: 60,
         height: 20,
     });
-    assert!(locate(&frame, &matcher, region, || Ok(()))
+    assert!(locate(Arc::new(frame.clone()), &matcher, region, || Ok(()))
         .unwrap()
         .is_none());
     let unique = vision::Template::new(&target())
@@ -1368,4 +1394,24 @@ fn startup_rechecks_first_wait_and_only_runs_saved_enabled_tasks() {
     assert_eq!(captures, 2);
     assert_keys(&root, b"A");
     assert_eq!(RUNTIME.write().remove(&id).unwrap().source, Source::Binding);
+}
+
+#[test]
+fn handoff_does_not_stack_delays_or_wait_on_missing_evidence() {
+    let submitted = Instant::now();
+    let at = |ms| submitted + Duration::from_millis(ms);
+    for delay in [500, 800, 1499] {
+        let handoff = Handoff::new(submitted, at(delay)).unwrap();
+        let check = handoff.ready - Handoff::POLL;
+        assert_eq!(handoff.next(check, None), None);
+        assert_eq!(handoff.next(check, Some(false)), None);
+        assert_eq!(handoff.next(check, Some(true)), Some(at(delay)));
+        assert_eq!(
+            handoff.next(at(delay), Some(true)),
+            Some(at((delay + 100).min(1500)))
+        );
+        assert_eq!(handoff.next(at(1500), Some(true)), None);
+    }
+    assert!(Handoff::new(submitted, at(1500)).is_none());
+    assert!(Handoff::new(submitted, at(2000)).is_none());
 }

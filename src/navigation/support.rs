@@ -1,4 +1,4 @@
-//! Evidence and limits for recovery when no floor supports the marker.
+//! Evidence and limits for recovery when support is absent or disputed.
 //! A possible contact is never a standing position or an arrival.
 use super::*;
 use plan::{Rope, Shelf};
@@ -9,12 +9,22 @@ pub(super) const LANDING_SETTLE: Duration = Duration::from_millis(160);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Contact {
     Rope(Rope),
-    Ledge { shelf: Shelf, key: u16 },
+    Suspended {
+        upper: Shelf,
+        lower: Shelf,
+        split: bool,
+    },
+    Ledge {
+        shelf: Shelf,
+        key: u16,
+    },
 }
 impl Contact {
     pub(super) fn reason(self) -> &'static str {
         match self {
             Self::Rope(_) => "hanging_rope",
+            Self::Suspended { split: true, .. } => "split_floor",
+            Self::Suspended { .. } => "suspended_column",
             Self::Ledge { .. } => "ledge_inward",
         }
     }
@@ -30,7 +40,33 @@ impl Contact {
             .iter()
             .filter(|s| s.y.abs_diff(p.1) <= 2 && s.margin(p.0) >= -radius);
         let Some(&shelf) = edges.next() else {
-            return t.hanging_rope(p).map(Self::Rope);
+            if let Some(r) = t.hanging_rope(p) {
+                return Some(Self::Rope(r));
+            }
+            // A covered strand cannot be added to the route graph. Only
+            // consider vertical holds between two clear, adjacent floors,
+            // never in a disputed rope column or near a ledge.
+            if t.ropes.iter().any(|r| r.x.abs_diff(p.0) <= 4) {
+                return None;
+            }
+            // A split under the marker is a possible intermediate stop,
+            // never a confirmed platform. Verify both neighbouring floors
+            // using the same obstruction policy as the planner.
+            let split = scene.split_floor(p);
+            let column = t
+                .shelves
+                .iter()
+                .copied()
+                .filter(|s| s.y.abs_diff(p.1) > 2 && scene.blocks_column(*s, p.0));
+            let upper = column.clone().filter(|s| s.y < p.1).max_by_key(|s| s.y)?;
+            let lower = column.filter(|s| s.y > p.1).min_by_key(|s| s.y)?;
+            return (upper.safe(p.0) && lower.safe(p.0) && lower.y - upper.y > 9).then_some(
+                Self::Suspended {
+                    upper,
+                    lower,
+                    split,
+                },
+            );
         };
         // A short inward tap is justified only for a single, wide ledge.
         // Do not guess between two ledges, a strand and a ledge, or a
@@ -55,7 +91,7 @@ impl Contact {
     pub(super) fn rope(self) -> Option<Rope> {
         match self {
             Self::Rope(r) => Some(r),
-            Self::Ledge { .. } => None,
+            Self::Ledge { .. } | Self::Suspended { .. } => None,
         }
     }
     fn same(self, other: Self) -> bool {
@@ -68,9 +104,80 @@ impl Contact {
     }
 }
 
+// A drop followed by three stationary horizontal pulses contradicts the
+// apparent support. Probe only the two ends of that verified column. Never
+// register an inferred rope as an edge for normal route planning.
+#[derive(Clone, Copy)]
+pub(super) struct BlockedDrop {
+    at: Point,
+    upper: Shelf,
+    lower: Shelf,
+}
+impl BlockedDrop {
+    pub(super) fn after_block(scene: &Scene, failures: &[Move]) -> Option<Self> {
+        // Failed attempts to walk off a lip can intervene before the
+        // horizontal controller reports no displacement. A different
+        // vertical transition invalidates the original drop evidence.
+        let failed = failures
+            .iter()
+            .rev()
+            .find(|m| !matches!(m.action, Action::Edge(_)))?;
+        Self::detect(scene, *failed)
+    }
+    fn detect(scene: &Scene, failed: Move) -> Option<Self> {
+        let (at, goal) = scene.pair()?;
+        let t = &scene.terrain;
+        if failed.action != Action::JumpDown
+            || scene.tracked
+            || !t.dark
+            || !t.anchored
+            || t.on(goal).is_none()
+            || failed.to.0.abs_diff(at.0) > 2
+        {
+            return None;
+        }
+        let row = t.footing(at)?;
+        let upper = t.shelves[row];
+        let (below, lower) = t.below(row, at.0)?;
+        (upper.safe(at.0)
+            && lower.safe(at.0)
+            && t.on(failed.to) == Some(below)
+            && t.descent(at, failed.to).is_none())
+        .then_some(Self { at, upper, lower })
+    }
+
+    pub(super) fn contact(pending: &mut Option<Self>, scene: &Scene) -> Result<Option<Contact>> {
+        let Some(review) = *pending else {
+            return Ok(None);
+        };
+        let (at, _) = scene.pair().context(SceneLost("脱困前标记丢失"))?;
+        if at.0.abs_diff(review.at.0) > 1 || at.1.abs_diff(review.at.1) > 1 {
+            *pending = None;
+            return Ok(None);
+        }
+        let target = (review.at.0, review.lower.y);
+        let fresh = Self::detect(
+            scene,
+            Move {
+                action: Action::JumpDown,
+                to: target,
+            },
+        );
+        ensure!(
+            fresh.is_some_and(|v| v.upper == review.upper && v.lower == review.lower),
+            SceneLost("脱困前未能复核上下平台")
+        );
+        Ok(Some(Contact::Suspended {
+            upper: review.upper,
+            lower: review.lower,
+            split: false,
+        }))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Recovery {
-    rope_exits: Vec<Move>,
+    exits: Vec<Move>,
     ledge: bool,
 }
 impl Recovery {
@@ -82,6 +189,42 @@ impl Recovery {
         failures: &[Move],
     ) -> Result<Move> {
         match contact {
+            Contact::Suspended {
+                upper,
+                lower,
+                split,
+            } => {
+                let (at, goal) = scene.pair().context(SceneLost("脱困前标记丢失"))?;
+                // Only after both jump-free holds fail at a stable split.
+                // A previous drop from the upper row may have stopped here.
+                let drop = (split
+                    && options.jump.is_some()
+                    && lower.y - at.1 > 9
+                    && scene
+                        .terrain
+                        .on(goal)
+                        .is_some_and(|i| scene.terrain.shelves[i].y >= lower.y))
+                .then_some(Move {
+                    action: Action::JumpDown,
+                    to: (at.0, lower.y),
+                });
+                let step = [
+                    Move {
+                        action: Action::Descend,
+                        to: (at.0, lower.y),
+                    },
+                    Move {
+                        action: Action::Ascend,
+                        to: (at.0, upper.y),
+                    },
+                ]
+                .into_iter()
+                .chain(drop)
+                .find(|m| m.attempts(&self.exits) == 0 && m.attempts(failures) < Move::ROPE_LIMIT)
+                .context(RouteExhausted("上下脱困均无位移，已松键"))?;
+                self.exits.push(step);
+                Ok(step)
+            }
             Contact::Rope(r) => {
                 let step = scene
                     .rope_exit(
@@ -89,10 +232,10 @@ impl Recovery {
                         failures,
                         options.jump.is_some(),
                         options.rope,
-                        &self.rope_exits,
+                        &self.exits,
                     )
                     .context(RouteExhausted("挂绳后没有可用的脱困方向，已松键"))?;
-                self.rope_exits.push(step);
+                self.exits.push(step);
                 Ok(step)
             }
             Contact::Ledge { shelf, key } => {
@@ -302,7 +445,10 @@ impl Landing {
             Action::Descend => step.to.1 - self.height,
             _ => 0,
         };
+        // A hidden strand has no geometry to narrow footing(). Do not
+        // release inside the 4–5px search band short of the actual endpoint.
         self.ready(now)
-            && (!(2..=3).contains(&short) || now.duration_since(self.since) >= CONTACT_SETTLE)
+            && short <= plan::Terrain::LANDING_TOLERANCE as i32
+            && (short < 2 || now.duration_since(self.since) >= CONTACT_SETTLE)
     }
 }

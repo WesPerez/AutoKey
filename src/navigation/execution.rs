@@ -140,10 +140,10 @@ impl Worker {
             let support = scene.terrain.footing(now);
             let fresh_support = s.terrain.footing(now);
             // On dark maps the support band extends beyond the landing
-            // band. A lift can pause at its apex inside that extra space.
+            // band. A lift or a drop can pause inside that extra space.
             // Start a fresh stability interval only after falling back in.
-            let at_height = now.1.abs_diff(m.to.1) <= 3;
-            let above_landing = matches!(m.action, Action::Lift(_))
+            let at_height = now.1.abs_diff(m.to.1) <= plan::Terrain::LANDING_TOLERANCE;
+            let above_landing = matches!(m.action, Action::Lift(_) | Action::JumpDown)
                 && support == destination
                 && now.1 < m.to.1
                 && !at_height;

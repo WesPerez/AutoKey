@@ -59,6 +59,9 @@ pub(crate) struct Continuation {
     pub run: u64,
     pub task: Task,
     pub submitted: Instant,
+    prompt: Option<arrows::Sequence>,
+    #[cfg(test)]
+    pub(crate) prompt_checks: std::collections::VecDeque<bool>,
     epoch: u64,
     escape: u64,
     generation: u64,
@@ -68,7 +71,48 @@ pub(crate) struct Continuation {
     reply: Option<Sender<Reply>>,
 }
 
+// Only an unambiguous match to the answered row can delay a follow-up.
+// A resized window, masked pixels or capture failure are inconclusive.
+fn same_prompt(
+    expected: arrows::Sequence,
+    size: (u32, u32),
+    capture: impl FnOnce(Rect) -> Result<image::RgbaImage>,
+) -> Result<bool> {
+    for arrow in expected.0 {
+        let [x, y, w, h] = arrow.bounds;
+        ensure!(x + w <= size.0 && y + h <= size.1, "方向提示区域已超出窗口");
+    }
+    let roi @ [x, y, ..] = expected.region(size);
+    let frame = capture(roi)?;
+    let found = arrows::Detector::default().read(&frame);
+    Ok(found.sequence.is_some_and(|mut seq| {
+        seq.offset(x, y);
+        expected.agrees(seq)
+    }))
+}
+
 impl Continuation {
+    pub fn original_prompt_visible(&mut self, snap: &BindingSnapshot) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(visible) = self.prompt_checks.pop_front() {
+            return Some(visible);
+        }
+        let expected = self.prompt?;
+        let target = snap.target();
+        let size = crate::workflow::platform::client_size(target).ok()?;
+        same_prompt(expected, size, |roi| {
+            #[cfg(not(test))]
+            {
+                platform::navigation_frame(target, Some(roi))
+            }
+            #[cfg(test)]
+            {
+                bail!("测试窗口不读取桌面 {roi:?}")
+            }
+        })
+        .ok()
+    }
+
     pub fn check(
         &self,
         output: &OutputGate,
@@ -161,6 +205,8 @@ impl Continuation {
         *output.continuation.lock() = Some(Self {
             run,
             submitted: Instant::now(),
+            prompt: None,
+            prompt_checks: Default::default(),
             task,
             epoch: output.navigation_epoch(),
             escape: crate::hook::escape_epoch(),
@@ -183,7 +229,7 @@ impl Drop for Continuation {
     }
 }
 impl Worker {
-    pub(super) fn follow(&self, task: Task) -> Result<FollowOutcome> {
+    pub(super) fn follow(&self, task: Task, answer: arrows::Sequence) -> Result<FollowOutcome> {
         use FollowOutcome::{Complete, Incomplete};
         self.check(true)?;
         let id = task.id;
@@ -213,6 +259,9 @@ impl Worker {
             *pending = Some(Continuation {
                 run,
                 submitted: Instant::now(),
+                prompt: Some(answer),
+                #[cfg(test)]
+                prompt_checks: Default::default(),
                 task,
                 epoch: self.epoch,
                 escape: self.escape.context("尚未进入寻路流程")?,
@@ -280,5 +329,37 @@ impl Worker {
             Continuation::take(&self.gate, id, run);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrows::{tests::prompt, Detector};
+    use image::{imageops, Rgba, RgbaImage};
+
+    #[test]
+    fn handoff_checks_only_the_same_visible_answer_in_its_original_region() {
+        let mut page = RgbaImage::from_pixel(800, 400, Rgba([23, 44, 74, 255]));
+        let row = prompt(&[39, 37, 37, 40]);
+        imageops::replace(&mut page, &row, 160, 100);
+        let expected = Detector::default().read(&page).sequence.unwrap();
+        let visible = |page: &RgbaImage| {
+            same_prompt(expected, page.dimensions(), |[x, y, w, h]| {
+                assert!(x > 0 && y > 0 && w < page.width() && h < page.height());
+                Ok(imageops::crop_imm(page, x, y, w, h).to_image())
+            })
+            .unwrap()
+        };
+        assert!(visible(&page));
+        let [x, y, ..] = expected.0[0].bounds;
+        page[(x, y)].0[3] = 0;
+        assert!(!visible(&page));
+        imageops::replace(&mut page, &prompt(&[37, 39, 37, 40]), 160, 100);
+        assert!(!visible(&page));
+        page.fill(255);
+        assert!(!visible(&page));
+        assert!(same_prompt(expected, (20, 10), |_| panic!("outside client")).is_err());
+        assert!(same_prompt(expected, page.dimensions(), |_| bail!("busy")).is_err());
     }
 }

@@ -33,7 +33,7 @@ pub struct Terrain {
     pub ropes: Vec<Rope>,
     pub dark: bool,
     pub anchored: bool,
-    // Same-platform occlusion only. Never a standing or arrival tolerance.
+    // Scaled footprint for occlusion and split-floor clearance. Never support.
     pub marker_overlap: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +81,19 @@ impl Move {
     }
 }
 impl Terrain {
+    pub(super) const LANDING_TOLERANCE: u32 = 3;
+
+    // The search band permits a moving marker to be assigned to a shelf
+    // before it has landed. It must not, by itself, authorize collection.
+    pub(super) fn at_target(&self, player: Point, goal: Point) -> bool {
+        self.footing(player).is_some_and(|row| {
+            self.on(goal) == Some(row)
+                && player.0.abs_diff(goal.0) <= 3
+                && (!self.anchored
+                    || !self.dark
+                    || player.1.abs_diff(self.shelves[row].y) <= Self::LANDING_TOLERANCE)
+        })
+    }
     fn walk_cost(&self, a: i32, b: i32) -> i32 {
         (a - b).abs() * if self.dark { 22 } else { 8 }
     }
@@ -253,7 +266,7 @@ impl Terrain {
         }
         map
     }
-    fn below(&self, i: usize, x: i32) -> Option<(usize, Shelf)> {
+    pub(super) fn below(&self, i: usize, x: i32) -> Option<(usize, Shelf)> {
         self.shelves
             .iter()
             .copied()
@@ -277,7 +290,7 @@ impl Terrain {
         let row = self.on(at)?;
         if self.dark
             && self.anchored
-            && self.shelves[row].y.abs_diff(at.1) > 3
+            && self.shelves[row].y.abs_diff(at.1) > Self::LANDING_TOLERANCE
             && self
                 .ropes
                 .iter()
@@ -341,15 +354,42 @@ impl Scene {
         }
     }
 
+    // On a registered compact map the marker can cover both ends of a
+    // broken line. Do not infer a clear shaft or join the two walkable rows.
+    fn split_at(&self, shelf: Shelf, x: i32) -> bool {
+        let width = 2 * self.terrain.marker_overlap;
+        if width == 0 || !(-width..0).contains(&shelf.margin(x)) {
+            return false;
+        }
+        self.terrain.shelves.iter().any(|other| {
+            shelf.y == other.y
+                && if x > shelf.r {
+                    x < other.l && other.l - shelf.r <= width
+                } else {
+                    x > other.r && shelf.l - other.r <= width
+                }
+        })
+    }
+
+    pub(super) fn split_floor(&self, (x, y): Point) -> bool {
+        self.terrain
+            .shelves
+            .iter()
+            .any(|s| s.y.abs_diff(y) <= 2 && self.split_at(*s, x))
+    }
+
+    pub(super) fn blocks_column(&self, shelf: Shelf, x: i32) -> bool {
+        shelf.margin(x) >= -self.clearance() || self.split_at(shelf, x)
+    }
+
     fn floor_below(&self, (x, y): Point) -> Option<(usize, Shelf)> {
-        let radius = self.clearance();
         let (i, floor) = self
             .terrain
             .shelves
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, s)| s.y > y && s.margin(x) >= -radius)
+            .filter(|(_, s)| s.y > y && self.blocks_column(*s, x))
             .min_by_key(|(_, s)| s.y)?;
         (floor.margin(x) >= 0).then_some((i, floor))
     }
@@ -357,6 +397,7 @@ impl Scene {
     pub fn pair(&self) -> Option<(Point, Point)> {
         (!self.ambiguous).then_some((self.player?, self.goal?))
     }
+
     /// Preview can predict a fall. Execution only uses plan() after observing support.
     #[cfg(test)]
     pub fn preview_path(&self, failures: &[Move]) -> Option<(Option<Point>, Vec<Move>)> {
@@ -381,6 +422,7 @@ impl Scene {
             projected.plan_with_jump(failures, can_jump, rope)?,
         ))
     }
+    #[cfg(test)]
     pub fn plan(&self, failures: &[Move]) -> Option<Vec<Move>> {
         self.plan_with_jump(failures, true, None)
     }
@@ -594,8 +636,7 @@ impl Scene {
             for r in t.ropes.iter().filter(|r| r.score >= 36) {
                 columns.extend([r.x - 5, r.x + 5]);
             }
-            let clearance = self.clearance();
-            let outside = (clearance + 1).max(4);
+            let outside = (self.clearance() + 1).max(4);
             for s in &t.shelves {
                 columns.extend([
                     s.l - outside,
@@ -613,7 +654,7 @@ impl Scene {
                 let mut highest = None;
                 let mut previous: Option<(usize, Shelf)> = None;
                 for &(row, s) in &rows {
-                    if s.margin(x) < -clearance {
+                    if !self.blocks_column(s, x) {
                         continue;
                     }
                     // A higher lip can catch a lift even if the centre is

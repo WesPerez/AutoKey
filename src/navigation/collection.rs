@@ -130,15 +130,12 @@ fn retry_position_matches(arrival: &Scene, current: &Scene, origin: Point, targe
     let Some(player) = current.player else {
         return false;
     };
-    let support = current.terrain.footing(player);
     !current.ambiguous
         && current.frame == arrival.frame
         && current.terrain.consistent_with(&arrival.terrain)
-        && support.is_some()
-        && support == current.terrain.on(target)
+        && current.terrain.at_target(player, target)
         && player.0.abs_diff(origin.0) <= 2
         && player.1.abs_diff(origin.1) <= 2
-        && player.0.abs_diff(target.0) <= 3
         && current
             .goal
             .map_or(arrival.tracked && current.terrain.anchored, |goal| {
@@ -310,7 +307,7 @@ impl Worker {
         key: u16,
         arrival: &Scene,
         round: &mut RoundInput,
-    ) -> Result<()> {
+    ) -> Result<Sequence> {
         let mut detector = Detector::default();
         // The hook excludes our own tagged input. A manual collection or
         // arrow press invalidates pending retries and remaining answer keys.
@@ -396,7 +393,7 @@ impl Worker {
         }
         self.check(true)?;
         self.event("nav_sequence", "sent=4");
-        Ok(())
+        Ok(sequence)
     }
     fn tap_once(&self, key: u16, index: usize, phase: &mut Stage) -> Result<()> {
         let mut held = Held::new();

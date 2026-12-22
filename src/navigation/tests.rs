@@ -441,7 +441,11 @@ fn observe(key: u16, up: bool, _: bool) -> Result<()> {
                     }
                 }
                 keys::UP => {
-                    assert!(s.held.contains(&jump));
+                    if s.handoff.is_some() {
+                        assert!(s.held.is_empty(), "rope recovery must not jump");
+                    } else {
+                        assert!(s.held.contains(&jump));
+                    }
                     s.climbing = Some(Instant::now());
                 }
                 keys::LEFT => s.x -= 14,
@@ -489,7 +493,6 @@ pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
             assert!(s.frames < 160, "recovery did not finish");
             return Ok(cycle.frame(&s.events, s.cancel.as_ref().unwrap()));
         }
-        ensure!(s.frames <= 120, "fixture did not finish");
         if let Some(handoff) = &mut s.handoff {
             return Ok(handoff.frame(
                 s.frames,
@@ -498,6 +501,9 @@ pub(super) fn capture(region: Option<Rect>) -> Result<RgbaImage> {
                 s.cancel.as_ref().unwrap(),
             ));
         }
+        // A test budget is not a transient capture error. The real listener
+        // recovers from capture errors indefinitely. Handoff has its own cap.
+        assert!(s.frames <= 120, "fixture did not finish");
         if !s.events.is_empty() && s.missing_after_press > 0 {
             s.missing_after_press -= 1;
             s.missed_regions.push(region);

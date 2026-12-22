@@ -39,11 +39,110 @@ impl Replay {
     }
 
     pub fn finished(&self) -> bool {
-        self.run == 81 && self.inputs.ends_with(&[keys::LEFT, keys::LEFT]) && self.reads >= 4
+        (self.run == 81 && self.inputs.ends_with(&[keys::LEFT, keys::LEFT]) && self.reads >= 4)
+            || (self.run == 85 && self.landed.is_some() && self.reads >= 10)
+            || (self.run == 90 && self.inputs == [keys::DOWN, keys::UP] && self.reads >= 3)
     }
     pub fn frame(&mut self) -> Result<RgbaImage> {
         self.reads += 1;
         assert!(self.reads < 95, "replay {} stalled", self.run);
+        if (88..=90).contains(&self.run) {
+            // Start inside a split. A vertical hold alone has no effect.
+            let mut p = (103, 57);
+            for (i, &key) in self.inputs.iter().enumerate() {
+                match key {
+                    keys::JUMP | keys::UP => {}
+                    keys::DOWN if i > 0 && self.inputs[i - 1] == keys::JUMP && self.run == 88 => {
+                        p.1 = if p.1 == 57 { 68 } else { 81 };
+                    }
+                    keys::DOWN => {}
+                    keys::LEFT if p.1 == 81 => p.0 -= 4,
+                    _ => panic!("unexpected input at {p:?} {:?}", self.inputs),
+                }
+            }
+            return Ok(compact_floors::scene_image(p, (87, 80)));
+        }
+        if self.run == 87 {
+            let p = if self.inputs.last() == Some(&keys::LEFT) {
+                if self.reads == 1 {
+                    (165, 63)
+                } else {
+                    (161, 63)
+                }
+            } else if self.held == [keys::UP] || self.inputs.contains(&keys::UP) {
+                (170, 63)
+            } else {
+                (170, 72)
+            };
+            return Ok(compact_floors::scene_image(p, (160, 63)));
+        }
+        if self.run == 86 {
+            // Run 225. Drop from 58, pause at 64. The lower floor is at
+            // 68. No arrival or automatic resume before the actual landing.
+            let y = if self.inputs.is_empty() {
+                58
+            } else if self.reads < 12 {
+                64
+            } else {
+                self.landed.get_or_insert_with(Instant::now);
+                68
+            };
+            return Ok(compact_floors::scene_image((132, y), (134, 67)));
+        }
+        if matches!(self.run, 82..=85) {
+            if self.run == 85 && self.inputs.contains(&keys::UP) {
+                // No progress on either hold. After release the user walks to
+                // the lower platform, then releases Right. Do not take over
+                // early or require the original purple marker to disappear.
+                let walking = self.inputs.last() == Some(&keys::UP);
+                if walking {
+                    match self.reads {
+                        3 => crate::release_recovery::passed_input(keys::RIGHT, true),
+                        7 => {
+                            crate::release_recovery::passed_input(keys::RIGHT, false);
+                            self.released = Some(Instant::now());
+                        }
+                        _ => {}
+                    }
+                }
+                let p = if !walking && self.reads == 1 {
+                    (127, 68)
+                } else if !walking {
+                    self.landed.get_or_insert_with(Instant::now);
+                    (132, 68)
+                } else if self.reads < 3 {
+                    (132, 58)
+                } else {
+                    (121, 68)
+                };
+                return Ok(compact_floors::scene_image(p, (134, 67)));
+            }
+            // A failed drop leaves the marker inside the upper support band.
+            // Lateral taps do nothing. Only a sustained, jump-free hold works.
+            let down = self.held == [keys::DOWN] && self.inputs.contains(&keys::JUMP);
+            if self.run == 84 && down {
+                return Ok(RgbaImage::from_pixel(189, 95, BG));
+            }
+            let y = if self.landed.is_some() {
+                68
+            } else if down && self.run == 82 {
+                if self.reads < 3 {
+                    58 + 2 * self.reads as i32
+                } else if self.reads < 11 {
+                    // Four pixels short of the lower endpoint, already
+                    // inside the wider floor classification band.
+                    64
+                } else {
+                    self.landed = Some(Instant::now());
+                    68
+                }
+            } else if self.inputs.is_empty() || self.held == [keys::UP] {
+                57
+            } else {
+                58
+            };
+            return Ok(compact_floors::scene_image((132, y), (134, 67)));
+        }
         let recovering =
             self.inputs.as_slice() == [keys::JUMP, keys::DOWN] && self.held.contains(&keys::DOWN);
         if self.run == 58 && recovering {
@@ -345,6 +444,15 @@ impl Replay {
     }
 
     pub fn key(&mut self, key: u16, up: bool) -> Result<()> {
+        if self.run == 82 && !up && key == keys::DOWN && !self.inputs.is_empty() {
+            self.reads = 0;
+        }
+        if self.run == 85 && !up && self.inputs.contains(&keys::UP) {
+            assert_eq!(key, keys::RIGHT);
+            assert!(
+                self.reads >= 7 && self.released.unwrap().elapsed() >= Duration::from_millis(750)
+            );
+        }
         if up {
             if self.held == [keys::JUMP, keys::UP] {
                 assert_eq!(key, keys::JUMP);
@@ -412,6 +520,7 @@ enum Case {
     StationaryManual,
     StationaryBlocked,
     DropStall,
+    DropEdgeStall,
 }
 pub(super) struct Handoff {
     gate: Arc<OutputGate>,
@@ -436,31 +545,38 @@ impl Handoff {
         }
         self.active = active;
         self.active_frames = if active { self.active_frames + 1 } else { 0 };
-        let stationary = matches!(
-            self.case,
-            Case::Stationary | Case::StationaryManual | Case::StationaryBlocked | Case::DropStall
-        );
+        let drop_stall = matches!(self.case, Case::DropStall | Case::DropEdgeStall);
+        let stationary = drop_stall
+            || matches!(
+                self.case,
+                Case::Stationary | Case::StationaryManual | Case::StationaryBlocked
+            );
         if !active && self.attempts > 0 {
             self.idle += 1;
             if self.idle >= 16 || (!stationary && !events.is_empty()) {
                 cancel.store(true, Ordering::Release);
             }
         }
-        if n >= 115 {
+        if n >= if drop_stall { 175 } else { 115 } {
             cancel.store(true, Ordering::Release);
         }
-        if self.case == Case::DropStall {
-            // Logged 659: the first drop works, then a drop, an edge and
-            // three probes all leave the same dot on the narrow shelf.
+        if drop_stall {
+            // Runs 276 and 290. The first drop works. A failed drop,
+            // failed edge and three probes leave the player on the same rope.
+            let (x, goal) = if self.case == Case::DropStall {
+                (171, (91, 67))
+            } else {
+                (170, (77, 80))
+            };
             let p = match events.len() {
-                0 => (171, 34),
-                4 => (171, 63),
+                0 => (x, 34),
+                4 => (x, 63),
                 _ => (170, 64),
             };
-            if self.attempts == 2 && events.len() > 16 {
+            if self.attempts == 2 && events.len() > 20 {
                 cancel.store(true, Ordering::Release);
             }
-            return compact_floors::scene_image(p, (91, 67));
+            return compact_floors::scene_image(p, goal);
         }
         if stationary {
             if self.case == Case::StationaryManual && self.idle == 2 {
@@ -507,6 +623,7 @@ fn exercise_handoff(worker: &mut Worker) {
         Case::StationaryManual,
         Case::StationaryBlocked,
         Case::DropStall,
+        Case::DropEdgeStall,
     ] {
         worker.reset_round();
         worker.cancel = Default::default();
@@ -515,7 +632,7 @@ fn exercise_handoff(worker: &mut Worker) {
         worker.options = Options {
             idle: 100,
             moving: 50,
-            rope: (case == Case::DropStall).then_some(82),
+            rope: matches!(case, Case::DropStall | Case::DropEdgeStall).then_some(82),
             collect: matches!(
                 case,
                 Case::ManualAfter
@@ -575,14 +692,14 @@ fn exercise_handoff(worker: &mut Worker) {
             };
             assert_eq!(requests.len(), expected_requests, "{case:?} {requests:?}");
             assert!(requests.windows(2).all(|w| w[0] != w[1]));
-            if case == Case::DropStall {
+            if matches!(case, Case::DropStall | Case::DropEdgeStall) {
                 let downs: Vec<_> = s
                     .events
                     .iter()
                     .filter_map(|&(key, up)| (!up).then_some(key))
                     .collect();
                 assert_eq!(attempts, 2, "{downs:?}");
-                assert_eq!(downs, [40, 67, 40, 67, 39, 37, 37, 37, 40, 67]);
+                assert_eq!(downs, [40, 67, 40, 67, 39, 37, 37, 37, 40, 38, 40, 67]);
                 assert!(s.held.is_empty());
                 return;
             }
@@ -769,6 +886,136 @@ pub(super) fn exercise_logged_landings(worker: &mut Worker) {
 }
 
 use crate::input::tests::HiddenWindow;
+#[test]
+#[ignore = "uses process-wide output lease; run in isolation"]
+fn blocked_drop_reviews_unregistered_strand() {
+    let window = HiddenWindow::create(Default::default());
+    let mut worker = replay_worker(&window);
+    for run in 82..=90 {
+        worker.reset_round();
+        worker.cancel = Default::default();
+        let (commands, rx) = std::sync::mpsc::channel();
+        worker.tasks.commands = commands;
+        worker.options = Options {
+            rope: Some(97),
+            timeout: 1300,
+            idle: 100,
+            ..Default::default()
+        };
+        SIM.with_borrow_mut(|s| {
+            *s = Sim {
+                logged: Some(Replay {
+                    run,
+                    reads: 0,
+                    scans: 0,
+                    inputs: vec![],
+                    held: vec![],
+                    landed: None,
+                    released: None,
+                }),
+                cancel: Some(worker.cancel.clone()),
+                ..Default::default()
+            }
+        });
+        let first_run = worker.run_id;
+        let result = if run == 85 {
+            worker.monitor()
+        } else {
+            worker.run(false)
+        };
+        let replay = SIM.with_borrow_mut(|s| s.logged.take().unwrap());
+        println!(
+            "blocked drop {run} inputs={:?} result={result:?}",
+            replay.inputs
+        );
+        assert!(!worker.gate.automatic_paused() && !keys::unreleased() && replay.held.is_empty());
+        let mut expected = vec![
+            keys::JUMP,
+            keys::DOWN,
+            keys::LEFT,
+            keys::LEFT,
+            keys::LEFT,
+            keys::DOWN,
+        ];
+        match run {
+            88..=90 => {
+                expected = vec![keys::DOWN, keys::UP];
+                if run == 90 {
+                    assert!(result.is_err() && worker.cancel.load(Ordering::Acquire));
+                } else {
+                    expected.extend([keys::JUMP, keys::DOWN]);
+                    if run == 88 {
+                        expected.extend([keys::JUMP, keys::DOWN]);
+                        expected.extend([keys::LEFT; 4]);
+                        assert!(result.is_ok());
+                        assert!(matches!(
+                            rx.try_recv(),
+                            Ok(crate::AppCommand::ResumeAutomatic { .. })
+                        ));
+                    } else {
+                        assert!(result.unwrap_err().is::<RouteExhausted>());
+                    }
+                }
+            }
+            87 => {
+                expected = vec![keys::DOWN, keys::UP, keys::LEFT];
+                assert!(result.is_ok());
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(crate::AppCommand::ResumeAutomatic { .. })
+                ));
+            }
+            82 => {
+                assert!(result.is_ok() && replay.landed.is_some());
+                assert!(
+                    replay
+                        .released
+                        .unwrap()
+                        .duration_since(replay.landed.unwrap())
+                        >= Duration::from_millis(160)
+                );
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(crate::AppCommand::ResumeAutomatic { .. })
+                ));
+            }
+            83 => {
+                expected.push(keys::UP);
+                assert!(result.unwrap_err().is::<RouteExhausted>());
+            }
+            86 => {
+                expected.truncate(2);
+                assert!(
+                    result.is_ok()
+                        && replay
+                            .landed
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(160))
+                );
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(crate::AppCommand::ResumeAutomatic { .. })
+                ));
+            }
+            85 => {
+                expected.extend([keys::UP, keys::RIGHT]);
+                assert!(result.is_err() && worker.cancel.load(Ordering::Acquire));
+                assert_ne!(first_run, worker.run_id);
+                let message = worker.state.lock().message.clone();
+                assert!(message.contains("已到达"), "{message}");
+                for id in [first_run, worker.run_id] {
+                    assert!(
+                        matches!(rx.try_recv(), Ok(crate::AppCommand::ResumeAutomatic {run, ..}) if run == id)
+                    );
+                }
+            }
+            _ => assert!(result.unwrap_err().is::<SceneLost>()),
+        }
+        assert_eq!(replay.inputs, expected);
+        assert!(rx.try_recv().is_err());
+    }
+    keys::OBSERVER.with_borrow_mut(|slot| *slot = None);
+}
+
 fn replay_worker(window: &HiddenWindow) -> Worker {
     let binding = Arc::new(WindowBinding::for_hidden_window(window.0, window.0));
     keys::OBSERVER.with_borrow_mut(|slot| *slot = Some(observe));
@@ -1751,6 +1998,202 @@ fn layers() -> Scene {
 }
 
 #[test]
+fn a_stable_suspended_marker_needs_two_clear_floors_for_vertical_recovery() {
+    let scene = Vision::default()
+        .read(&compact_floors::scene_image((170, 72), (77, 80)))
+        .unwrap();
+    assert!(scene.terrain.ropes.is_empty() && scene.plan(&[]).is_none());
+    let now = Instant::now();
+    let mut rest = None;
+    let observe = |rest: &mut Option<Rest>, s: &Scene, ms| {
+        Rest::observe(rest, s, now + Duration::from_millis(ms))
+    };
+    assert!(observe(&mut rest, &scene, 0).is_none());
+    assert!(observe(&mut rest, &scene, 375).is_none());
+    let contact = observe(&mut rest, &scene, 600).expect("stable unsupported point");
+    let mut recovery = support::Recovery::default();
+    for expected in [Action::Descend, Action::Ascend] {
+        assert_eq!(
+            recovery
+                .take(contact, &scene, Options::default(), &[])
+                .unwrap()
+                .action,
+            expected
+        );
+    }
+    assert!(recovery
+        .take(contact, &scene, Options::default(), &[])
+        .is_err());
+    for point in [(170, 20), (170, 90), (173, 72), (170, 64), (170, 81)] {
+        let mut changed = scene.clone();
+        changed.player = Some(point);
+        assert!(Contact::detect(&changed, point, changed.goal.unwrap()).is_none());
+    }
+}
+
+#[test]
+fn split_floor_drop_requires_a_stable_clear_column_and_a_lower_goal() {
+    let base = Vision::default()
+        .read(&compact_floors::scene_image((103, 57), (87, 80)))
+        .unwrap();
+    for case in [
+        "clear",
+        "jump_off",
+        "upper_goal",
+        "wide_gap",
+        "conflict",
+        "rope",
+        "no_lower",
+        "tracked",
+        "moving",
+    ] {
+        let mut s = base.clone();
+        let mut options = Options::default();
+        match case {
+            "jump_off" => options.jump = None,
+            "upper_goal" => s.goal = Some((120, 45)),
+            "wide_gap" => s.terrain.shelves.iter_mut().find(|r| r.r == 97).unwrap().r -= 5,
+            "conflict" | "rope" => s.terrain.ropes.push(Rope {
+                x: 103,
+                upper: 1,
+                lower: 8,
+                score: if case == "rope" { 90 } else { 20 },
+            }),
+            "no_lower" => s.terrain.shelves.retain(|row| row.y < 68),
+            "tracked" => s.tracked = true,
+            _ => {}
+        }
+        let mut rest = None;
+        let now = Instant::now();
+        for ms in [0, 300] {
+            assert!(Rest::observe(&mut rest, &s, now + Duration::from_millis(ms)).is_none());
+        }
+        if case == "moving" {
+            s.player = Some((103, 59));
+        }
+        let contact = Rest::observe(&mut rest, &s, now + Duration::from_millis(600));
+        if matches!(case, "conflict" | "no_lower" | "tracked" | "moving") {
+            assert!(contact.is_none(), "{case}");
+            continue;
+        }
+        let contact = contact.unwrap();
+        if case == "rope" {
+            assert!(contact.rope().is_some());
+            continue;
+        }
+        let mut recovery = support::Recovery::default();
+        let failed = Move {
+            action: Action::JumpDown,
+            to: (103, 68),
+        };
+        for expected in [Action::Descend, Action::Ascend] {
+            let step = recovery.take(contact, &s, options, &[failed]).unwrap();
+            assert_eq!(step.action, expected, "{case}");
+        }
+        if case == "clear" {
+            assert_eq!(
+                recovery.take(contact, &s, options, &[failed]).unwrap(),
+                failed
+            );
+        }
+        assert!(
+            recovery.take(contact, &s, options, &[failed]).is_err(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn blocked_drop_review_needs_an_adjacent_safe_column_and_direct_markers() {
+    let scene = Vision::default()
+        .read(&compact_floors::scene_image((170, 64), (77, 80)))
+        .unwrap();
+    let drop = Move {
+        action: Action::JumpDown,
+        to: (170, 81),
+    };
+    let edge = Move {
+        action: Action::Edge(keys::RIGHT),
+        to: (177, 81),
+    };
+    let mut review = support::BlockedDrop::after_block(&scene, &[drop, edge]);
+    let mut recovery = support::Recovery::default();
+    for action in [Action::Descend, Action::Ascend] {
+        let contact = support::BlockedDrop::contact(&mut review, &scene)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovery
+                .take(contact, &scene, Options::default(), &[])
+                .unwrap()
+                .action,
+            action
+        );
+    }
+    let contact = support::BlockedDrop::contact(&mut review, &scene)
+        .unwrap()
+        .unwrap();
+    assert!(recovery
+        .take(contact, &scene, Options::default(), &[])
+        .unwrap_err()
+        .is::<RouteExhausted>());
+    let mut moved = scene.clone();
+    moved.player = Some((170, 81));
+    assert!(support::BlockedDrop::contact(&mut review, &moved)
+        .unwrap()
+        .is_none());
+    assert!(review.is_none());
+    for failures in [
+        vec![],
+        vec![edge],
+        vec![
+            drop,
+            Move {
+                action: Action::Lift(97),
+                to: (170, 34),
+            },
+        ],
+        vec![
+            drop,
+            Move {
+                action: Action::Descend,
+                ..drop
+            },
+        ],
+    ] {
+        assert!(support::BlockedDrop::after_block(&scene, &failures).is_none());
+    }
+    for change in 0..10 {
+        let mut bad = scene.clone();
+        match change {
+            0 => bad.tracked = true,
+            1 => bad.terrain.anchored = false,
+            2 => bad.ambiguous = true,
+            3 => bad.goal = None,
+            4 => bad.player = Some((170, 81)),
+            5 => bad.player = Some((173, 64)),
+            6 => bad.player = Some((164, 64)),
+            7 => bad.terrain.dark = false,
+            8 => bad.terrain.shelves.push(Shelf {
+                l: 167,
+                r: 174,
+                y: 74,
+            }),
+            _ => bad.terrain.ropes.push(Rope {
+                x: 170,
+                upper: bad.terrain.on((170, 63)).unwrap(),
+                lower: bad.terrain.on(drop.to).unwrap(),
+                score: 90,
+            }),
+        }
+        assert!(
+            support::BlockedDrop::after_block(&bad, &[drop]).is_none(),
+            "change={change}"
+        );
+    }
+}
+
+#[test]
 fn recovery_requires_fresh_stable_support_even_when_the_goal_is_hidden() {
     let mut s = logged_workshop();
     s.player = Some((166, 65));
@@ -2091,17 +2534,23 @@ fn rope_endpoint_waits_for_late_progress_only_on_the_approach_side() {
             action,
             to: (52, 72),
         };
-        for offset in -3..=3 {
+        for offset in -5..=5 {
             let y = 72 + offset;
             let mut landing = Landing::at(y, start);
             let rising = matches!(action, Action::Ascend | Action::Climb);
             landing.observe(y, rising, at(80));
             landing.observe(y, rising, at(160));
-            let short = (rising && offset >= 2) || (action == Action::Descend && offset <= -2);
+            let short = if rising {
+                offset
+            } else if action == Action::Descend {
+                -offset
+            } else {
+                0
+            };
             for ms in [160, 549, 550] {
                 assert_eq!(
                     landing.reached(step, at(ms)),
-                    !short || ms >= 550,
+                    short <= 3 && (short < 2 || ms >= 550),
                     "{action:?} {offset}"
                 );
             }

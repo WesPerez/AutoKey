@@ -162,6 +162,28 @@ fn keyboard_handoff(workflow: &Workflow) -> Option<Duration> {
     .then_some(Duration::from_millis(500))
 }
 
+// Wake once inside the existing transition window. Revisit only a row
+// that is still visible, never an input, and leave other tasks runnable.
+#[derive(Clone, Copy)]
+struct Handoff {
+    ready: Instant,
+    limit: Instant,
+}
+
+impl Handoff {
+    const POLL: Duration = Duration::from_millis(100);
+
+    fn new(submitted: Instant, ready: Instant) -> Option<Self> {
+        let limit = submitted + Duration::from_millis(1500);
+        (ready < limit).then_some(Self { ready, limit })
+    }
+
+    fn next(self, now: Instant, visible: Option<bool>) -> Option<Instant> {
+        (visible == Some(true) && now < self.limit)
+            .then(|| (now + Self::POLL).max(self.ready).min(self.limit))
+    }
+}
+
 struct Scheduled {
     id: u64,
     name: String,
@@ -169,6 +191,7 @@ struct Scheduled {
     workflow: Workflow,
     round: Round,
     due: Instant,
+    handoff: Option<Handoff>,
     remaining: Option<u32>,
     between_rounds: bool,
 }
@@ -198,6 +221,7 @@ impl Queue {
             workflow,
             round: Round::default(),
             due,
+            handoff: None,
             remaining,
             between_rounds: false,
         });
@@ -479,6 +503,8 @@ fn run_with_executor(
                                     if let Some(minimum) = keyboard_handoff(&scheduled.workflow) {
                                         scheduled.due =
                                             scheduled.due.max(request.submitted + minimum);
+                                        scheduled.handoff =
+                                            Handoff::new(request.submitted, scheduled.due);
                                         crate::logging::log_event("workflow_keyboard", &format!("event=handoff nav_run={} minimum_ms={} remaining_ms={}", request.run, minimum.as_millis(), scheduled.due.saturating_duration_since(Instant::now()).as_millis()));
                                     }
                                     scheduled.round.follow = Some(request);
@@ -493,6 +519,9 @@ fn run_with_executor(
                                 view.phase = "启动等待".into();
                                 view.active = true;
                                 view.next_due = Some(scheduled.due);
+                                if scheduled.handoff.is_some() {
+                                    scheduled.due -= Handoff::POLL;
+                                }
                                 view.message = "等待第 1 轮".into();
                                 drop(views);
                                 crate::logging::log_event(
@@ -598,6 +627,40 @@ fn run_with_executor(
         let task = &mut queue.tasks[index];
         let id = task.id;
         let _log_context = crate::logging::task_step(id, 0);
+        if let (Some(handoff), Some(request)) = (task.handoff.take(), &mut task.round.follow) {
+            let visible = if now < handoff.limit {
+                request.original_prompt_visible(&snapshot)
+            } else {
+                None
+            };
+            let next = handoff.next(now, visible);
+            let now = Instant::now();
+            // Once a check succeeds, stay on the polling cadence. A slow
+            // screenshot does not start another full polling interval.
+            task.due = next.unwrap_or(handoff.ready);
+            if next.is_some_and(|due| due < handoff.limit) {
+                task.handoff = Some(handoff);
+            }
+            let state = match visible {
+                Some(true) => "same",
+                Some(false) => "not_matched",
+                None => "unavailable",
+            };
+            crate::logging::log_event(
+                "workflow_keyboard",
+                &format!(
+                    "event=prompt_check nav_run={} result={state} since_submit_ms={} remaining_ms={}",
+                    request.run,
+                    now.duration_since(request.submitted).as_millis(),
+                    task.due.saturating_duration_since(now).as_millis()
+                ),
+            );
+            if let Some(view) = RUNTIME.write().get_mut(&id) {
+                view.next_due = Some(task.due);
+            }
+            // Recheck binding, stop and foreground state after each capture.
+            continue;
+        }
         let (run_number, source) = RUNTIME
             .read()
             .get(&id)

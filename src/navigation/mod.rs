@@ -705,6 +705,7 @@ impl Worker {
         let mut candidate = None;
         let mut probe = Probe::default();
         let mut recovered = false;
+        let mut blocked_drop = None;
         loop {
             let active = lease.is_some();
             ensure!(
@@ -814,12 +815,17 @@ impl Worker {
                     SceneLost("地图位置、尺寸或地标改变")
                 );
             }
-            let recovery = match footing.observe(
-                s,
-                p,
-                active || self.target.is_some(),
-                Instant::now(),
-            )? {
+            let observation =
+                footing.observe(s, p, active || self.target.is_some(), Instant::now())?;
+            let observation = match observation {
+                Footing::Grounded => support::BlockedDrop::contact(&mut blocked_drop, s)?
+                    .map_or(Footing::Grounded, Footing::Contact),
+                other => {
+                    blocked_drop = None;
+                    other
+                }
+            };
+            let recovery = match observation {
                 Footing::Grounded => None,
                 Footing::Waiting { first, sampling } => {
                     probe.pending = None;
@@ -900,6 +906,10 @@ impl Worker {
                 continue;
             }
             if let Feedback::Blocked(block) = feedback {
+                blocked_drop = support::BlockedDrop::after_block(s, &failures);
+                if blocked_drop.is_some() {
+                    self.event("nav_recover", format!("reason=blocked_drop at={p:?}"));
+                }
                 self.reject(&mut failures, block, &mut corridor)?;
                 self.status("连续三次无位移，复核地图并寻找其他方向");
                 self.wait(self.options.moving.max(120), true)?;
@@ -1025,7 +1035,10 @@ impl Worker {
                     candidate = None;
                     continue;
                 };
-                if near(player, p) && fresh.plan(&failures).is_some_and(|r| r.is_empty()) {
+                if near(player, p)
+                    && s.terrain.at_target(p, q)
+                    && fresh.terrain.at_target(player, goal)
+                {
                     self.check(true)?;
                     round.check_manual(self.options)?;
                     self.event(
@@ -1045,12 +1058,12 @@ impl Worker {
                             format!("automatic_running={}", pause.was_running()),
                         );
                         round.goal = Some(goal);
-                        self.collect(collect, fresh, round)?;
+                        let answer = self.collect(collect, fresh, round)?;
                         round.stage = Stage::Answered;
                         pause.complete();
                         drop(lease);
                         match follow {
-                            Ok(Some(task)) => self.follow(task)?,
+                            Ok(Some(task)) => self.follow(task, answer)?,
                             Ok(None) => {
                                 FollowOutcome::Complete("已到达紫点，已发送采集键和四个方向".into())
                             }
@@ -1179,7 +1192,12 @@ impl Worker {
             } else {
                 motion.end_segment();
                 let actual = match outcome? {
-                    MoveOutcome::Complete => continue,
+                    MoveOutcome::Complete => {
+                        if m.action == Action::Descend {
+                            blocked_drop = None;
+                        }
+                        continue;
+                    }
                     MoveOutcome::Missed(m) => m,
                     MoveOutcome::Unconfirmed(m) => {
                         footing = support::Observation::released(released);

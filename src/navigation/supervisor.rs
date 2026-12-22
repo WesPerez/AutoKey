@@ -220,7 +220,11 @@ impl Worker {
                     plan.attempt.delay().as_millis()
                 ),
             );
-            self.status(format!("{message} · 复核落点，等待重试"));
+            self.status(format!(
+                "{message} · 第 {} 次，至少 {} 秒后重试",
+                plan.attempt.failures,
+                plan.attempt.delay().as_secs()
+            ));
         } else if pending {
             self.status(format!("{message} · 复核落点，等待恢复按键"));
         } else {
@@ -228,7 +232,8 @@ impl Worker {
         }
         loop {
             self.wait(self.options.idle, false)?;
-            let frame = if keys::focused(self.snap.target()) {
+            let foreground = keys::focused(self.snap.target());
+            let frame = if foreground {
                 self.read(MapRead::Search)?
             } else {
                 None
@@ -243,6 +248,8 @@ impl Worker {
                 retry = None;
                 pending = false;
             }
+            let foreground = foreground && (retry.is_none() || keys::focused(self.snap.target()));
+            let frame = frame.filter(|_| foreground);
             let next = tracking::next_target(last, frame.as_ref(), &mut absent);
             let Some(plan) = &mut retry else {
                 if next {
@@ -253,16 +260,17 @@ impl Worker {
             let Some(scene) = frame.as_ref().filter(|s| !s.ambiguous && !s.tracked) else {
                 ground = Default::default();
                 quiet = Default::default();
+                self.status(if foreground {
+                    "恢复中 · 等待小地图和清晰标记"
+                } else {
+                    "恢复中 · 等待绑定窗口回到前台"
+                });
                 continue;
             };
             let now = Instant::now();
             // The diamond may be completely hidden. Only the player and a
             // supported, stable landing are needed to give automatic keys back.
-            if pending
-                && ground.ready(scene, now)
-                && !self.gate.automatic_stopping()
-                && keys::focused(self.snap.target())
-            {
+            if pending && ground.ready(scene, now) && !self.gate.automatic_stopping() {
                 // A focus change during this frame invalidates the landing.
                 // Never wait here and then resume from a stale observation.
                 if let Err(error) = self.request_automatic(plan.attempt.input, "recovery") {
@@ -275,11 +283,6 @@ impl Worker {
                 }
                 pending = false;
                 plan.attempt.resumed = Some(self.run_id);
-                if plan.action.retry().is_some() {
-                    self.status(format!("{message} · 继续监听，等待重试"));
-                } else {
-                    self.status(format!("{message} · 等待下一个紫点"));
-                }
             }
             if next && (scene.goal.is_some() || !pending) {
                 return Ok(None);
@@ -302,6 +305,16 @@ impl Worker {
             };
             let Some(reason) = reason else {
                 quiet = Default::default();
+                let condition = if pending {
+                    "复核黄点落稳，等待恢复按键"
+                } else {
+                    match plan.action {
+                        RecoveryAction::Movement => "等待黄点和紫点同时可见",
+                        RecoveryAction::Return(_) => "等待移开后复核原紫点",
+                        RecoveryAction::ResumeOnly => "等待下一个紫点",
+                    }
+                };
+                self.status(format!("{message} · {condition}"));
                 continue;
             };
             if quiet.ready(scene, now, reason) && now >= ready_at {
@@ -317,6 +330,19 @@ impl Worker {
                 );
                 return Ok(Some(plan.attempt));
             }
+            let remaining = ready_at
+                .saturating_duration_since(now)
+                .as_millis()
+                .div_ceil(1000);
+            let condition = if remaining > 0 {
+                format!("还需至少 {remaining} 秒")
+            } else {
+                "等待方向键松开和标记稳定".into()
+            };
+            self.status(format!(
+                "{message} · 第 {} 次，{condition} · 等待重试",
+                plan.attempt.failures
+            ));
         }
     }
 }

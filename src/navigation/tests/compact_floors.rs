@@ -128,6 +128,21 @@ pub(super) fn scene_image(p: Point, q: Point) -> RgbaImage {
 }
 
 #[test]
+fn collection_requires_the_landing_band_even_when_the_route_is_empty() {
+    let mut scene = Vision::default()
+        .read(&scene_image((132, 58), (134, 67)))
+        .unwrap();
+    let goal = scene.goal.unwrap();
+    for y in 63..=71 {
+        let at = (132, y);
+        scene.player = Some(at);
+        assert!(scene.plan(&[]).unwrap().is_empty());
+        assert_eq!(scene.terrain.at_target(at, goal), y >= 65);
+        assert!(!scene.terrain.at_target((130, y), goal));
+    }
+}
+
+#[test]
 fn blue_floor_detects_support_without_joining_gaps_or_inventing_ropes() {
     let mut v = Vision::default();
     let image = scene_image((10, 81), (68, 68));
@@ -160,6 +175,43 @@ fn blue_floor_detects_support_without_joining_gaps_or_inventing_ropes() {
     let mut masked = image;
     masked[(26, 87)].0[3] = 0;
     assert!(v.read(&masked).is_none());
+}
+
+#[test]
+fn compact_drop_keeps_a_marker_overlapping_split_floor_in_the_route() {
+    let image = scene_image((117, 45), (87, 80));
+    for (w, h) in [(189, 95), (236, 119), (378, 190)] {
+        let scaled = image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle);
+        let mut scene = Vision::default().read(&scaled).unwrap();
+        let x = |v| (v * w as i32 + 94) / 189;
+        let shelves = &scene.terrain.shelves;
+        let upper = shelves[scene.terrain.on(scene.player.unwrap()).unwrap()].y;
+        let middle = shelves[scene.terrain.on((x(90), x(57))).unwrap()].y;
+        for start in [102, 103, 104, 105, 117] {
+            scene.player = Some((x(start), upper));
+            for rope in [None, Some(97)] {
+                let path = scene.plan_with_jump(&[], true, rope).unwrap();
+                let mut at = scene.player.unwrap();
+                for step in &path {
+                    if matches!(step.action, Action::JumpDown | Action::Edge(_)) {
+                        assert!(
+                            !(at.1 < middle && step.to.1 > middle),
+                            "{w} {start} {path:?}"
+                        );
+                        let landing = shelves[scene.terrain.on(step.to).unwrap()];
+                        assert!(landing.safe(step.to.0), "{path:?}");
+                    }
+                    at = step.to;
+                }
+                assert!(scene.terrain.at_target(at, scene.goal.unwrap()), "{path:?}");
+            }
+        }
+        let split = (x(103), middle);
+        scene.player = Some((split.0, upper + 6));
+        assert!(scene.preview_path(&[]).is_none());
+        assert!(scene.terrain.footing(split).is_none());
+        assert!(!scene.terrain.at_target(split, split));
+    }
 }
 
 fn paint_portals(im: &mut RgbaImage, centres: &[(u32, u32)]) {
