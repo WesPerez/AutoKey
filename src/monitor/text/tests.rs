@@ -305,6 +305,37 @@ fn text_with_masked_pixels_never_reuses_an_old_hit() {
 }
 
 #[test]
+fn mixed_monitor_keeps_picture_hits_and_rescans_identical_frame_after_ocr_failure() {
+    let mut settings = Settings::default();
+    let text_id = settings.save_text(None, "网络连接已断开", false).unwrap();
+    let picture = super::super::tests::picture(19);
+    let mut frame =
+        image::load_from_memory(include_bytes!("../../../tests/fixtures/text-notice.png"))
+            .unwrap()
+            .into_rgba8();
+    image::imageops::replace(&mut frame, &picture.decode().unwrap(), 2, 2);
+    let image_id = settings.add(picture).unwrap();
+    let mut detector = Detector::prepare(&settings).unwrap();
+    detector.ocr.as_ref().unwrap().pipe.stop();
+    assert_eq!(
+        detector.scan(frame.clone(), || Ok(())).unwrap(),
+        (vec![image_id], false)
+    );
+    assert!(detector.text_error.is_some());
+    assert!(detector.previous.is_none());
+    detector.ocr = Worker::prepare(&settings).unwrap();
+    assert_eq!(
+        detector.scan(frame.clone(), || Ok(())).unwrap(),
+        (vec![image_id, text_id], false)
+    );
+    assert!(detector.text_error.is_none());
+    assert_eq!(
+        detector.scan(frame, || Ok(())).unwrap(),
+        (vec![image_id, text_id], true)
+    );
+}
+
+#[test]
 fn cancelled_mixed_scan_keeps_cached_hits_and_bad_picture_does_not_disable_text() {
     let mut settings = Settings::default();
     let id = settings.save_text(None, "网络连接已断开", false).unwrap();

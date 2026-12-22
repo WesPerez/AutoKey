@@ -1,7 +1,8 @@
 //! Locate lines at bounded resolution, then read the original pixels.
-//! The cache is per monitor and only reuses identical visible line crops.
+//! Localization reuse requires identical model inputs and source dimensions.
+//! Recognition always checks current visibility and exact line pixels.
 use super::{
-    model::{Apartment, Model},
+    model::{self, Apartment, Backend, Model},
     normalize,
 };
 use anyhow::{ensure, Result};
@@ -41,6 +42,17 @@ impl Line {
     }
 }
 
+// Quantized BGR before normalization is lossless here: bilinear sampling
+// already rounds each channel to an integer in [0,255]. These are only
+// candidate boxes, never recognized text or a decision to trigger an alert.
+struct Layout {
+    source: [u32; 2],
+    pixels: Vec<u8>,
+    boxes: Vec<Area>,
+}
+const LAYOUT_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_BYTES: usize = 12 * 1024 * 1024;
+
 struct Cached {
     crop: RgbaImage,
     text: String,
@@ -48,11 +60,14 @@ struct Cached {
 }
 
 pub(super) struct Engine {
+    backend: Backend,
     detector: Model,
     reader: Option<Model>,
     dictionary: Vec<&'static str>,
     input: Vec<f32>,
     output: Vec<f32>,
+    sampled: Vec<u8>,
+    layouts: VecDeque<Layout>,
     cache: VecDeque<Cached>,
     cache_bytes: usize,
     details: Vec<(RgbaImage, Vec<Line>)>,
@@ -60,7 +75,7 @@ pub(super) struct Engine {
     groups: Vec<Vec<Line>>,
     complete: bool,
     // Declared last so both model sessions are released before RoUninitialize.
-    _apartment: Apartment,
+    _apartment: Option<Apartment>,
 }
 
 fn check(cancel: &AtomicBool) -> Result<()> {
@@ -296,18 +311,24 @@ fn expanded(a: Area, w: u32, h: u32) -> Area {
 
 impl Engine {
     pub fn new() -> Result<Self> {
-        let apartment = Apartment::new()?;
+        let backend = Backend::selected(model::windows_build());
+        let apartment = (backend == Backend::WinMl)
+            .then(Apartment::new)
+            .transpose()?;
         let dictionary = std::iter::once("")
             .chain(include_str!("../../../vendor/ocr/characters.txt").lines())
             .chain(std::iter::once(" "))
             .collect::<Vec<_>>();
-        ensure!(dictionary.len() == 18710, "文字字典不完整");
+        ensure!(dictionary.len() == model::CLASSES, "文字字典不完整");
         Ok(Self {
-            detector: Model::detector()?,
+            backend,
+            detector: Model::detector(backend)?,
             reader: None,
             dictionary,
             input: vec![],
             output: vec![],
+            sampled: Vec::new(),
+            layouts: VecDeque::new(),
             cache: VecDeque::new(),
             cache_bytes: 0,
             details: vec![],
@@ -439,36 +460,78 @@ impl Engine {
         self.complete = complete;
         Ok(())
     }
+    fn locate_region(
+        &mut self,
+        frame: &RgbaImage,
+        region: Area,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Area>> {
+        let (w, h) = (region.w, region.h);
+        let factor = (960.0 / w.max(h) as f32).min(1.0);
+        let scaled = |d: u32| (((d as f32 * factor / 32.).round() as usize).max(1)) * 32;
+        let size = [scaled(w), scaled(h)];
+        sample(frame, region, size, &mut self.sampled);
+        check(cancel)?;
+        if let Some(i) = self
+            .layouts
+            .iter()
+            .position(|layout| layout.source == [w, h] && layout.pixels == self.sampled)
+        {
+            let entry = self.layouts.remove(i).unwrap();
+            let boxes = entry.boxes.clone();
+            self.layouts.push_back(entry);
+            return Ok(boxes);
+        }
+        normalize_pixels(&self.sampled, true, &mut self.input);
+        self.detector.run(size, &self.input, &mut self.output)?;
+        let boxes = locate(&mut self.output, size, [w, h])?;
+        check(cancel)?;
+        let len = self.sampled.len();
+        if len <= LAYOUT_BYTES {
+            let mut bytes = self.layouts.iter().map(|l| l.pixels.len()).sum::<usize>();
+            while self.layouts.len() >= 8 || bytes + len > LAYOUT_BYTES {
+                bytes -= self.layouts.pop_front().unwrap().pixels.len();
+            }
+            self.layouts.push_back(Layout {
+                source: [w, h],
+                pixels: self.sampled.clone(),
+                boxes: boxes.clone(),
+            });
+            self.trim_cache();
+        }
+        Ok(boxes)
+    }
+    fn trim_cache(&mut self) {
+        let layouts = self.layouts.iter().map(|l| l.pixels.len()).sum::<usize>();
+        while self.cache.len() > 128 || self.cache_bytes + layouts > CACHE_BYTES {
+            self.cache_bytes -= self.cache.pop_front().unwrap().crop.len();
+        }
+    }
+
     fn read_region(
         &mut self,
         frame: &RgbaImage,
         region: Area,
         cancel: &AtomicBool,
     ) -> Result<Vec<Line>> {
-        let (w, h) = (region.w, region.h);
-        let factor = (960.0 / w.max(h) as f32).min(1.0);
-        let scaled = |d: u32| (((d as f32 * factor / 32.).round() as usize).max(1)) * 32;
-        let size = [scaled(w), scaled(h)];
-        sample(frame, region, size, true, &mut self.input);
-        self.detector.run(size, &self.input, &mut self.output)?;
-        let areas = locate(&mut self.output, size, [w, h])?;
+        let areas = self.locate_region(frame, region, cancel)?;
         let mut lines = Vec::new();
         for mut area in areas {
             area.x += region.x;
             area.y += region.y;
             check(cancel)?;
-            let crop = image::imageops::crop_imm(frame, area.x, area.y, area.w, area.h).to_image();
-            if crop.as_raw().chunks_exact(4).any(|p| p[3] == 0) {
+            if !crate::image_match::visible_rect(frame, [area.x, area.y, area.w, area.h]) {
                 continue;
             }
+            let crop = image::imageops::crop_imm(frame, area.x, area.y, area.w, area.h).to_image();
             let (mut text, score) = self.cached(crop)?;
             // A broad crop helps a clipped leading glyph. Never replace a
             // confident reading just because a second pass looks sharper.
             if (0.70..0.94).contains(&score) && area.w >= 3 * area.h && text.chars().count() >= 4 {
                 check(cancel)?;
                 let a = expanded(area, frame.width(), frame.height());
-                let extra = image::imageops::crop_imm(frame, a.x, a.y, a.w, a.h).to_image();
-                if extra.as_raw().chunks_exact(4).all(|p| p[3] != 0) {
+                if crate::image_match::visible_rect(frame, [a.x, a.y, a.w, a.h]) {
+                    let extra = image::imageops::crop_imm(frame, a.x, a.y, a.w, a.h).to_image();
                     let noisy = score < 0.89;
                     let enhanced = if noisy {
                         image::imageops::blur(&extra, 0.8)
@@ -507,15 +570,13 @@ impl Engine {
                 text: text.clone(),
                 score,
             });
-            while self.cache.len() > 128 || self.cache_bytes > 12 * 1024 * 1024 {
-                self.cache_bytes -= self.cache.pop_front().unwrap().crop.len();
-            }
+            self.trim_cache();
         }
         Ok((text, score))
     }
     fn recognize(&mut self, crop: &RgbaImage) -> Result<(String, f32)> {
         if self.reader.is_none() {
-            self.reader = Some(Model::reader()?);
+            self.reader = Some(Model::reader(self.backend)?);
         }
         let width = ((crop.width() as usize * 48 + crop.height() as usize / 2)
             / crop.height() as usize)
@@ -530,9 +591,9 @@ impl Engine {
                 h: crop.height(),
             },
             size,
-            false,
-            &mut self.input,
+            &mut self.sampled,
         );
+        normalize_pixels(&self.sampled, false, &mut self.input);
         self.reader
             .as_ref()
             .unwrap()
@@ -566,7 +627,7 @@ impl Engine {
 }
 
 // Bilinear BGR, channels first. Masked desktop pixels must never reach OCR.
-fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], det: bool, out: &mut Vec<f32>) {
+fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], out: &mut Vec<u8>) {
     let (sw, sh) = (region.w, region.h);
     let axis = |at: usize, original: u32, len: usize| {
         let x = ((at as f32 + 0.5) * original as f32 / len as f32 - 0.5)
@@ -575,12 +636,7 @@ fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], det: bool, out: &
         (left, (left + 1).min(original - 1), x - left as f32)
     };
     let cols: Vec<_> = (0..w).map(|x| axis(x, sw, w)).collect();
-    let (offset, div) = if det {
-        ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-    } else {
-        ([0.5; 3], [0.5; 3])
-    };
-    out.resize(w * h * 3, 0.);
+    out.resize(w * h * 3, 0);
     for y in 0..h {
         let (t, b, fy) = axis(y, sh, h);
         let (t, b) = (t + region.y, b + region.y);
@@ -593,8 +649,27 @@ fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], det: bool, out: &
                 let top = a[v] as f32 * (1. - fx) + b[v] as f32 * fx;
                 let low = c[v] as f32 * (1. - fx) + d[v] as f32 * fx;
                 let pixel = (top * (1. - fy) + low * fy).round();
-                out[k * w * h + y * w + x] = (pixel / 255. - offset[k]) / div[k];
+                out[k * w * h + y * w + x] = pixel as u8;
             }
+        }
+    }
+}
+
+fn normalize_pixels(pixels: &[u8], det: bool, out: &mut Vec<f32>) {
+    let (offset, div) = if det {
+        ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    } else {
+        ([0.5; 3], [0.5; 3])
+    };
+    let plane = pixels.len() / 3;
+    out.resize(pixels.len(), 0.);
+    for (k, (src, dst)) in pixels
+        .chunks_exact(plane)
+        .zip(out.chunks_exact_mut(plane))
+        .enumerate()
+    {
+        for (&pixel, v) in src.iter().zip(dst) {
+            *v = (f32::from(pixel) / 255. - offset[k]) / div[k];
         }
     }
 }
@@ -650,4 +725,84 @@ fn locate(scores: &mut [f32], [w, h]: [usize; 2], [sw, sh]: [u32; 2]) -> Result<
     }
     areas.sort_by_key(|a| (a.y, a.x));
     Ok(areas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_preserves_every_normalized_channel_and_mask() {
+        let frame = RgbaImage::from_fn(256, 33, |x, y| {
+            image::Rgba([
+                x as u8,
+                (255 - x) as u8,
+                (x + y) as u8,
+                if y == 32 { 0 } else { 255 },
+            ])
+        });
+        let mut bytes = Vec::new();
+        let mut out = Vec::new();
+        sample(
+            &frame,
+            Area {
+                x: 0,
+                y: 0,
+                w: 256,
+                h: 33,
+            },
+            [256, 33],
+            &mut bytes,
+        );
+        for det in [true, false] {
+            normalize_pixels(&bytes, det, &mut out);
+            for (i, p) in frame.pixels().enumerate() {
+                for k in 0..3 {
+                    let pixel = if p[3] == 0 { 0.0 } else { f32::from(p[2 - k]) };
+                    let expected = if det {
+                        (pixel / 255.0 - [0.485, 0.456, 0.406][k]) / [0.229, 0.224, 0.225][k]
+                    } else {
+                        (pixel / 255.0 - 0.5) / 0.5
+                    };
+                    assert_eq!(out[k * 256 * 33 + i], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_reuse_never_reuses_text_at_new_or_masked_coordinates() {
+        let mut engine = Engine::new().unwrap();
+        let notice =
+            image::load_from_memory(include_bytes!("../../../tests/fixtures/text-notice.png"))
+                .unwrap()
+                .into_rgba8();
+        let (w, h) = notice.dimensions();
+        let mut page = RgbaImage::new(2 * w, h);
+        image::imageops::replace(&mut page, &notice, 0, 0);
+        image::imageops::replace(&mut page, &notice, i64::from(w), 0);
+        let cancel = AtomicBool::new(false);
+        let read = |engine: &mut Engine, page: &RgbaImage, x| {
+            engine
+                .read_region(page, Area { x, y: 0, w, h }, &cancel)
+                .unwrap()
+        };
+        let a = read(&mut engine, &page, 0);
+        assert!(!a.is_empty());
+        let b = read(&mut engine, &page, w);
+        assert_eq!(engine.layouts.len(), 1);
+        assert_eq!(a.len(), b.len());
+        for (left, right) in a.iter().zip(&b) {
+            assert_eq!(left.text, right.text);
+            assert_eq!(left.area.x + w, right.area.x);
+        }
+        for p in page.pixels_mut() {
+            p[3] = 0;
+        }
+        assert!(read(&mut engine, &page, w).is_empty());
+        assert!(engine.layouts.len() >= 2);
+        assert!(engine
+            .locate_region(&page, Area { x: 0, y: 0, w, h }, &AtomicBool::new(true))
+            .is_err());
+    }
 }

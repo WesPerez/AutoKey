@@ -127,10 +127,10 @@ struct Request {
 }
 
 // Only one request is in flight. The background IO thread lets the
-// monitor discard results on cancellation without waiting on WinML.
+// monitor discard results on cancellation without waiting on inference.
 pub(super) struct Worker {
     requests: Option<SyncSender<Request>>,
-    pipe: process::Pipe,
+    pipe: Arc<process::Pipe>,
     handle: Option<JoinHandle<()>>,
 }
 impl Worker {
@@ -139,18 +139,18 @@ impl Worker {
             return Ok(None);
         };
         let (tx, rx) = mpsc::sync_channel::<Request>(1);
-        let pipe = process::Pipe::default();
+        let pipe = Arc::new(process::Pipe::default());
         let input = pipe.clone();
         let handle = thread::Builder::new()
             .name("monitor-ocr".into())
             .spawn(move || {
                 screen_watch_detector::detect::enter_background_work_mode();
-                let mut helper = None;
+                let mut session = process::Session::new(input, model::windows_build());
                 while let Ok(request) = rx.recv() {
                     if request.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = process::recognize(&mut helper, &terms, &request.frame, &input);
+                    let result = session.recognize(&terms, &request.frame, &request.cancelled);
                     let _ = request.reply.send((request.frame, result));
                 }
             })?;
@@ -204,7 +204,7 @@ impl Drop for Worker {
         drop(self.requests.take());
         // Signal EOF even if the IO thread is still waiting for a reply.
         // The child checks this between line recognitions.
-        drop(self.pipe.lock().take());
+        self.pipe.stop();
         if let Some(handle) = self.handle.take() {
             let result = handle.join();
             #[cfg(test)]

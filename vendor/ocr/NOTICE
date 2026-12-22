@@ -1,6 +1,9 @@
 PP-OCRv6 small. Upstream weights copyright Baidu and/or the applicable PaddleOCR rights holders.
 ONNX models distributed by RapidOCR. Copyright (c) 2021 RapidAI. All rights reserved.
-Apache License 2.0. AutoKey changed the ONNX IR version field from 10 to 8 for Windows ML compatibility and extracted the recognition character list. Large weight tensors are stored as FP16 with casts to FP32 at inference.
+Apache License 2.0. AutoKey converted the models to ONNX IR 4 / opset 9 (pooling, resizing and slicing) for Windows ML compatibility and extracted the recognition character list. Large weight tensors are stored as FP16 with casts to FP32 at inference.
+
+RTen 0.28.0 by Robert Knight and contributors, used under the Apache License 2.0.
+https://github.com/robertknight/rten
 
 OpenCC-Python
 Copyright 2016
