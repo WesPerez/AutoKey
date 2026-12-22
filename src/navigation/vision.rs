@@ -418,7 +418,7 @@ impl Vision {
             let row = &im.as_raw()[offset..offset + stride * 4];
             // Even a masked border invalidates the frame. Test alpha separately
             // so that the colour classification loop has no early exits.
-            if row.chunks_exact(4).any(|pixel| pixel[3] == 0) {
+            if !crate::image_match::fully_visible(row) {
                 return None;
             }
             if j < 4 || j + 4 >= h as usize {

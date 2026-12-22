@@ -111,9 +111,12 @@ pub fn capture(
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelCapture(cancelled.clone());
     let log_context = crate::logging::current_task_step();
-    let spawn = std::thread::Builder::new()
-        .name("workflow-capture".into())
-        .spawn(move || {
+    static WORKER: once_cell::sync::Lazy<crate::image_match::FrameWorker> =
+        once_cell::sync::Lazy::new(Default::default);
+    WORKER.dispatch(
+        "workflow-capture",
+        || {},
+        move || {
             let _log_context = log_context.map(|(id, step)| crate::logging::task_step(id, step));
             let mut check_native = || {
                 ensure!(!cancelled.load(Ordering::Acquire), "截图已取消");
@@ -129,12 +132,8 @@ pub fn capture(
             }
             drop(busy);
             let _ = tx.send(result);
-        });
-    if let Err(error) = spawn {
-        // The rejected closure drops its lease. Do not clear the flag again:
-        // another waiting caller may already have acquired the next lease.
-        return Err(error.into());
-    }
+        },
+    )?;
     loop {
         check()?;
         ensure!(binding.is_current(snapshot), "截图期间绑定已更改");

@@ -394,7 +394,7 @@ fn same_frame_checks_all_templates_and_cache_invalidates_on_pixel_change() {
 
 #[test]
 fn stopping_a_slow_match_discards_result_and_prevents_overlapping_restarts() {
-    let gate = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(crate::image_match::MatchGate::default());
     let release = Arc::new(AtomicBool::new(false));
     let worker_release = release.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -422,7 +422,7 @@ fn stopping_a_slow_match_discards_result_and_prevents_overlapping_restarts() {
     let start = Instant::now();
     assert!(thread.join().unwrap().is_err());
     assert!(start.elapsed() < Duration::from_millis(250));
-    assert!(gate.load(Ordering::Acquire));
+    assert!(gate.busy.load(Ordering::Acquire));
     assert!(run_detection(
         gate.clone(),
         || panic!("must not overlap"),
@@ -551,6 +551,55 @@ fn benchmark_migrated_detector_against_previous_matcher() {
     }
     println!("same-input 1920x1080 templates=8 new_ms={:.3} prepare_ms={:.3} cached_avg_ms={:.3} rgb_cache_bytes={} next_delay_ms={}",
         scan.as_secs_f64()*1000.0,preparation.as_secs_f64()*1000.0,start.elapsed().as_secs_f64()*20.0,rgb.len(),scan_delay(250,scan,false).as_millis());
+}
+
+#[test]
+#[ignore = "release timing for stationary targets in a changing frame"]
+fn benchmark_tracked_targets() {
+    for (width, height, count) in [(1366, 768, 1), (2049, 1152, 9), (3840, 2160, 9)] {
+        let mut settings = Settings::default();
+        let mut frame = RgbaImage::from_pixel(width, height, Rgba([17, 93, 241, 255]));
+        let mut expected = Vec::new();
+        for i in 0..count {
+            let template = picture(11 + i);
+            image::imageops::replace(
+                &mut frame,
+                &template.decode().unwrap(),
+                95 + 85 * i64::from(i),
+                90,
+            );
+            expected.push(settings.add(template).unwrap());
+        }
+        let mut detector = Detector::prepare(&settings).unwrap();
+        assert_eq!(detector.scan(frame.clone(), || Ok(())).unwrap().0, expected);
+        let mut raw = Vec::new();
+        let mut total = Vec::new();
+        for n in 1..=41 {
+            frame[(0, 0)][0] = n;
+            let start = Instant::now();
+            let hits = crate::image_match::scan_visible(
+                detector.prepared.as_ref().unwrap(),
+                &frame,
+                crate::image_match::ScanMode::Monitor,
+                &detector.tracked,
+            )
+            .unwrap();
+            raw.push(start.elapsed());
+            assert_eq!(hits.len(), expected.len());
+            let input = frame.clone();
+            let start = Instant::now();
+            let (ids, cached) = detector.scan(input, || Ok(())).unwrap();
+            total.push(start.elapsed());
+            assert!(!cached);
+            assert_eq!(ids, expected);
+        }
+        raw.sort_unstable();
+        total.sort_unstable();
+        println!(
+            "tracked {width}x{height} n={count} matcher={:?} monitor={:?} p95={:?}",
+            raw[20], total[20], total[38]
+        );
+    }
 }
 
 #[test]
@@ -683,6 +732,34 @@ fn workflow_and_monitor_agree_for_color_faint_and_partially_covered_frames() {
             .unwrap()
             .is_none());
     }
+}
+
+#[test]
+fn tracking_rechecks_coverage_moves_and_recovers_on_a_resized_frame() {
+    let picture = picture(27);
+    let template = picture.decode().unwrap();
+    let mut settings = Settings {
+        threshold: 1000,
+        ..Default::default()
+    };
+    let id = settings.add(picture).unwrap();
+    let mut detector = Detector::prepare(&settings).unwrap();
+    let mut frame = RgbaImage::from_pixel(160, 90, Rgba([20, 30, 40, 255]));
+    image::imageops::replace(&mut frame, &template, 7, 5);
+    assert_eq!(detector.scan(frame.clone(), || Ok(())).unwrap().0, [id]);
+    frame[(9, 7)][3] = 0;
+    image::imageops::replace(&mut frame, &template, 148, 81);
+    assert_eq!(detector.scan(frame.clone(), || Ok(())).unwrap().0, [id]);
+    assert_eq!(detector.tracked[0].box_xyxy, [148, 81, 160, 90]);
+    let mut smaller = image::imageops::crop_imm(&frame, 0, 0, 120, 70).to_image();
+    assert!(detector
+        .scan(smaller.clone(), || Ok(()))
+        .unwrap()
+        .0
+        .is_empty());
+    smaller[(9, 7)][3] = 255;
+    assert_eq!(detector.scan(smaller, || Ok(())).unwrap().0, [id]);
+    assert_eq!(detector.tracked[0].box_xyxy, [7, 5, 19, 14]);
 }
 
 #[test]
@@ -827,4 +904,19 @@ fn three_second_alert_one_second_gap_resumes_near_four_seconds_on_changing_frame
     }
     drop(session);
     assert!(root.key_message().is_none());
+}
+
+#[test]
+fn transparent_recheck_fast_path_keeps_odd_width_and_partial_alpha() {
+    for width in 1..18 {
+        let mut frame = RgbaImage::new(width, 3);
+        for pixel in frame.pixels_mut() {
+            pixel[3] = 1;
+        }
+        assert!(crate::image_match::fully_visible(frame.as_raw()));
+        assert!(crate::image_match::visible_rect(&frame, [0, 1, width, 2]));
+        frame[(width - 1, 2)][3] = 0;
+        assert!(!crate::image_match::fully_visible(frame.as_raw()));
+        assert!(!crate::image_match::visible_rect(&frame, [0, 1, width, 2]));
+    }
 }

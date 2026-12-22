@@ -457,3 +457,60 @@ fn hidden_gdi_samples_and_masks() {
     }
     println!("gdi_offscreen maps=8 prompts=11 masked_rejected=19");
 }
+
+#[test]
+fn chroma_levels_match_all_cutoffs_at_both_strides() {
+    for alpha in [0, 1, 255] {
+        let mut row = [255, 1, 90, alpha].repeat(32);
+        row.extend([30, 30, 30, alpha].repeat(32));
+        row.extend([220, 5, 50, alpha].repeat(32));
+        row[94 * 4 + 3] = 255 - alpha;
+        for high in 0..=255u8 {
+            for chroma in 0..=high {
+                row.extend([high, high - chroma, high, alpha]);
+                row.extend([high - chroma, high, high, alpha]);
+            }
+        }
+        row.extend([255, 0, 0, alpha]);
+        for (step, refine) in [(1, false), (1, true), (2, false)] {
+            let mut out = vec![255; row.len() / 4 / step];
+            if step == 1 {
+                super::levels::<4>(&mut out, &row, refine);
+            } else {
+                super::levels::<8>(&mut out, &row, refine);
+            }
+            for (i, &value) in out.iter().enumerate() {
+                let p = &row[i * step * 4..];
+                let high = p[0].max(p[1]).max(p[2]);
+                let chroma = high - p[0].min(p[1]).min(p[2]);
+                let mut mask = 0;
+                if p[3] != 0 {
+                    if refine && high >= 82 && chroma >= 60 {
+                        mask = 1;
+                        if high >= 125 && chroma >= 92 {
+                            mask |= 2;
+                        }
+                        if high >= 140 && chroma >= 115 {
+                            mask |= 4;
+                        }
+                        if high >= 110 && chroma >= 65 {
+                            mask |= 8;
+                        }
+                    } else if !refine && high >= 133 && chroma >= 81 {
+                        mask = 1;
+                        if high >= 155 && chroma >= 101 {
+                            mask |= 2;
+                        }
+                        if high >= 177 && chroma >= 139 {
+                            mask |= 4;
+                        }
+                        if step == 1 && high >= 165 && chroma >= 120 {
+                            mask |= 8;
+                        }
+                    }
+                }
+                assert_eq!(value, mask | (mask << 4));
+            }
+        }
+    }
+}

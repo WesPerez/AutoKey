@@ -3,7 +3,7 @@ pub mod counts;
 mod text;
 pub(crate) use text::serve as serve_text_monitor;
 pub mod ui;
-use crate::image_match::{rgb_frame, run_detection, scan_delay, MATCH_BUSY};
+use crate::image_match::{rgb_frame, run_detection, scan_delay, MATCH_GATE};
 pub use text::TextTarget;
 
 use crate::{
@@ -248,7 +248,7 @@ impl Detector {
         let record_miss = self.ocr.is_none();
         let (frame, matches, match_ms, diagnostic_ms) = if let Some(prepared) = prepared {
             run_detection(
-                MATCH_BUSY.clone(),
+                MATCH_GATE.clone(),
                 move || -> Result<_> {
                     let started = Instant::now();
                     let matches = crate::image_match::scan_visible(
@@ -481,7 +481,7 @@ impl Session {
                                 }
                             };
                             prepared_settings = Some(settings.clone());
-                            crate::logging::log_event("image_monitor_config", &format!("threshold={} interval_ms={} templates={:?}", settings.threshold, settings.interval_ms, settings.targets.iter().filter(|t| t.enabled).map(|t| (t.id, t.picture.decode_monitor().map(|im| im.dimensions()).ok())).collect::<Vec<_>>()));
+                            crate::logging::log_event("image_monitor_config", &format!("threshold={} interval_ms={} templates={:?}", settings.threshold, settings.interval_ms, settings.targets.iter().filter(|t| t.enabled).map(|t| (t.id, image::ImageReader::with_format(std::io::Cursor::new(t.picture.png.as_slice()), image::ImageFormat::Png).into_dimensions().ok())).collect::<Vec<_>>()));
                         }
                         if !settings.has_targets() || detector.is_none() {
                             if !settings.has_targets() {

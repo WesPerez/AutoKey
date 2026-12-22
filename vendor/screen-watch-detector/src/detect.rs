@@ -726,10 +726,43 @@ impl PreparedDetector {
     }
 
     pub fn templates_at_previous(&self, frame: &GrayFrameCache, previous: &[Match]) -> Vec<Match> {
+        let gray = frame.full();
+        self.revalidate_previous(
+            previous,
+            gray.width,
+            gray.height,
+            |template, [x, y, _, _]| previous_score(gray, template, x, y),
+        )
+    }
+
+    /// Convert only the current rectangles, leaving full-frame conversion to
+    /// the fallback search for targets that moved or disappeared.
+    pub fn templates_at_previous_rgba(
+        &self,
+        frame: &image::RgbaImage,
+        previous: &[Match],
+    ) -> Vec<Match> {
+        self.revalidate_previous(
+            previous,
+            frame.width(),
+            frame.height(),
+            |template, bounds| {
+                let region = GrayFrameCache::from_rgba_region(frame, bounds);
+                previous_score(region.full(), template, 0, 0)
+            },
+        )
+    }
+
+    fn revalidate_previous(
+        &self,
+        previous: &[Match],
+        width: u32,
+        height: u32,
+        score_at: impl Fn(&GrayFrame, [u32; 4]) -> f32,
+    ) -> Vec<Match> {
         if previous.is_empty() {
             return Vec::new();
         }
-        let gray = frame.full();
         let mut hits = Vec::new();
         for target in &self.targets {
             let PreparedTarget::Template {
@@ -766,28 +799,14 @@ impl PreparedDetector {
                     }
                 };
                 let [x, y, right, bottom] = old.box_xyxy;
-                if right > gray.width
-                    || bottom > gray.height
-                    || right - x != template.width
-                    || bottom - y != template.height
+                if right > width
+                    || bottom > height
+                    || right.checked_sub(x) != Some(template.width)
+                    || bottom.checked_sub(y) != Some(template.height)
                 {
                     continue;
                 }
-                // Preserve the full-search score at an unchanged location,
-                // including for a threshold of exactly 1.0.
-                let score = if gray_template_matches_at(gray, template, x, y) {
-                    1.0
-                } else {
-                    score_template_at(
-                        gray,
-                        template,
-                        template.is_flat(),
-                        template.mean_and_energy(),
-                        x,
-                        y,
-                        None,
-                    )
-                };
+                let score = score_at(template, old.box_xyxy);
                 if score >= *threshold {
                     let mut hit = old.clone();
                     hit.score = score;
@@ -1761,6 +1780,23 @@ fn find_template_exact_gray_in_region(
     )
 }
 
+fn anchor_positions(row: &[f32], value: f32) -> impl Iterator<Item = usize> + '_ {
+    let (blocks, tail) = row.as_chunks::<16>();
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, block)| {
+            let mut found = false;
+            for &v in block {
+                found |= v == value;
+            }
+            found.then_some(i)
+        })
+        .flat_map(move |i| i * 16..i * 16 + 16)
+        .chain(blocks.len() * 16..blocks.len() * 16 + tail.len())
+        .filter(move |&i| row[i] == value)
+}
+
 fn find_template_exact_gray_in_bounds(
     frame: &GrayFrame,
     template: &GrayFrame,
@@ -1773,22 +1809,22 @@ fn find_template_exact_gray_in_bounds(
         return None;
     }
     let scan_width = bounds.max_x as usize + 1;
-    let mut scanned_positions = 0u64;
+    let mut remaining = max_positions;
     let scan_width = scan_width.saturating_sub(bounds.left as usize);
     for y in bounds.top..=bounds.max_y {
         if cancelled() {
             return None;
         }
         let row_start = ((y + anchor.y) * frame.width + bounds.left + anchor.x) as usize;
-        let row = &frame.pixels[row_start..row_start + scan_width];
-        'candidate: for (x_offset, value) in row.iter().enumerate() {
-            if scanned_positions >= max_positions {
-                return None;
-            }
-            scanned_positions += 1;
-            if *value != anchor.value {
-                continue;
-            }
+        if remaining == 0 {
+            return None;
+        }
+        let n = remaining.min(scan_width as u64) as usize;
+        remaining -= n as u64;
+        let row = &frame.pixels[row_start..row_start + n];
+        // Skip whole groups that cannot contain the anchor, preserving the
+        // row-major order, exact comparison and bounded search budget.
+        'candidate: for x_offset in anchor_positions(row, anchor.value) {
             let x = bounds.left + x_offset as u32;
             for (sample_x, sample_y, value) in samples {
                 if frame.pixel(x + *sample_x, y + *sample_y) != *value {
@@ -2633,6 +2669,24 @@ fn find_template_best_gray_in_region_sparse_refine(
     best
 }
 
+fn previous_score(gray: &GrayFrame, template: &GrayFrame, x: u32, y: u32) -> f32 {
+    // Preserve the full-search score at an unchanged location,
+    // including for a threshold of exactly 1.0.
+    if gray_template_matches_at(gray, template, x, y) {
+        1.0
+    } else {
+        score_template_at(
+            gray,
+            template,
+            template.is_flat(),
+            template.mean_and_energy(),
+            x,
+            y,
+            None,
+        )
+    }
+}
+
 fn score_template_at(
     frame: &GrayFrame,
     template: &GrayFrame,
@@ -3354,6 +3408,74 @@ mod tests {
         assert!(found[0].1);
         assert_eq!(found, detector.run_for_click(&frame));
         assert_eq!(Some(found[0].0.clone()), detector.best_alternative(&cache));
+    }
+
+    #[test]
+    fn anchor_scan_keeps_ties_order_and_short_tails() {
+        for n in 0..100 {
+            let row: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
+            for value in [0., 3., 6., 8.] {
+                assert!(
+                    super::anchor_positions(&row, value).eq((0..n).filter(|&x| row[x] == value))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_revalidation_agrees_with_full_frame_at_edges_and_after_changes() {
+        for (template, scale) in [
+            (seeded_textured_template(80, 80, 21), 1.0),
+            (flat_template(20, 16, 172), 2.0),
+        ] {
+            let config: WatchConfig = serde_json::from_value(serde_json::json!({
+                "targets":[{"kind":"template","name":"test","path":"test","threshold":0.8,"scales":[scale]}]
+            })).unwrap();
+            let detector =
+                PreparedDetector::from_config_with_loader(&config, "", |_| Ok(template.clone()))
+                    .unwrap();
+            let mut frame = flat_template(167, 121, 0);
+            let actual = if scale == 1.0 {
+                template
+            } else {
+                flat_template(40, 32, 172)
+            };
+            let (x, y) = (167 - actual.width, 121 - actual.height);
+            paste(&mut frame.pixels, 167, x, y, &actual);
+            let previous = detector.run(&frame);
+            assert_eq!(previous.len(), 1);
+            let mut image = image::RgbaImage::from_fn(167, 121, |x, y| {
+                let i = ((y * 167 + x) * 3) as usize;
+                image::Rgba([
+                    frame.pixels[i],
+                    frame.pixels[i + 1],
+                    frame.pixels[i + 2],
+                    255,
+                ])
+            });
+            for n in 0..4 {
+                let full = detector.rgba_region(&image, [0, 0, 167, 121]);
+                let hits = detector.templates_at_previous_rgba(&image, &previous);
+                assert_eq!(hits, detector.templates_at_previous(&full, &previous));
+                if n == 0 {
+                    assert_eq!(hits, previous);
+                }
+                if n == 3 {
+                    assert!(hits.is_empty());
+                }
+                image[(x + n, y + n)][1] ^= 255;
+                if n == 2 {
+                    image.fill(0);
+                }
+            }
+            let small = image::RgbaImage::new(166, 120);
+            assert!(detector
+                .templates_at_previous_rgba(&small, &previous)
+                .is_empty());
+            let mut bad = previous;
+            bad[0].box_xyxy = [12, 23, 4, 5];
+            assert!(detector.templates_at_previous_rgba(&image, &bad).is_empty());
+        }
     }
 
     #[test]

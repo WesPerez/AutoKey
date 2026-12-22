@@ -243,6 +243,45 @@ const fn silhouettes() -> [[u32; 4]; SIDE] {
 const MASKS: [[u32; 4]; SIDE] = silhouettes();
 const KEYS: [u16; 4] = [UP, RIGHT, DOWN, LEFT];
 
+// Keep each chroma mask in the upper bits for scoring after the flood fill.
+// Test all cuts on the same sampled pixel so the compiler can process a row
+// in parallel. Only the native candidate band uses the dimmer cuts.
+fn levels<const BYTES: usize>(out: &mut [u8], row: &[u8], refine: bool) {
+    let pixels = row.as_chunks::<BYTES>().0;
+    debug_assert_eq!(out.len(), pixels.len());
+    let convert = |pixel: &[u8; BYTES]| {
+        let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        let high = r.max(g).max(b);
+        let chroma = high - r.min(g).min(b);
+        let cut = |h, c| u8::from((a != 0) & (high >= h) & (chroma >= c));
+        let mask = if refine {
+            cut(82, 60) | (cut(125, 92) << 1) | (cut(140, 115) << 2) | (cut(110, 65) << 3)
+        } else {
+            cut(133, 81)
+                | (cut(155, 101) << 1)
+                | (cut(177, 139) << 2)
+                | (if BYTES == 4 { cut(165, 120) << 3 } else { 0 })
+        };
+        mask | (mask << 4)
+    };
+    // Flat backgrounds are common. Collapse only identical groups from
+    // this row, including alpha. Mixed groups still evaluate every sample.
+    let (blocks, tail) = out.as_chunks_mut::<16>();
+    let (source, rest) = pixels.as_chunks::<16>();
+    for (dst, block) in blocks.iter_mut().zip(source) {
+        if block.iter().all(|p| p == &block[0]) {
+            dst.fill(convert(&block[0]));
+        } else {
+            for i in 0..16 {
+                dst[i] = convert(&block[i]);
+            }
+        }
+    }
+    for (v, pixel) in tail.iter_mut().zip(rest) {
+        *v = convert(pixel);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Detector {
     levels: Vec<u8>,
@@ -458,47 +497,22 @@ impl Detector {
         let (cols, rows) = (w as usize / step, h as usize / step);
         let stride = cols + 2;
         self.levels.resize((rows + 2) * stride, 0);
-        self.levels.fill(0);
-        // Keep each chroma mask in the upper bits for scoring after the
-        // flood fill. Only the small candidate band uses the dimmer cuts.
-        for (y, row) in im
-            .as_raw()
-            .chunks_exact(w as usize * 4)
-            .step_by(step)
+        // The flood fill needs a zero border. Every interior byte is
+        // overwritten, including masked pixels and sub-threshold colors.
+        self.levels[..stride].fill(0);
+        self.levels[(rows + 1) * stride..].fill(0);
+        for (line, row) in self.levels[stride..]
+            .chunks_exact_mut(stride)
             .take(rows)
-            .enumerate()
+            .zip(im.as_raw().chunks_exact(w as usize * 4).step_by(step))
         {
-            let line = &mut self.levels[(y + 1) * stride + 1..][..cols];
-            for (v, pixel) in line.iter_mut().zip(row.chunks_exact(4).step_by(step)) {
-                let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
-                let high = r.max(g).max(b);
-                let chroma = high - r.min(g).min(b);
-                if refine {
-                    if a != 0 && high >= 82 && chroma >= 60 {
-                        let mask = 1u8
-                            | (u8::from(high >= 125 && chroma >= 92) << 1)
-                            | (u8::from(high >= 140 && chroma >= 115) << 2)
-                            | (u8::from(high >= 110 && chroma >= 65) << 3);
-                        *v = mask | (mask << 4);
-                    }
-                    continue;
-                }
-                if a == 0 || high < 133 || chroma < 81 {
-                    continue;
-                }
-                let mut mask = 1u8;
-                if high >= 155 && chroma >= 101 {
-                    mask |= 2;
-                }
-                if high >= 177 && chroma >= 139 {
-                    mask |= 4;
-                }
-                // Intermediate cut can separate an icon from equally bright
-                // foliage without losing its translucent tail.
-                if step == 1 && high >= 165 && chroma >= 120 {
-                    mask |= 8;
-                }
-                *v = mask | (mask << 4);
+            line[0] = 0;
+            line[stride - 1] = 0;
+            let out = &mut line[1..stride - 1];
+            if step == 2 {
+                levels::<8>(out, row, refine);
+            } else {
+                levels::<4>(out, row, refine);
             }
         }
         for bit in [2u8, 4, 1, 8] {
@@ -554,7 +568,7 @@ impl Detection {
         });
         if let Some(sequence) = row {
             let [l, t, w, h] = sequence.region(im.dimensions());
-            if (t..t + h).any(|y| (l..l + w).any(|x| im[(x, y)].0[3] == 0)) {
+            if !crate::image_match::visible_rect(im, [l, t, w, h]) {
                 self.conflict = Some("masked_prompt");
                 self.sequence = None;
             }

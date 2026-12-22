@@ -357,11 +357,13 @@ impl Logger {
         now: Instant,
         epoch: u64,
     ) -> io::Result<()> {
-        fs::create_dir_all(directory)?;
         let path = directory.join(LOG_FILE);
         let len = match fs::metadata(&path) {
             Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(directory)?;
+                0
+            }
             Err(e) => return Err(e),
         };
         let full = len.saturating_add(line.len() as u64) > LOG_FILE_LIMIT;

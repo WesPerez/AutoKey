@@ -66,12 +66,58 @@ pub(crate) fn rgb_frame(image: image::RgbaImage) -> screen_watch_detector::detec
         pixels: rgb.into_raw(),
     }
 }
-pub(crate) static MATCH_BUSY: once_cell::sync::Lazy<Arc<AtomicBool>> =
-    once_cell::sync::Lazy::new(|| Arc::new(AtomicBool::new(false)));
-struct MatchLease(Arc<AtomicBool>);
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+pub(crate) struct FrameWorker {
+    sender: parking_lot::Mutex<Option<std::sync::mpsc::SyncSender<Job>>>,
+}
+
+impl FrameWorker {
+    // The lease serializes admission. A rendezvous cannot queue a frame or
+    // lose it as an idle worker times out. A disconnected worker is replaced.
+    pub(crate) fn dispatch(
+        &self,
+        name: &'static str,
+        init: fn(),
+        work: impl FnOnce() + Send + 'static,
+    ) -> Result<()> {
+        let mut job: Job = Box::new(work);
+        let mut worker = self.sender.lock();
+        if let Some(sender) = worker.as_ref() {
+            match sender.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(
+                    std::sync::mpsc::TrySendError::Disconnected(pending)
+                    | std::sync::mpsc::TrySendError::Full(pending),
+                ) => job = pending,
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(0);
+        thread::Builder::new().name(name.into()).spawn(move || {
+            init();
+            job();
+            while let Ok(next) = receiver.recv_timeout(Duration::from_secs(5)) {
+                next();
+            }
+        })?;
+        *worker = Some(sender);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MatchGate {
+    pub busy: AtomicBool,
+    worker: FrameWorker,
+}
+
+pub(crate) static MATCH_GATE: once_cell::sync::Lazy<Arc<MatchGate>> =
+    once_cell::sync::Lazy::new(Arc::default);
+struct MatchLease(Arc<MatchGate>);
 impl Drop for MatchLease {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.busy.store(false, Ordering::Release);
     }
 }
 struct CancelMatch(Arc<AtomicBool>);
@@ -81,13 +127,14 @@ impl Drop for CancelMatch {
     }
 }
 pub(crate) fn run_detection<T: Send + 'static>(
-    gate: Arc<AtomicBool>,
+    gate: Arc<MatchGate>,
     work: impl FnOnce() -> T + Send + 'static,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<T> {
     loop {
         check()?;
         if gate
+            .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
@@ -95,18 +142,19 @@ pub(crate) fn run_detection<T: Send + 'static>(
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let lease = MatchLease(gate);
+    let lease = MatchLease(gate.clone());
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelMatch(cancelled.clone());
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("image-match".into())
-        .spawn(move || {
+    gate.worker.dispatch(
+        "image-match",
+        screen_watch_detector::detect::enter_background_work_mode,
+        move || {
             let _lease = lease;
-            screen_watch_detector::detect::enter_background_work_mode();
             let result = screen_watch_detector::detect::with_cancellation(cancelled, work);
             let _ = tx.send(result);
-        })?;
+        },
+    )?;
     loop {
         check()?;
         match rx.recv_timeout(Duration::from_millis(10)) {
@@ -120,10 +168,30 @@ pub(crate) fn run_detection<T: Send + 'static>(
     }
 }
 
+// Test groups of alpha bytes together, including odd-width row tails.
+// Alpha 1..254 is visible just like 255. RGB has no bearing on coverage.
+pub(crate) fn fully_visible(rgba: &[u8]) -> bool {
+    let (groups, tail) = rgba.as_chunks::<64>();
+    groups.iter().all(|group| {
+        let mut covered = false;
+        for pixel in group.chunks_exact(4) {
+            covered |= pixel[3] == 0;
+        }
+        !covered
+    }) && tail.chunks_exact(4).all(|pixel| pixel[3] != 0)
+}
+
+pub(crate) fn visible_rect(frame: &image::RgbaImage, [x, y, w, h]: [u32; 4]) -> bool {
+    (y..y + h).all(|row| {
+        let start = (row as usize * frame.width() as usize + x as usize) * 4;
+        fully_visible(&frame.as_raw()[start..start + w as usize * 4])
+    })
+}
+
 /// Derive maximal visible rectangles before matching. Splitting into overlapping
 /// bands preserves templates crossing an arbitrary partition boundary.
 fn visible_regions(frame: &image::RgbaImage) -> Result<Vec<[u32; 4]>> {
-    if frame.as_raw().chunks_exact(4).all(|pixel| pixel[3] != 0) {
+    if fully_visible(frame.as_raw()) {
         return Ok(vec![[0, 0, frame.width(), frame.height()]]);
     }
     let mut covered = Vec::<[u32; 4]>::new();
@@ -215,20 +283,15 @@ pub(crate) fn scan_visible(
 ) -> Result<Vec<(screen_watch_detector::detect::Match, bool)>> {
     anyhow::ensure!(frame.width() > 0 && frame.height() > 0, "截图为空");
     let monitor = mode == ScanMode::Monitor;
-    let full = [0, 0, frame.width(), frame.height()];
-    let mut previous_frame = None;
     let mut hits = if !monitor || previous.is_empty() {
         Vec::new()
     } else {
         prepared
-            .templates_at_previous(
-                previous_frame.insert(prepared.rgba_region(frame, full)),
-                previous,
-            )
+            .templates_at_previous_rgba(frame, previous)
             .into_iter()
             .filter(|hit| {
                 let [x, y, right, bottom] = hit.box_xyxy;
-                (y..bottom).all(|y| (x..right).all(|x| frame.get_pixel(x, y)[3] != 0))
+                visible_rect(frame, [x, y, right - x, bottom - y])
             })
             .map(|hit| (hit, false))
             .collect::<Vec<_>>()
@@ -246,10 +309,7 @@ pub(crate) fn scan_visible(
     }
     for [left, top, right, bottom] in visible {
         let rect = [left, top, right, bottom];
-        let cache = previous_frame
-            .take()
-            .filter(|_| rect == full)
-            .unwrap_or_else(|| prepared.rgba_region(frame, rect));
+        let cache = prepared.rgba_region(frame, rect);
         let found = if mode == ScanMode::Click && prepared.template_count() == 1 {
             prepared.click_templates(&cache)
         } else if !monitor {
@@ -307,6 +367,7 @@ pub(crate) fn record_miss(frame: &image::RgbaImage, workflow: bool) {
             return;
         }
         last[index] = Some(now);
+        drop(last);
         let directory = crate::config::app_directory().join("logs");
         let _ = std::fs::create_dir_all(&directory);
         let name = if workflow {
@@ -345,5 +406,44 @@ pub(crate) fn scan_delay(interval_ms: u32, elapsed: Duration, failed: bool) -> D
         interval
             .saturating_sub(elapsed)
             .max(Duration::from_millis(80))
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_fast_path_checks_all_alphas_including_partial_groups() {
+        for n in 1..66 {
+            let mut data = vec![0; 4 * n];
+            for (i, p) in data.chunks_exact_mut(4).enumerate() {
+                p[3] = (i + 1) as u8;
+            }
+            assert!(fully_visible(&data));
+            for x in 0..n {
+                data[x * 4 + 3] = 0;
+                assert!(!fully_visible(&data));
+                data[x * 4 + 3] = 255;
+            }
+        }
+    }
+    #[test]
+    fn isolated_worker_can_restart_after_its_channel_closes() {
+        let gate = Arc::new(MatchGate::default());
+        let run =
+            || run_detection(gate.clone(), || thread::current().id(), &mut || Ok(())).unwrap();
+        let first = run();
+        // Model the idle receive timeout without adding a five-second sleep.
+        let (closed, rx) = std::sync::mpsc::sync_channel(0);
+        drop(rx);
+        *gate.worker.sender.lock() = Some(closed);
+        assert_ne!(first, run());
+        for _ in 0..40 {
+            assert_eq!(
+                run_detection(gate.clone(), || 42, &mut || Ok(())).unwrap(),
+                42
+            );
+        }
     }
 }
