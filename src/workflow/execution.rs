@@ -125,6 +125,26 @@ impl Control<'_> {
     fn wait(&mut self, ms: u32) -> Result<()> {
         search::wait(Duration::from_millis(ms.into()), &mut || self.check())
     }
+
+    // Sample exactly once per press. The key interval and the step delay
+    // start after release, independently of how this task was launched.
+    fn finish_tap(&mut self, held: &mut HeldKeys, vk: u16) -> Result<()> {
+        let planned_ms = crate::direction::tap_ms(vk);
+        let pressed = Instant::now();
+        let wait = self.wait(planned_ms);
+        held.up(vk)?;
+        wait?;
+        if let Some((request, _)) = self.follow {
+            crate::logging::log_event(
+                "workflow_keyboard",
+                &format!(
+                    "event=tap_released nav_run={} planned_ms={planned_ms} actual_ms={} since_submit_ms={}",
+                    request.run, pressed.elapsed().as_millis(), request.submitted.elapsed().as_millis()
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
 // Focus handling belongs to execution. The editor never acquires a
@@ -247,7 +267,7 @@ const FOCUS_POLL: Duration = Duration::from_millis(100);
 struct Waiting {
     index: usize,
     since: Instant,
-    miss: Option<RgbaImage>,
+    miss: Option<Arc<RgbaImage>>,
 }
 impl Round {
     #[cfg(test)]
@@ -499,11 +519,13 @@ pub(super) fn execute_slice(
                 crate::logging::log_event(
                     "workflow_step",
                     &format!(
-                        "task_id={task_id} step={} kind={kind} event=started",
-                        index + 1
+                        "task_id={task_id} step={} kind={kind} event=started delay_ms={}",
+                        index + 1,
+                        step.delay_ms
                     ),
                 );
             }
+            let mut skipped_click = false;
             let key_receiver = || match clicked_recipient {
                 Some(recipient) => crate::input::AutomaticReceiver::for_recipient(
                     control.snapshot.target(),
@@ -581,9 +603,10 @@ pub(super) fn execute_slice(
                     mode,
                     hold_ms,
                 } => {
+                    let active_hold_ms = if *mode == KeyMode::Hold { *hold_ms } else { 0 };
                     crate::logging::log_event(
                         "workflow_keyboard",
-                        &format!("mode={mode:?} key_count={} interval_ms={interval_ms} hold_ms={hold_ms}", keys.len()),
+                        &format!("mode={mode:?} key_count={} interval_ms={interval_ms} hold_ms={active_hold_ms}", keys.len()),
                     );
                     last_match = None;
                     let receiver = key_receiver()?;
@@ -597,8 +620,7 @@ pub(super) fn execute_slice(
                                 held_keys.down(receiver, vk)
                             })?;
                             if *mode == KeyMode::Tap {
-                                control.wait(crate::direction::tap_ms(vk))?;
-                                held_keys.up(vk)?;
+                                control.finish_tap(&mut held_keys, vk)?;
                             }
                         }
                         if *mode == KeyMode::Tap || position + 1 < keys.len() {
@@ -647,13 +669,10 @@ pub(super) fn execute_slice(
                     } else {
                         for vk in parse_keys(value)? {
                             control.check()?;
-                            binding.with_current_target(&control.snapshot, |target| {
-                                receiver.down(target, vk, false)
+                            binding.with_current_target(&control.snapshot, |_| {
+                                held_keys.down(receiver, vk)
                             })?;
-                            let wait = control.wait(crate::direction::tap_ms(vk));
-                            let release = receiver.up(control.snapshot.target(), vk);
-                            release?;
-                            wait?;
+                            control.finish_tap(&mut held_keys, vk)?;
                             control.wait(*interval_ms)?;
                         }
                     }
@@ -771,6 +790,7 @@ pub(super) fn execute_slice(
                         }
                         last_match = None;
                         clicked_recipient = None;
+                        skipped_click = true;
                         let reason = if ambiguous {
                             "匹配不唯一"
                         } else {
@@ -813,14 +833,18 @@ pub(super) fn execute_slice(
                         .context("点击复核截图阶段失败")?;
                         ensure!(frame.dimensions() == size, "窗口尺寸已变化，请重新识图");
                         expected_size = Some(size);
-                        let hit =
-                            locate(&frame, prepared[found].as_ref().unwrap(), *region, || {
+                        let hit = locate(
+                            Arc::new(frame),
+                            prepared[found].as_ref().unwrap(),
+                            *region,
+                            || {
                                 control.check()?;
                                 platform::ensure_image_foreground(&snap, &ClickOptions::default())?;
                                 ensure!(Instant::now() <= deadline, "点击复核超时，请缩小搜索区域");
                                 Ok(())
-                            })?
-                            .context("点击前复核未匹配，已停止")?;
+                            },
+                        )?
+                        .context("点击前复核未匹配，已停止")?;
                         ensure!(!hit.ambiguous, "点击前复核有多个目标，已停止");
                         hit.center()
                     } else {
@@ -894,7 +918,7 @@ pub(super) fn execute_slice(
             crate::logging::log_event(
                 "workflow_step",
                 &format!(
-                    "task_id={task_id} step={} kind={kind} event=completed elapsed_ms={}",
+                    "task_id={task_id} step={} kind={kind} event=completed elapsed_ms={} skipped_click={skipped_click}",
                     index + 1,
                     step_started.elapsed().as_millis()
                 ),
@@ -946,11 +970,12 @@ impl Waiting {
             None => frame,
         };
         check()?;
-        if self.miss.as_ref() == Some(&search) {
+        if self.miss.as_deref() == Some(&search) {
             return Ok(None);
         }
         self.miss = None;
-        let hit = matcher.find(&search, check)?;
+        let search = Arc::new(search);
+        let hit = matcher.find_shared(search.clone(), check)?;
         if hit.is_none() {
             self.miss = Some(search);
         }

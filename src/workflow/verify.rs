@@ -42,7 +42,7 @@ impl Request {
             |frame, hit| (frame, hit),
         )?;
         let frames = search.frames;
-        let masked = frame.pixels().any(|p| p.0[3] == 0);
+        let masked = !crate::image_match::fully_visible(frame.as_raw());
         crate::logging::log_event("workflow_image_verify", &format!(
                 "matched={} candidate={:?} score={:?} center={:?} ambiguous={} frame={}x{} frames={frames} masked={masked} templates={} threshold={} region={:?} timeout_ms={} poll_ms={} elapsed_ms={}",
                 hit.is_some(), hit.as_ref().map(|h| h.candidate), hit.as_ref().map(|h| h.score), hit.as_ref().map(|h| h.center()),
@@ -106,6 +106,77 @@ mod tests {
             empty,
             frame,
         )
+    }
+
+    #[test]
+    fn repeated_misses_still_capture_and_recheck_pixels_errors_and_offsets() {
+        let (request, empty, target) = fixture(3000);
+        let spec = recognition::Recognition {
+            pictures: &request.pictures,
+            region: Some(Region {
+                x: 80,
+                y: 35,
+                width: 70,
+                height: 45,
+            }),
+            mode: request.mode,
+            threshold: request.threshold,
+            timeout_ms: Some(request.timeout_ms),
+            poll_ms: 1,
+        };
+        let matcher = spec.prepare(&mut 0, || Ok(())).unwrap();
+        let mut changed = empty.clone();
+        changed[(82, 37)][3] = 0;
+        let mut inputs = [
+            Ok(empty.clone()),
+            Ok(empty.clone()),
+            Ok(changed.clone()),
+            Ok(changed.clone()),
+            Err(anyhow::anyhow!("capture lost")),
+            Ok(changed),
+            Ok(target.clone()),
+        ]
+        .into_iter();
+        let mut search = search::Search::new(3000, false);
+        let mut notifications = 0;
+        let hit = search
+            .run(
+                &spec,
+                &matcher,
+                None,
+                || Ok(()),
+                |_| inputs.next().unwrap(),
+                |_, hit| {
+                    notifications += 1;
+                    hit
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.center(), (100, 51));
+        assert_eq!(
+            (
+                search.frames,
+                search.completed,
+                search.reused,
+                notifications
+            ),
+            (6, 6, 2, 6)
+        );
+        // Re-entering even this same search must start with a fresh observation.
+        let mut inputs = [empty.clone(), empty, target].into_iter();
+        search
+            .run(
+                &spec,
+                &matcher,
+                None,
+                || Ok(()),
+                |_| Ok(inputs.next().unwrap()),
+                |_, hit| hit,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((search.frames, search.completed, search.reused), (9, 9, 3));
     }
 
     #[test]

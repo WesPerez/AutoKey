@@ -33,6 +33,7 @@ pub(super) struct Search {
     extra: Option<Duration>,
     pub frames: u32,
     pub completed: u32,
+    pub reused: u32,
 }
 
 impl Search {
@@ -46,6 +47,7 @@ impl Search {
             deadline: Instant::now() + budget,
             frames: 0,
             completed: 0,
+            reused: 0,
             extra: (follow && timeout_ms > 0).then_some(budget.min(Duration::from_secs(3))),
         }
     }
@@ -59,10 +61,13 @@ impl Search {
         task_id: Option<u64>,
         mut check: impl FnMut() -> Result<()>,
         mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
-        mut observe: impl FnMut(RgbaImage, Option<vision::Hit>) -> T,
+        mut observe: impl FnMut(Arc<RgbaImage>, Option<vision::Hit>) -> T,
     ) -> Result<T> {
         let single = spec.timeout_ms.unwrap_or(0) == 0;
         let mut last = Evidence::Pending;
+        // Repeated polling still captures and checks the foreground each cycle.
+        // Only exact byte-for-byte misses are reusable within this call.
+        let mut last_miss: Option<Arc<RgbaImage>> = None;
         let mut stage = "poll";
         loop {
             check()?;
@@ -85,8 +90,8 @@ impl Search {
                         crate::logging::log_event(
                             "workflow_image",
                             &format!(
-                                "event=deadline stage={stage} frames={} completed={} verified_miss={}",
-                                self.frames, self.completed, matches!(last, Evidence::Miss(_))
+                                "event=deadline stage={stage} frames={} completed={} reused={} verified_miss={}",
+                                self.frames, self.completed, self.reused, matches!(last, Evidence::Miss(_))
                             ),
                         );
                     }
@@ -114,8 +119,17 @@ impl Search {
                 }
                 Ok(frame) => {
                     self.frames += 1;
+                    let frame = Arc::new(frame);
                     stage = "match";
-                    match locate(&frame, matcher, spec.region, &mut bounded) {
+                    let matched = if last_miss.take().as_deref() == Some(frame.as_ref()) {
+                        bounded().map(|_| {
+                            self.reused += 1;
+                            None
+                        })
+                    } else {
+                        locate(frame.clone(), matcher, spec.region, &mut bounded)
+                    };
+                    match matched {
                         Ok(hit) => Ok((frame, hit)),
                         Err(error)
                             if error.is::<ImageTimeout>()
@@ -129,6 +143,9 @@ impl Search {
             };
             // A control error from inside the read must propagate before
             // checking again: the stop flag alone loses the focus-loss reason.
+            if observed.is_err() {
+                last_miss = None;
+            }
             match observed {
                 Err(error) if error.is::<ImageTimeout>() => continue,
                 Err(error) => {
@@ -153,10 +170,11 @@ impl Search {
                 Ok((frame, hit)) => {
                     check()?;
                     self.completed += 1;
-                    let observed = observe(frame, hit);
+                    let observed = observe(frame.clone(), hit);
                     if hit.is_some() || single {
                         return Ok(observed);
                     }
+                    last_miss = (frame.len() <= 32 * 1024 * 1024).then_some(frame);
                     last = Evidence::Miss(observed);
                 }
             }

@@ -19,7 +19,7 @@ pub fn tap_ms(vk: u16) -> u32 {
     if arrow(vk) {
         55
     } else {
-        12
+        fastrand::u32(30..=50)
     }
 }
 pub fn owner() -> u64 {
@@ -339,6 +339,19 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn workflow_taps_draw_a_new_duration_per_press() {
+        fastrand::seed(731);
+        for vk in [0x74, 0x56] {
+            let samples = std::array::from_fn::<_, 256, _>(|_| tap_ms(vk));
+            assert_eq!(samples.iter().min(), Some(&30));
+            assert_eq!(samples.iter().max(), Some(&50));
+        }
+        for vk in [LEFT, UP, RIGHT, DOWN] {
+            assert_eq!(tap_ms(vk), 55);
+        }
+    }
+
+    #[test]
     fn route_is_owned_and_only_arrows_leave_message_path() {
         let root = HiddenWindow::create(Default::default());
         let child = HiddenWindow::create(root.0);
@@ -348,7 +361,7 @@ mod tests {
         let r = AutomaticReceiver::for_run(b);
         OBSERVER.with_borrow_mut(|o| *o = Some(record));
         for k in [65, JUMP, 90, 0x60, 0x70] {
-            assert_eq!(tap_ms(k), 12);
+            assert!((30..=50).contains(&tap_ms(k)));
             r.down(b, k, false).unwrap();
             r.up(b, k).unwrap();
             assert_eq!(child.key_message().unwrap().wParam.0, k as usize);

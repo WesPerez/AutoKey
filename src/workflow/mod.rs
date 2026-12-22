@@ -412,7 +412,7 @@ impl Picture {
         limits.max_image_height = Some(side);
         limits.max_alloc = Some(allocation);
         reader.limits(limits);
-        Ok(reader.decode()?.to_rgba8())
+        Ok(reader.decode()?.into_rgba8())
     }
 }
 

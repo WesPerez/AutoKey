@@ -1361,7 +1361,10 @@ impl Editor {
                 hold_ms,
             } => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(mode, KeyMode::Tap, "按一下");
+                    ui.selectable_value(mode, KeyMode::Tap, "按一下")
+                        .on_hover_text(
+                        "普通键每次按住 30～50 毫秒，方向键固定 55 毫秒。松开后再计算按键间隔。",
+                    );
                     ui.selectable_value(mode, KeyMode::Hold, "按住后松开");
                     ui.selectable_value(mode, KeyMode::Down, "按下不松开");
                     ui.selectable_value(mode, KeyMode::Up, "松开");

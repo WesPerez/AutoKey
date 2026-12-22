@@ -132,6 +132,15 @@ fn recorded_keys_use_down_up_and_hold_for_requested_duration() {
                 step(vec![0x44], KeyMode::Down, 1000),
                 step(vec![0x45], KeyMode::Tap, 1000),
                 step(vec![0x44], KeyMode::Up, 1000),
+                Step {
+                    enabled: true,
+                    delay_ms: 0,
+                    action: Action::Keys {
+                        value: "F5 V".into(),
+                        text: false,
+                        interval_ms: 10,
+                    },
+                },
                 step(vec![0x46], KeyMode::Down, 1000),
             ],
         },
@@ -143,7 +152,8 @@ fn recorded_keys_use_down_up_and_hold_for_requested_duration() {
         0,
     );
     assert!(outcome.result.is_ok(), "{:?}", outcome.result);
-    assert!(started.elapsed() >= Duration::from_millis(70));
+    // Three recorded taps, two legacy taps with an interval, one explicit hold.
+    assert!(started.elapsed() >= Duration::from_millis(5 * 30 + 2 * 10 + 70));
     let events: Vec<_> = std::iter::from_fn(|| root.key_message())
         .map(|m| (m.message, m.wParam.0))
         .collect();
@@ -160,6 +170,10 @@ fn recorded_keys_use_down_up_and_hold_for_requested_duration() {
             (WM_KEYDOWN, 0x45),
             (WM_KEYUP, 0x45),
             (WM_KEYUP, 0x44),
+            (WM_KEYDOWN, 0x74),
+            (WM_KEYUP, 0x74),
+            (WM_KEYDOWN, 0x56),
+            (WM_KEYUP, 0x56),
             (WM_KEYDOWN, 0x46),
             (WM_KEYUP, 0x46)
         ]
@@ -1017,7 +1031,7 @@ fn native_text_capture_match_click() {
             height: 25,
         };
         let roi_hit = locate(
-            &duplicate,
+            Arc::new(duplicate.clone()),
             &vision::Matcher::prepare(&prepared, 950).unwrap(),
             Some(roi),
             || Ok(()),

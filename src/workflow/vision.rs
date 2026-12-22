@@ -1,7 +1,7 @@
 //! Both monitoring and workflow recognition use the Screen Watch detector.
 //! A multi-image step chooses the strongest alternative across all visible regions.
 use super::MatchMode;
-use crate::image_match::{rgb_frame, run_detection, MATCH_BUSY};
+use crate::image_match::{rgb_frame, run_detection, MATCH_GATE};
 use anyhow::{ensure, Result};
 use image::RgbaImage;
 use screen_watch_detector::detect::{PreparedDetector, RgbFrame};
@@ -26,6 +26,7 @@ impl Hit {
     }
 }
 
+#[derive(Clone)]
 pub struct Template {
     rgb: RgbFrame,
 }
@@ -77,35 +78,52 @@ impl Matcher {
     pub fn prepare(templates: &[Template], threshold: u16) -> Result<Self> {
         Self::for_mode(templates, threshold, MatchMode::Unique)
     }
+    #[cfg(test)]
     pub(super) fn for_mode(
         templates: &[Template],
         threshold: u16,
         mode: MatchMode,
     ) -> Result<Self> {
+        Self::from_templates(templates.to_vec(), threshold, mode)
+    }
+    pub(super) fn from_templates(
+        templates: Vec<Template>,
+        threshold: u16,
+        mode: MatchMode,
+    ) -> Result<Self> {
+        let count = templates.len();
         let prepared = crate::image_match::prepare(
             templates
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(i, t)| (i as u64 + 1, t.rgb.clone())),
+                .map(|(i, t)| (i as u64 + 1, t.rgb)),
             threshold,
         )?
         .ok_or_else(|| anyhow::anyhow!("请添加识图模板"))?;
         Ok(Self {
             prepared,
-            count: templates.len(),
+            count,
             mode,
         })
     }
     pub fn len(&self) -> usize {
         self.count
     }
+    #[cfg(test)]
     pub fn find(
         &self,
         image: &RgbaImage,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Hit>> {
+        self.find_shared(Arc::new(image.clone()), check)
+    }
+
+    pub(super) fn find_shared(
+        &self,
+        frame: Arc<RgbaImage>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Option<Hit>> {
         check()?;
-        let frame = image.clone();
         let prepared = self.prepared.clone();
         let unique = self.mode == MatchMode::Unique;
         use crate::image_match::ScanMode;
@@ -115,8 +133,8 @@ impl Matcher {
             ScanMode::Presence
         };
         let hits = run_detection(
-            MATCH_BUSY.clone(),
-            move || crate::image_match::scan_visible(&prepared, &frame, mode, &[]),
+            MATCH_GATE.clone(),
+            move || crate::image_match::scan_visible(&prepared, frame.as_ref(), mode, &[]),
             &mut check,
         )??;
         let hits = hits.into_iter().map(|(h, ambiguous)| Hit {

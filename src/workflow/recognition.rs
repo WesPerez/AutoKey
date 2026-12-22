@@ -140,7 +140,7 @@ impl Recognition<'_> {
         check: impl FnMut() -> Result<()>,
     ) -> Result<vision::Matcher> {
         let templates = self.templates(pixels, check)?;
-        vision::Matcher::for_mode(&templates, self.threshold, self.mode)
+        vision::Matcher::from_templates(templates, self.threshold, self.mode)
     }
 }
 
@@ -177,19 +177,17 @@ impl Region {
 }
 
 pub(super) fn locate(
-    frame: &RgbaImage,
+    frame: Arc<RgbaImage>,
     matcher: &vision::Matcher,
     region: Option<Region>,
-    mut check: impl FnMut() -> Result<()>,
+    check: impl FnMut() -> Result<()>,
 ) -> Result<Option<vision::Hit>> {
-    let cropped;
     let (search, ox, oy) = if let Some(r) = region {
-        cropped = r.crop(frame)?;
-        (&cropped, r.x, r.y)
+        (Arc::new(r.crop(&frame)?), r.x, r.y)
     } else {
         (frame, 0, 0)
     };
-    let mut hit = matcher.find(search, &mut check)?;
+    let mut hit = matcher.find_shared(search, check)?;
     if let Some(hit) = &mut hit {
         hit.x += ox;
         hit.y += oy;
