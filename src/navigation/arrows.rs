@@ -4,12 +4,18 @@ use super::vision::Rect;
 use crate::direction::{DOWN, LEFT, RIGHT, UP};
 use image::RgbaImage;
 
+mod rotation;
+pub(super) use rotation::Confirmation;
+
 const SIDE: usize = 32;
 const MAX_CANDIDATES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Arrow {
     pub key: u16,
+    /// Clockwise degrees from the positive x-axis. A long arrow has no
+    /// answer until its motion has been observed across several frames.
+    pub angle: Option<f32>,
     pub bounds: Rect,
     pub score: u8,
     pub margin: u8,
@@ -22,7 +28,21 @@ impl Arrow {
         self.bounds[1] + self.bounds[3] / 2
     }
     fn size(&self) -> u32 {
-        self.bounds[2].max(self.bounds[3])
+        let extent = self.bounds[2].max(self.bounds[3]);
+        // A spinning arrow has a longer stem than its stationary neighbours.
+        // Compare their icon sizes, not the length of the extended stem.
+        if self.angle.is_some() {
+            extent * 3 / 4
+        } else {
+            extent
+        }
+    }
+    fn same_symbol(&self, other: &Self) -> bool {
+        match (self.angle, other.angle) {
+            (Some(_), Some(_)) => true,
+            (None, None) => self.key == other.key,
+            _ => false,
+        }
     }
     fn overlaps(&self, other: &Self) -> bool {
         let reach = self.size().min(other.size()) * 2 / 5;
@@ -49,9 +69,12 @@ impl Sequence {
     pub fn min_score(self) -> u8 {
         self.0.iter().map(|a| a.score).min().unwrap_or(0)
     }
+    pub fn rotating(self) -> bool {
+        self.0.iter().any(|a| a.angle.is_some())
+    }
     pub fn agrees(self, other: Self) -> bool {
         self.0.iter().zip(other.0).all(|(a, b)| {
-            a.key == b.key
+            a.same_symbol(&b)
                 && a.x().abs_diff(b.x()) <= a.size() / 2
                 && a.y().abs_diff(b.y()) <= a.size() * 2 / 3
                 && a.size().abs_diff(b.size()) <= a.size() / 2
@@ -115,6 +138,8 @@ impl Detection {
     pub fn reason(&self) -> &'static str {
         if let Some(reason) = self.conflict {
             reason
+        } else if self.sequence.is_some_and(Sequence::rotating) {
+            "rotating"
         } else if self.sequence.is_some() {
             "matched"
         } else if self.components == 0 {
@@ -156,7 +181,7 @@ impl Detection {
         let mut selected: Vec<Arrow> = Vec::new();
         for a in self.candidates.drain(..) {
             if let Some(old) = selected.iter().find(|b| b.overlaps(&a)) {
-                if old.key != a.key && old.score - a.score <= 5 {
+                if !old.same_symbol(&a) && old.score - a.score <= 5 {
                     self.conflict = Some("orientation_conflict");
                 }
             } else {
@@ -402,6 +427,7 @@ impl Detector {
                 result.candidates.push(Arrow {
                     bounds,
                     key: KEYS[d],
+                    angle: None,
                     score: (score / 10) as u8,
                     margin: (margin / 10) as u8,
                 });
@@ -416,8 +442,18 @@ impl Detector {
             return self.native(im);
         }
         let coarse = self.search(im, 2, false);
-        if coarse.conflict.is_some()
-            || coarse.sequence.is_some()
+        // A two-pixel sample grid can lose a shoulder and reverse the
+        // apparent tip. Require a native read for ambiguous spinning icons.
+        let rotating = coarse.candidates.iter().any(|a| a.angle.is_some());
+        let recheck_angle = rotating
+            && (coarse.conflict == Some("orientation_conflict")
+                || coarse
+                    .candidates
+                    .iter()
+                    .any(|a| a.angle.is_some() && a.margin < 14));
+        if (coarse.conflict.is_some()
+            && !(rotating && coarse.conflict == Some("orientation_conflict")))
+            || (coarse.sequence.is_some() && !recheck_angle)
             || !(1..=4).contains(&coarse.candidates.len())
         {
             return coarse;
@@ -435,12 +471,15 @@ impl Detector {
             a.bounds[1] += y;
         }
         details.components += coarse.components;
+        if details.sequence.is_none() && coarse.conflict.is_some() && details.conflict.is_none() {
+            details.conflict = coarse.conflict;
+        }
         if let Some(seq) = &mut details.sequence {
             seq.offset(0, y);
             if !coarse
                 .candidates
                 .iter()
-                .all(|old| seq.0.iter().any(|a| a.overlaps(old) && a.key == old.key))
+                .all(|old| seq.0.iter().any(|a| a.overlaps(old) && a.same_symbol(old)))
             {
                 details.conflict = Some("scale_conflict");
                 details.sequence = None;
@@ -473,7 +512,7 @@ impl Detector {
             if found
                 .candidates
                 .iter()
-                .any(|b| b.overlaps(&a) && b.key != a.key)
+                .any(|b| b.overlaps(&a) && !b.same_symbol(&a))
             {
                 found.conflict = Some("orientation_conflict");
             }
@@ -486,6 +525,59 @@ impl Detector {
         }
         found.check_coverage(im);
         found
+    }
+
+    fn scan_components(
+        &mut self,
+        im: &RgbaImage,
+        step: usize,
+        bit: u8,
+        allow_long: bool,
+        result: &mut Detection,
+    ) {
+        let cols = im.width() as usize / step;
+        let rows = im.height() as usize / step;
+        let stride = cols + 2;
+        let mut at = 0;
+        while let Some(first) = super::vision::next_component(&self.levels, at, bit) {
+            at = first + 1;
+            let (bounds @ [x, y, w, h], count) = self.component(first, stride, bit);
+            if x == 0
+                || y == 0
+                || x + w >= cols as u32
+                || y + h >= rows as u32
+                || w.max(h) * step as u32 > 240
+            {
+                continue;
+            }
+            let area = (w * h) as usize;
+            let regular = w.min(h) * step as u32 >= 16
+                && w.max(h) * 10 <= w.min(h) * 16
+                && (31 * area..=81 * area).contains(&(count * 100));
+            let long = allow_long
+                && w.min(h) >= 7
+                && w.min(h) * step as u32 >= 12
+                && w.max(h) * 10 <= w.min(h) * 27
+                && (29 * area..=64 * area).contains(&(count * 100));
+            if !regular && !long {
+                continue;
+            }
+            result.components += 1;
+            if result.components > 2048 || result.candidates.len() >= MAX_CANDIDATES {
+                result.conflict = Some("candidate_limit");
+                result.candidates.clear();
+                return;
+            }
+            if long {
+                if let Some(arrow) = self.long_arrow(im, bounds, stride, step, bit) {
+                    result.candidates.push(arrow);
+                    continue;
+                }
+            }
+            if regular {
+                self.classify(im, bounds, bit, stride, step, result);
+            }
+        }
     }
 
     fn search(&mut self, im: &RgbaImage, step: usize, refine: bool) -> Detection {
@@ -525,34 +617,18 @@ impl Detector {
                     break;
                 }
             }
-            let mut at = 0;
-            while let Some(first) = super::vision::next_component(&self.levels, at, bit) {
-                at = first + 1;
-                let (bounds, count) = self.component(first, stride, bit);
-                let [x, y, dx, dy] = bounds;
-                if dx.min(dy) * (step as u32) < 16
-                    || dx.max(dy) * (step as u32) > 240
-                    || 10 * dx.max(dy) > 16 * dx.min(dy)
-                    || count * 100 < (dx * dy) as usize * 31
-                    || count * 100 > (dx * dy) as usize * 81
-                    || x == 0
-                    || y == 0
-                    || x + dx >= cols as u32
-                    || y + dy >= rows as u32
-                {
-                    continue;
-                }
-                result.components += 1;
-                if result.components > 2048 || result.candidates.len() >= MAX_CANDIDATES {
-                    result.conflict = Some("candidate_limit");
-                    result.candidates.clear();
-                    return result;
-                }
-                self.classify(im, bounds, bit, stride, step, &mut result);
+            // Look for long arrows on a hue-independent cut even when the
+            // other symbols make up a static row. A fifth symbol must veto it.
+            self.scan_components(im, step, bit, bit == 4 && !refine, &mut result);
+            if result.conflict.is_some() {
+                return result;
             }
         }
         if result.sequence.is_none() && result.conflict.is_none() {
             result.resolve();
+        }
+        if !refine && result.conflict.is_none() && result.sequence.is_none() {
+            self.find_rotating(im, step, &mut result);
         }
         result.check_coverage(im);
         result

@@ -13,6 +13,11 @@ const SEQUENCE: [u16; 4] = [keys::LEFT, keys::UP, keys::UP, keys::DOWN];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Normal,
+    Rotating,
+    ManualDuringRotation,
+    ReturnedRotating,
+    RotatingPreview,
+    SecondRowBeforeSend,
     FollowMiss,
     CaptureFailed,
     FollowLostFocus,
@@ -57,6 +62,7 @@ pub(super) struct Prompt {
     binding: Arc<WindowBinding>,
     tasks: Tasks,
     scans: usize,
+    animated_frames: usize,
     events: Vec<(u16, bool)>,
 }
 impl Case {
@@ -94,7 +100,9 @@ impl Prompt {
             }
             return;
         }
-        if self.case == Case::PromptReturned && self.events.len() == 2 {
+        if matches!(self.case, Case::PromptReturned | Case::ReturnedRotating)
+            && self.events.len() == 2
+        {
             self.between_frames += 1;
         }
         if self.case == Case::EditedWhileWaiting && events == 0 && self.between_frames == 0 {
@@ -171,7 +179,7 @@ impl Prompt {
     }
     pub fn capture(&mut self) -> Result<RgbaImage> {
         self.scans += 1;
-        if self.case != Case::Preview {
+        if !matches!(self.case, Case::Preview | Case::RotatingPreview) {
             assert!(self.events.len() == 2 || self.events.len() == 4);
             for pair in self.events.chunks_exact(2) {
                 assert_eq!(pair, [(self.collect, false), (self.collect, true)]);
@@ -182,6 +190,30 @@ impl Prompt {
             assert!(!self.gate.automatic_paused());
         }
         match self.case {
+            Case::ReturnedRotating if self.between_frames < 2 => {
+                return Ok(prompt(&SEQUENCE[..2]));
+            }
+            Case::Rotating
+            | Case::ManualDuringRotation
+            | Case::ReturnedRotating
+            | Case::RotatingPreview
+            | Case::SecondRowBeforeSend => {
+                self.animated_frames += 1;
+                if self.case == Case::ManualDuringRotation && self.scans == 9 {
+                    crate::release_recovery::passed_input(keys::LEFT, true);
+                    crate::release_recovery::passed_input(keys::LEFT, false);
+                }
+                // First and last slots reverse six samples apart. The first
+                // is no longer pointing left when the last one is resolved.
+                let tick = self.animated_frames as i32 - 1;
+                let mut page = RgbaImage::from_pixel(470, 370, image::Rgba([23, 44, 74, 255]));
+                let row = arrows::tests::staggered(SEQUENCE, 0b1001, tick, 1.);
+                image::imageops::replace(&mut page, &row, 50, 145);
+                if self.case == Case::SecondRowBeforeSend && tick >= 13 {
+                    image::imageops::replace(&mut page, &row, 50, 5);
+                }
+                return Ok(page);
+            }
             Case::NoPrompt => return Ok(prompt(&[])),
             Case::EmptyRetry if self.events.len() == 2 => {
                 // Visible background features, no valid arrow before the second press.
@@ -236,9 +268,23 @@ impl Prompt {
         Ok(prompt(&SEQUENCE))
     }
 }
+#[test]
+#[ignore = "isolated navigation output lease and hidden scheduler window"]
+fn rotating_collection_preview_retry_and_manual_takeover() {
+    keys::OBSERVER.with_borrow_mut(|v| *v = Some(observe));
+    exercise_cases(&[
+        Case::Rotating,
+        Case::RotatingPreview,
+        Case::ManualDuringRotation,
+        Case::ReturnedRotating,
+        Case::SecondRowBeforeSend,
+    ]);
+    crate::logging::flush_navigation();
+    keys::OBSERVER.with_borrow_mut(|v| *v = None);
+}
+
 pub(super) fn exercise() {
-    let _lock = workflow::scheduler::TEST_LOCK.lock();
-    for case in [
+    exercise_cases(&[
         Case::Normal,
         Case::FollowMiss,
         Case::CaptureFailed,
@@ -272,7 +318,12 @@ pub(super) fn exercise() {
         Case::GlobalStop,
         Case::LongDelay,
         Case::LostAtArrival,
-    ] {
+    ]);
+}
+
+fn exercise_cases(cases: &[Case]) {
+    let _lock = workflow::scheduler::TEST_LOCK.lock();
+    for &case in cases {
         let win = HiddenWindow::create(Default::default());
         // Hidden windows have no message pump during navigation. Make an
         // actual miss and an unavailable frame deterministic on all systems.
@@ -445,6 +496,7 @@ pub(super) fn exercise() {
                     binding: binding.clone(),
                     tasks: tasks.clone(),
                     scans: 0,
+                    animated_frames: 0,
                     events: vec![],
                 }),
                 ..Default::default()
@@ -459,7 +511,18 @@ pub(super) fn exercise() {
                 tap: 20,
                 jump,
                 collect: (case != Case::NoCollect).then_some(collect),
-                arrow_timeout: if case == Case::Normal { 1600 } else { 650 },
+                arrow_timeout: if matches!(
+                    case,
+                    Case::Normal
+                        | Case::Rotating
+                        | Case::ReturnedRotating
+                        | Case::RotatingPreview
+                        | Case::SecondRowBeforeSend
+                ) {
+                    1600
+                } else {
+                    650
+                },
                 collect_retries: if case == Case::Incomplete { 0 } else { 1 },
                 follow: Some(id),
                 ..Default::default()
@@ -513,7 +576,7 @@ pub(super) fn exercise() {
                 }
             })
         });
-        let result = if case == Case::Preview {
+        let result = if matches!(case, Case::Preview | Case::RotatingPreview) {
             worker.scan_prompt().map(|s| s.text())
         } else if matches!(
             case,
@@ -650,6 +713,8 @@ pub(super) fn exercise() {
         let success = matches!(
             case,
             Case::Normal
+                | Case::Rotating
+                | Case::ReturnedRotating
                 | Case::FollowMiss
                 | Case::CaptureFailed
                 | Case::FollowLostFocus
@@ -669,7 +734,11 @@ pub(super) fn exercise() {
         );
         assert_eq!(
             result.is_ok(),
-            success || matches!(case, Case::NoCollect | Case::Preview),
+            success
+                || matches!(
+                    case,
+                    Case::NoCollect | Case::Preview | Case::RotatingPreview
+                ),
             "{result:?} {case:?}"
         );
         SIM.with_borrow(|s| {
@@ -677,19 +746,33 @@ pub(super) fn exercise() {
             let p = s.collection.as_ref().unwrap();
             if matches!(
                 case,
-                Case::NoCollect | Case::NoJump | Case::Preview | Case::LostAtArrival
+                Case::NoCollect
+                    | Case::NoJump
+                    | Case::Preview
+                    | Case::RotatingPreview
+                    | Case::LostAtArrival
             ) {
                 if case == Case::LostAtArrival {
                     assert_eq!(s.frames, 6);
                 }
                 assert!(s.events.is_empty());
-                if case != Case::Preview {
+                if case == Case::RotatingPreview {
+                    assert_eq!(
+                        worker.state.lock().prompts[0].sequence.unwrap().keys(),
+                        SEQUENCE
+                    );
+                    assert_eq!(p.animated_frames, 15);
+                } else if case != Case::Preview {
                     assert_eq!(p.scans, 0);
                 }
             } else if success || case == Case::LongDelay {
                 assert_eq!(p.events.len(), if case.retries() { 12 } else { 10 });
                 assert_eq!(worker.state.lock().sent, 4);
-                if case.retries() || case == Case::PromptReturned {
+                if matches!(case, Case::Rotating | Case::ReturnedRotating) {
+                    assert_eq!(p.animated_frames, 15, "14 poses plus full-client recheck");
+                    let state = worker.state.lock();
+                    assert_eq!(state.prompts[0].sequence.unwrap().keys(), SEQUENCE);
+                } else if case.retries() || case == Case::PromptReturned {
                     assert!(p.scans >= 4);
                 } else {
                     assert_eq!(p.scans, if case == Case::Normal { 5 } else { 2 });
@@ -704,6 +787,10 @@ pub(super) fn exercise() {
                 assert_eq!(p.events.len(), if case == Case::CancelKey { 6 } else { 4 });
                 assert_eq!(worker.state.lock().sent, 1);
             } else {
+                if case == Case::SecondRowBeforeSend {
+                    assert!(p.animated_frames >= 15);
+                    assert!(worker.state.lock().prompts[0].sequence.is_none());
+                }
                 assert_eq!(
                     p.events.len(),
                     if matches!(case, Case::Exhausted | Case::ManualAfterTimeout) {
@@ -715,7 +802,10 @@ pub(super) fn exercise() {
                 assert_eq!(worker.state.lock().sent, 0);
             }
         });
-        if matches!(case, Case::ManualAnswer | Case::ManualDuringSequence) {
+        if matches!(
+            case,
+            Case::ManualAnswer | Case::ManualDuringSequence | Case::ManualDuringRotation
+        ) {
             assert!(result
                 .unwrap_err()
                 .to_string()

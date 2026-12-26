@@ -47,6 +47,9 @@ if not "%errorlevel%"=="0" exit /b 1
 cargo test --locked -p AutoKey navigation::tests::recovery::recovery_rearms_after_occlusion_and_repeated_stalls_unless_stopped -- --ignored --exact
 if not "%errorlevel%"=="0" exit /b 1
 
+echo Checking rotating arrow confirmation and manual takeover...
+cargo test --locked -p AutoKey navigation::tests::series::rotating_collection_preview_retry_and_manual_takeover -- --ignored --exact
+if not "%errorlevel%"=="0" exit /b 1
 echo Building release executable...
 cargo build --locked --release
 if not "%errorlevel%"=="0" exit /b 1

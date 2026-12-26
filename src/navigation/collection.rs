@@ -1,7 +1,6 @@
-//! The whole-client detector is only alive between a collection key-up and
-//! confirmation, or while the user explicitly runs a read-only preview.
+//! Scan only between a collection key-up and confirmation, or during preview.
 use super::*;
-use arrows::{Detection, Detector, Sequence};
+use arrows::{Confirmation, Detection, Detector, Sequence};
 use image::RgbaImage;
 
 #[derive(Clone, Debug)]
@@ -11,8 +10,11 @@ pub(super) struct Reading {
 }
 impl Reading {
     pub fn new(result: &Detection) -> Self {
-        let note = if let Some(s) = result.sequence {
+        let sequence = result.sequence.filter(|s| !s.rotating());
+        let note = if let Some(s) = sequence {
             format!("最低匹配 {}%", s.min_score())
+        } else if result.sequence.is_some() {
+            "检测到旋转箭头，需连续画面判断回摆方向".into()
         } else if result.conflict == Some("masked_prompt") {
             "方向区域有遮挡，请保持可见".into()
         } else if result.conflict.is_some() {
@@ -20,10 +22,7 @@ impl Reading {
         } else {
             format!("候选 {} 个，未找到完整一组", result.candidates.len())
         };
-        Self {
-            sequence: result.sequence,
-            note,
-        }
+        Self { sequence, note }
     }
     pub fn log(
         &self,
@@ -84,6 +83,29 @@ enum Scan {
     Confirmed(Sequence),
     Timeout { note: String, retryable: bool },
 }
+
+// Keep the full width so another symbol on the same row is never cropped
+// away. Recheck the whole client before accepting any tracked answer.
+struct PromptFrame {
+    image: RgbaImage,
+    client: (u32, u32),
+    top: u32,
+}
+
+fn capture_region(size: (u32, u32), tracking: Option<(Sequence, (u32, u32))>) -> Rect {
+    let (width, height) = size;
+    if let Some((seq, old)) = tracking {
+        if size == old {
+            let [_, y, _, h] = seq.region(size);
+            // Overscan both edges. A diagonal shaft can become vertical
+            // between captures, increasing the height of its bounding box.
+            let top = y.saturating_sub(h / 2);
+            return [0, top, width, (y + h + h / 2).min(height) - top];
+        }
+    }
+    [0, 0, width, height]
+}
+
 #[derive(Default)]
 struct Evidence {
     partial: u32,
@@ -109,9 +131,12 @@ impl Evidence {
         }
     }
     fn timeout(&self, last: String) -> Scan {
-        let retryable = !self.conflict && self.partial >= 2;
+        let rotating = self.complete.is_some_and(Sequence::rotating);
+        let retryable = !self.conflict && !rotating && self.partial >= 2;
         let note = if self.conflict {
             format!("扫描期间有冲突或遮挡，取消重试 · {last}")
+        } else if rotating {
+            "旋转箭头的回摆方向未全部确认".into()
         } else if self.complete.is_some() {
             "曾识别四个方向，未连续两帧确认".into()
         } else if retryable && self.peak == 4 {
@@ -144,17 +169,31 @@ fn retry_position_matches(arrival: &Scene, current: &Scene, origin: Point, targe
 }
 
 impl Worker {
-    fn prompt_image(&self) -> Result<RgbaImage> {
+    fn prompt_image(&self, tracking: Option<(Sequence, (u32, u32))>) -> Result<PromptFrame> {
         #[cfg(not(test))]
-        {
-            let target = self.snap.target();
-            let (w, h) = platform::client_size(target)?;
-            platform::navigation_frame(target, Some([0, 0, w, h]))
-        }
+        let client = platform::client_size(self.snap.target())?;
         #[cfg(test)]
-        {
-            tests::capture_prompt()
-        }
+        let full = tests::capture_prompt()?;
+        #[cfg(test)]
+        let client = full.dimensions();
+        let region @ [_, top, _, _] = capture_region(client, tracking);
+        #[cfg(not(test))]
+        let image = {
+            let target = self.snap.target();
+            let frame = platform::navigation_frame(target, Some(region))?;
+            ensure!(
+                platform::client_size(target)? == client,
+                "方向识别期间窗口尺寸变化"
+            );
+            frame
+        };
+        #[cfg(test)]
+        let image = if full.height() == region[3] {
+            full
+        } else {
+            image::imageops::crop_imm(&full, 0, top, client.0, region[3]).to_image()
+        };
+        Ok(PromptFrame { image, client, top })
     }
     pub(super) fn scan_prompt(&mut self) -> Result<Sequence> {
         match self.scan(ScanMode::Preview, &mut Detector::default(), || Ok(()))? {
@@ -174,7 +213,8 @@ impl Worker {
         let mut last_log = None;
         let start = Instant::now();
         let budget = Duration::from_millis(self.options.arrow_timeout);
-        let mut previous: Option<(Sequence, (u32, u32))> = None;
+        let mut confirmation = Confirmation::default();
+        let mut tracking = None;
         let mut reason = String::from("没有读到完整画面");
         self.status(match mode {
             ScanMode::Preview => "正在识别窗口方向 · 仅预览",
@@ -190,21 +230,29 @@ impl Worker {
             samples += 1;
             self.frames += 1;
             let begin = Instant::now();
-            let image = self.prompt_image();
-            let grabbed = begin.elapsed();
+            let image = self.prompt_image(tracking.take());
+            let captured = Instant::now();
+            let grabbed = captured.duration_since(begin);
             self.check(active)?;
             check_input()?;
             match image {
-                Ok(im) => {
-                    let size = im.dimensions();
+                Ok(PromptFrame {
+                    image: im,
+                    client: size,
+                    top,
+                }) => {
+                    let whole_client = im.dimensions() == size;
                     let classify = Instant::now();
-                    let found = detector.read(&im);
+                    let mut found = detector.read(&im);
+                    if let Some(row) = &mut found.sequence {
+                        row.offset(0, top);
+                    }
                     let elapsed = classify.elapsed();
                     let reading = Reading::new(&found);
                     let new_peak = found.candidates.len() > evidence.peak;
                     evidence.observe(&found);
                     if new_peak
-                        || found.sequence.is_some()
+                        || reading.sequence.is_some()
                         || last_log
                             .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(500))
                     {
@@ -212,26 +260,34 @@ impl Worker {
                         last_log = Some(Instant::now());
                     }
                     self.check(active)?;
-                    if let Some(seq) = reading.sequence {
-                        reason = "方向或位置未连续稳定".into();
-                        if previous.is_some_and(|(old, frame)| frame == size && old.agrees(seq))
-                            && start.elapsed() < budget
+                    check_input()?;
+                    if let Some(row) = found.sequence {
+                        reason = reading.note;
+                        let answer = confirmation.observe(row, size, captured);
+                        if row.rotating() && answer.is_none() {
+                            tracking = Some((row, size));
+                        }
+                        if let Some(seq) =
+                            answer.filter(|_| whole_client && start.elapsed() < budget)
                         {
-                            self.state.lock().prompts = vec![reading];
+                            self.state.lock().prompts = vec![Reading {
+                                sequence: Some(seq),
+                                note: format!("最低匹配 {}%", seq.min_score()),
+                            }];
                             self.event(
                                 "nav_confirm",
                                 format!(
-                                    "active={active} keys={:?} roi={:?} elapsed_ms={}",
+                                    "active={active} keys={:?} rotating={:?} roi={:?} elapsed_ms={}",
                                     seq.keys(),
+                                    seq.0.map(|a| a.angle.is_some()),
                                     seq.region(size),
                                     start.elapsed().as_millis()
                                 ),
                             );
                             return Ok(Scan::Confirmed(seq));
                         }
-                        previous = Some((seq, size));
                     } else {
-                        previous = None;
+                        confirmation.clear();
                         reason = reading.note;
                     }
                 }
@@ -239,26 +295,28 @@ impl Worker {
                     evidence.partial = 0;
                     reason = format!("{e:#}");
                     self.event("nav_arrows", format!("capture_error={reason}"));
-                    previous = None;
+                    confirmation.clear();
                 }
             }
             // A delayed prompt may have appeared during the retry pause.
-            // Inspect a fresh pair, allowing a third sample if it was changing.
+            // Give a returned spinning row the same time to turn as a new one.
+            let rotating = evidence.complete.is_some_and(Sequence::rotating);
             if mode == ScanMode::BeforeRetry
-                && (evidence.conflict || evidence.partial >= 2 || samples >= 3)
+                && (evidence.conflict || (!rotating && (evidence.partial >= 2 || samples >= 3)))
             {
                 break;
             }
-            // Recheck a complete row promptly before it fades. A partial
-            // frame or conflicting rows return to the normal polling rate.
-            let interval = if previous.is_some() && !evidence.conflict {
+            // Charge capture and classification against the interval. An extra
+            // 25 ms sleep after each read can skip the whole backward motion.
+            let interval = if rotating {
+                25
+            } else if evidence.peak > 0 {
                 50
             } else {
                 95
             };
             let wait = Duration::from_millis(interval)
                 .saturating_sub(begin.elapsed())
-                .max(Duration::from_millis(25))
                 .min(budget.saturating_sub(start.elapsed()));
             self.wait(wait.as_millis() as u64 + 1, active)?;
         }

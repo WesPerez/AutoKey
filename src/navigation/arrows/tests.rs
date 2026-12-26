@@ -2,6 +2,8 @@ use super::*;
 use image::imageops::{self, FilterType};
 use image::Rgba;
 use std::time::Instant;
+mod moving;
+pub(crate) use moving::staggered;
 const EXPECTED: [[u16; 4]; 11] = [
     [RIGHT, UP, UP, RIGHT],
     [LEFT, UP, DOWN, LEFT],
@@ -192,24 +194,28 @@ fn uneven_gaps_from_run_92_require_clear_shapes_and_agree_across_frames() {
             candidates: vec![
                 Arrow {
                     key: RIGHT,
+                    angle: None,
                     bounds: [718, 356, 38, 34],
                     score: 90,
                     margin: 14,
                 },
                 Arrow {
                     key: UP,
+                    angle: None,
                     bounds: second,
                     score: 87,
                     margin: 12,
                 },
                 Arrow {
                     key: DOWN,
+                    angle: None,
                     bounds: [974, 350, 38, 44],
                     score: 92,
                     margin: 17,
                 },
                 Arrow {
                     key: RIGHT,
+                    angle: None,
                     bounds: [last, 330, 36, 38],
                     score: 93,
                     margin: 20,
