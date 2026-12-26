@@ -865,7 +865,8 @@ fn controller_recovers_from_false_rope_and_releases_on_loss() {
             },
             &scene,
             0,
-            &RoundInput::default(),
+            &mut RoundInput::default(),
+            None,
         );
         if interrupt {
             assert!(result.is_err());

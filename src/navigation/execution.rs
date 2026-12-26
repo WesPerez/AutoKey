@@ -9,11 +9,14 @@ pub(super) enum MoveOutcome {
 }
 
 impl Worker {
-    fn jump_down(&self, held: &mut Held, round: &RoundInput) -> Result<()> {
+    fn jump_down(&self, held: &mut Held, round: &mut RoundInput, movement: Move) -> Result<()> {
         let jump = self.options.jump.context("未设置跳跃键")?;
+        self.check(true)?;
         held.press(self, keys::DOWN)?;
+        round.recovery_sent(movement);
         self.wait(38, true)?;
         round.check_manual(self.options)?;
+        self.check(true)?;
         held.press(self, jump)?;
         self.wait(55, true)?;
         held.release(jump)?;
@@ -25,7 +28,8 @@ impl Worker {
         mut m: Move,
         scene: &Scene,
         tap: u64,
-        round: &RoundInput,
+        round: &mut RoundInput,
+        lift_context: Option<support::FailedLift>,
     ) -> Result<MoveOutcome> {
         let (p, q) = scene.pair().context(SceneLost("移动前标记丢失"))?;
         round.check_manual(self.options)?;
@@ -47,7 +51,7 @@ impl Worker {
             Action::Walk(_) => "向右移动",
         });
         match m.action {
-            Action::JumpDown => self.jump_down(&mut held, round)?,
+            Action::JumpDown => self.jump_down(&mut held, round, m)?,
             Action::Climb => {
                 let retry = self
                     .state
@@ -56,16 +60,34 @@ impl Worker {
                     .iter()
                     .any(|old| old.same_passage(m));
                 let jump = self.options.jump.context("未设置跳跃键")?;
+                self.check(true)?;
                 held.press(self, jump)?;
                 self.wait(if retry { 70 } else { 38 }, true)?;
                 round.check_manual(self.options)?;
+                self.check(true)?;
                 held.press(self, key)?;
+                round.recovery_sent(m);
                 self.wait(35, true)?;
                 held.release(jump)?;
             }
-            Action::Descend | Action::Ascend => held.press(self, key)?,
-            Action::Lift(_) | Action::Walk(_) | Action::Edge(_) => {
+            Action::Descend | Action::Ascend => {
+                self.check(true)?;
                 held.press(self, key)?;
+                round.recovery_sent(m);
+            }
+            Action::Lift(_) | Action::Walk(_) | Action::Edge(_) => {
+                self.check(true)?;
+                held.press(self, key)?;
+                round.recovery_sent(m);
+                if matches!(m.action, Action::Lift(_)) {
+                    // Record the guard after the skill key was sent. If the
+                    // following wait or map read fails, retry handoff keeps
+                    // independent keys stopped.
+                    round.failed_lift = Some(
+                        lift_context
+                            .unwrap_or_else(|| support::FailedLift::from_scene(scene, p, m)),
+                    );
+                }
                 self.wait(
                     if matches!(m.action, Action::Lift(_)) {
                         55
@@ -95,7 +117,7 @@ impl Worker {
             let tick = Instant::now();
             self.wait(self.options.moving, true)?;
             round.check_manual(self.options)?;
-            let s = self
+            let mut s = self
                 .read(if held.keys.is_empty() {
                     MapRead::Moving
                 } else {
@@ -115,7 +137,7 @@ impl Worker {
             if held.keys.is_empty()
                 && matches!(m.action, Action::Lift(_) | Action::JumpDown)
                 && ((matches!(m.action, Action::Lift(_))
-                    && crossing.waiting(&s, p, q, m.to, at)?)
+                    && crossing.waiting(&mut s, p, q, m.to, at)?)
                     || self
                         .target
                         .as_ref()

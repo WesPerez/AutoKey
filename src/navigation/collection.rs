@@ -300,9 +300,11 @@ impl Worker {
             }
             // A delayed prompt may have appeared during the retry pause.
             // Give a returned spinning row the same time to turn as a new one.
+            let complete = evidence.complete.is_some();
             let rotating = evidence.complete.is_some_and(Sequence::rotating);
             if mode == ScanMode::BeforeRetry
-                && (evidence.conflict || (!rotating && (evidence.partial >= 2 || samples >= 3)))
+                && (evidence.conflict
+                    || (!complete && !rotating && (evidence.partial >= 2 || samples >= 3)))
             {
                 break;
             }

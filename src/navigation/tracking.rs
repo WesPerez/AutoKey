@@ -145,18 +145,22 @@ fn return_needs_a_stationary_marker_and_released_arrows() {
 // platform. A hidden intermediate marker can only justify waiting with
 // keys released. Do not use a tracked position as a landing or arrival.
 #[derive(Default)]
-pub(super) struct Crossing(Option<Instant>);
+pub(super) struct Crossing {
+    waiting_since: Option<Instant>,
+    on_goal_floor: Option<(usize, Point, Instant, u8)>,
+}
 impl Crossing {
     pub fn waiting(
         &mut self,
-        scene: &Scene,
+        scene: &mut Scene,
         from: Point,
         goal: Point,
         to: Point,
         now: Instant,
     ) -> Result<bool> {
         if scene.goal.is_some() && !scene.tracked {
-            self.0 = None;
+            self.waiting_since = None;
+            self.on_goal_floor = None;
             return Ok(false);
         }
         if !(to.1 + 4 < goal.1 && goal.1 + 4 < from.1) {
@@ -166,11 +170,62 @@ impl Crossing {
         ensure!(
             scene.terrain.anchored
                 && !scene.ambiguous
-                && to.0.abs_diff(goal.0) <= 3
-                && scene
-                    .player
-                    .is_some_and(|p| p.0.abs_diff(goal.0) <= 3 && p.1.abs_diff(goal.1) <= radius)
-                && now.duration_since(*self.0.get_or_insert(now)) < Duration::from_millis(950),
+                && to.0.abs_diff(goal.0) <= radius
+                && scene.goal.is_none_or(|seen| near(seen, goal)),
+            SceneLost("绳索上升时未能复核途经的紫点，已松键")
+        );
+        let Some(player) = scene.player else {
+            self.on_goal_floor = None;
+            let since = *self.waiting_since.get_or_insert(now);
+            ensure!(
+                now.duration_since(since) < Duration::from_millis(950),
+                SceneLost("绳索上升时未能复核途经的紫点，已松键")
+            );
+            return Ok(true);
+        };
+        let floor = scene
+            .terrain
+            .footing(player)
+            .zip(scene.terrain.on(goal))
+            .filter(|(at, target)| {
+                at == target
+                    && player.0.abs_diff(goal.0) <= radius
+                    && player.1 >= scene.terrain.shelves[*target].y
+                    && player.1.abs_diff(scene.terrain.shelves[*target].y)
+                        <= plan::Terrain::LANDING_TOLERANCE
+            });
+        if let Some((row, _)) = floor {
+            let sample = self
+                .on_goal_floor
+                .filter(|(old_row, at, _, _)| {
+                    *old_row == row && at.0.abs_diff(player.0) <= 1 && at.1.abs_diff(player.1) <= 1
+                })
+                .map_or((row, player, now, 1), |(old_row, _, start, count)| {
+                    (old_row, player, start, count.saturating_add(1))
+                });
+            self.on_goal_floor = Some(sample);
+            if sample.3 >= 2 && now.duration_since(sample.2) >= support::LANDING_SETTLE {
+                // A stable stop on the intermediate goal shelf is a usable
+                // landing. Restore only the already confirmed target so the
+                // normal route can replan from the observed player position.
+                scene.goal = Some(goal);
+                scene.tracked = true;
+                self.waiting_since = None;
+                return Ok(false);
+            }
+            ensure!(
+                now.duration_since(sample.2) < Duration::from_millis(950),
+                SceneLost("绳索上升时未能复核途经的紫点，已松键")
+            );
+            return Ok(true);
+        } else {
+            self.on_goal_floor = None;
+        }
+        let since = *self.waiting_since.get_or_insert(now);
+        ensure!(
+            player.0.abs_diff(goal.0) <= radius
+                && player.1.abs_diff(goal.1) <= radius
+                && now.duration_since(since) < Duration::from_millis(950),
             SceneLost("绳索上升时未能复核途经的紫点，已松键")
         );
         Ok(true)
@@ -201,13 +256,14 @@ impl Target {
     // from the overshoot frame. The normal tracker must recover on return.
     pub fn settling(&self, scene: &Scene, destination: Point, now: Instant) -> bool {
         let Some(p) = scene.player else { return false };
+        let radius = scaled_radius(self.frame[2]).max(MIN_MARKER_CLEARANCE as u32);
         scene.terrain.anchored
             && scene.frame == self.frame
             && !scene.ambiguous
             && scene.goal.is_none()
-            && self.closest <= 3
+            && self.closest <= radius as i32
             && near(destination, self.point)
-            && p.0.abs_diff(self.point.0) <= 3
+            && p.0.abs_diff(self.point.0) <= radius
             && p.1.abs_diff(self.point.1) <= scaled_radius(self.frame[2])
             && self.obscured.is_some_and(|start| {
                 now.saturating_duration_since(start) < Duration::from_millis(950)

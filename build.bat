@@ -37,6 +37,10 @@ cargo test --locked -p AutoKey engine::tests::foreground_arrow_slots_use_system_
 if not "%errorlevel%"=="0" exit /b 1
 
 echo Checking navigation recovery with simulated pixels and keys...
+cargo test --locked -p AutoKey navigation::tests::recovery::controller_escapes_unmodeled_middle_ledge_after_vertical_stalls -- --ignored --exact
+if not "%errorlevel%"=="0" exit /b 1
+cargo test --locked -p AutoKey navigation::tests::recovery::controller_reviews_interrupted_lift_without_manual_movement -- --ignored --exact
+if not "%errorlevel%"=="0" exit /b 1
 cargo test --locked -p AutoKey navigation::tests::recovery::blocked_drop_reviews_unregistered_strand -- --ignored --exact
 if not "%errorlevel%"=="0" exit /b 1
 cargo test --locked -p AutoKey navigation::tests::controller_recovers_from_false_rope_and_releases_on_loss -- --ignored --exact
@@ -50,6 +54,7 @@ if not "%errorlevel%"=="0" exit /b 1
 echo Checking rotating arrow confirmation and manual takeover...
 cargo test --locked -p AutoKey navigation::tests::series::rotating_collection_preview_retry_and_manual_takeover -- --ignored --exact
 if not "%errorlevel%"=="0" exit /b 1
+
 echo Building release executable...
 cargo build --locked --release
 if not "%errorlevel%"=="0" exit /b 1

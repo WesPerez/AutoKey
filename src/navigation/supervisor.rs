@@ -23,13 +23,16 @@ impl Progress {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Attempt {
     pub(super) goal: Point,
     pub(super) input: ManualInput,
     resumed: Option<u64>,
     failures: u8,
     returned_after_collect: bool,
+    pub(super) blocked_drop: Option<support::BlockedDrop>,
+    pub(super) failed_lift: Option<support::FailedLift>,
+    pub(super) recovery: support::Recovery,
 }
 impl Attempt {
     pub(super) fn current(&mut self, options: Options) -> bool {
@@ -44,7 +47,7 @@ impl Attempt {
         }
         self.input == current && current.collect.is_none_or(|stamp| stamp & 1 == 0)
     }
-    fn delay(self) -> Duration {
+    fn delay(&self) -> Duration {
         Duration::from_secs(match self.failures {
             0 | 1 => 1,
             2 => 2,
@@ -52,6 +55,9 @@ impl Attempt {
             4 => 8,
             _ => 20,
         })
+    }
+    pub(super) fn can_resume_automatic(&self, contact: Option<Contact>, grounded: bool) -> bool {
+        self.failed_lift.is_none() && contact.is_none() && grounded
     }
 }
 
@@ -78,6 +84,11 @@ impl RoundInput {
         let (input, _) = self.automatic.as_ref()?;
         let goal = self.goal?;
         let previous = self.retry.as_ref().filter(|a| near(a.goal, goal));
+        let failed_lift = self.failed_lift;
+        // The round is seeded from the previous attempt before navigating.
+        // Read the live recovery ledger here so exits actually sent during
+        // that round stay spent when another interruption occurs.
+        let recovery = self.recovery.clone();
         let returned = previous.is_some_and(|a| a.returned_after_collect);
         let collection = arrival.is_some();
         let action = match arrival {
@@ -93,6 +104,9 @@ impl RoundInput {
                 resumed: None,
                 failures: previous.map_or(1, |a| a.failures.saturating_add(1)),
                 returned_after_collect: returned || collection,
+                blocked_drop: self.blocked_drop,
+                failed_lift,
+                recovery,
             },
         })
     }
@@ -185,11 +199,12 @@ impl Worker {
                 self.event("nav_automatic", "requested_start=false reason=incomplete");
             }
             let next = self.wait_after_round(last, &message, retry)?;
+            let has_next = next.is_some();
             round = RoundInput {
                 retry: next,
                 ..Default::default()
             };
-            if next.is_some() {
+            if has_next {
                 // wait_after_round retained only a covered contact, if any.
                 self.reset_progress();
             } else {
@@ -226,7 +241,16 @@ impl Worker {
                 plan.attempt.delay().as_secs()
             ));
         } else if pending {
-            self.status(format!("{message} · 复核落点，等待恢复按键"));
+            if retry
+                .as_ref()
+                .is_some_and(|plan| plan.attempt.failed_lift.is_some())
+            {
+                self.status(format!(
+                    "{message} · 绳索动作失败，保持按键关闭，等待上下脱困"
+                ));
+            } else {
+                self.status(format!("{message} · 复核落点，等待恢复按键"));
+            }
         } else {
             self.status(format!("{message} · 等待下一个紫点"));
         }
@@ -268,9 +292,45 @@ impl Worker {
                 continue;
             };
             let now = Instant::now();
+            // Review a failed drop before considering ordinary platform
+            // support. A one-pixel drift can otherwise look grounded and
+            // re-enable the independent key loop while the player is stuck.
+            let blocked_contact = if plan.attempt.blocked_drop.is_some() {
+                match support::BlockedDrop::contact(&mut plan.attempt.blocked_drop, scene) {
+                    Ok(contact) => contact,
+                    Err(_) => {
+                        // A missing marker cannot prove that the strand cleared.
+                        if next && scene.goal.is_some() {
+                            return Ok(None);
+                        }
+                        ground = Default::default();
+                        quiet = Default::default();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let pair = scene.pair().filter(|(_, q)| near(*q, last));
+            let lift_contact =
+                plan.attempt.failed_lift.as_ref().and_then(|_| {
+                    pair.and_then(|(p, q)| Contact::detect_with_edge(scene, p, q, 1))
+                });
+            let contact = blocked_contact
+                .or(lift_contact)
+                .or_else(|| pair.and_then(|(p, q)| Contact::detect(scene, p, q)));
+            let grounded = ground.ready(scene, now);
+            // A confirmed landing is enough to safely hand normal input back,
+            // even when the goal is temporarily hidden by the player marker.
+            if grounded && contact.is_none() {
+                plan.attempt.failed_lift = None;
+            }
             // The diamond may be completely hidden. Only the player and a
             // supported, stable landing are needed to give automatic keys back.
-            if pending && ground.ready(scene, now) && !self.gate.automatic_stopping() {
+            if pending
+                && plan.attempt.can_resume_automatic(contact, grounded)
+                && !self.gate.automatic_stopping()
+            {
                 // A focus change during this frame invalidates the landing.
                 // Never wait here and then resume from a stale observation.
                 if let Err(error) = self.request_automatic(plan.attempt.input, "recovery") {
@@ -290,10 +350,13 @@ impl Worker {
             // A supported retry can be planned even if the original terrain
             // was incomplete. A hanging player goes straight to contact review,
             // with the automatic output still stopped.
-            let pair = scene.pair().filter(|(_, q)| near(*q, last));
-            let contact = pair.and_then(|(p, q)| Contact::detect(scene, p, q));
             let reason = match &plan.action {
-                RecoveryAction::Movement if pair.is_some() && (!pending || contact.is_some()) => {
+                RecoveryAction::Movement
+                    if pair.is_some()
+                        && (!pending
+                            || contact.is_some()
+                            || plan.attempt.failed_lift.is_some()) =>
+                {
                     Some(Retry::Movement)
                 }
                 RecoveryAction::Return(old)
@@ -306,7 +369,11 @@ impl Worker {
             let Some(reason) = reason else {
                 quiet = Default::default();
                 let condition = if pending {
-                    "复核黄点落稳，等待恢复按键"
+                    if plan.attempt.failed_lift.is_some() {
+                        "绳索动作失败，保持按键关闭，等待上下脱困"
+                    } else {
+                        "复核黄点落稳，等待恢复按键"
+                    }
                 } else {
                     match plan.action {
                         RecoveryAction::Movement => "等待黄点和紫点同时可见",
@@ -328,7 +395,7 @@ impl Worker {
                         reason, scene.player
                     ),
                 );
-                return Ok(Some(plan.attempt));
+                return Ok(Some(plan.attempt.clone()));
             }
             let remaining = ready_at
                 .saturating_duration_since(now)
@@ -393,5 +460,115 @@ mod tests {
         let fresh = round.retry_plan(None).unwrap();
         assert_eq!(fresh.attempt.delay().as_secs(), 1);
         assert!(!fresh.attempt.returned_after_collect);
+    }
+
+    #[test]
+    fn failed_lift_blocks_automatic_resume_until_cleared() {
+        let base = Attempt {
+            goal: (91, 67),
+            input: ManualInput::read(Options::default()),
+            resumed: None,
+            failures: 1,
+            returned_after_collect: false,
+            blocked_drop: None,
+            failed_lift: None,
+            recovery: support::Recovery::default(),
+        };
+        assert!(base.can_resume_automatic(None, true));
+
+        let failed = Attempt {
+            failed_lift: Some(support::FailedLift {
+                lift: Move {
+                    action: Action::Lift(97),
+                    to: (79, 57),
+                },
+                upper: None,
+                lower: None,
+                phase: support::FailedLiftPhase::Descend,
+            }),
+            ..base.clone()
+        };
+        assert!(!failed.can_resume_automatic(None, true));
+        assert!(!base.can_resume_automatic(
+            Some(Contact::Suspended {
+                upper: plan::Shelf {
+                    l: 20,
+                    r: 82,
+                    y: 69
+                },
+                lower: plan::Shelf {
+                    l: 3,
+                    r: 185,
+                    y: 81
+                },
+                split: false,
+            }),
+            true
+        ));
+    }
+
+    #[test]
+    fn interrupted_escape_retries_after_sent_vertical_attempts() {
+        let upper = plan::Shelf {
+            l: 51,
+            r: 74,
+            y: 47,
+        };
+        let lower = plan::Shelf {
+            l: 20,
+            r: 82,
+            y: 69,
+        };
+        let scene = Scene {
+            player: Some((55, 59)),
+            goal: Some((91, 67)),
+            terrain: plan::Terrain {
+                shelves: vec![upper, lower],
+                dark: true,
+                anchored: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let contact = Contact::Suspended {
+            upper,
+            lower,
+            split: false,
+        };
+        let gate = Arc::new(OutputGate::default());
+        let mut round = RoundInput {
+            goal: Some((91, 67)),
+            automatic: Some((
+                ManualInput::read(Options::default()),
+                gate.stop_for_navigation(),
+            )),
+            ..Default::default()
+        };
+        let down = round
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .unwrap();
+        assert_eq!(down.action, Action::Descend);
+        round.recovery.sent(contact, down);
+        let up = round
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .unwrap();
+        assert_eq!(up.action, Action::Ascend);
+        round.recovery.sent(contact, up);
+
+        let retry = round.retry_plan(None).unwrap().attempt;
+        let mut resumed = RoundInput {
+            retry: Some(retry),
+            ..Default::default()
+        };
+        resumed
+            .recovery
+            .clone_from(&resumed.retry.as_ref().unwrap().recovery);
+        let fallback = resumed
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .unwrap();
+        assert_eq!(fallback.action, Action::JumpDown);
     }
 }

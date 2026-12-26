@@ -302,9 +302,29 @@ struct RoundInput {
     stage: Stage,
     started: Option<Instant>,
     recovery: support::Recovery,
+    // Keep vertical failure evidence across the retry handoff. A failed lift
+    // may leave the marker on a shelf edge while the rope is hidden.
+    blocked_drop: Option<support::BlockedDrop>,
+    failed_lift: Option<support::FailedLift>,
+    pending_recovery: Option<support::Contact>,
 }
 
 impl RoundInput {
+    fn recovery_sent(&mut self, step: Move) {
+        let Some(contact) = self.pending_recovery.take() else {
+            return;
+        };
+        let mut committed = false;
+        if let Some(failed) = self.failed_lift.as_mut() {
+            let phase = failed.phase;
+            self.recovery.failed_lift_sent(failed, step);
+            committed = phase != failed.phase;
+        }
+        if !committed {
+            self.recovery.sent(contact, step);
+        }
+    }
+
     fn check_manual(&self, options: Options) -> Result<()> {
         ensure!(
             !self
@@ -705,7 +725,6 @@ impl Worker {
         let mut candidate = None;
         let mut probe = Probe::default();
         let mut recovered = false;
-        let mut blocked_drop = None;
         loop {
             let active = lease.is_some();
             ensure!(
@@ -774,6 +793,16 @@ impl Worker {
                         self.event("nav_recover", "reason=manual_override revisit=false");
                         return Ok("已取消原目标重试".into());
                     }
+                    round.blocked_drop = retry.blocked_drop;
+                    round.failed_lift = retry.failed_lift.clone();
+                    round.recovery.clone_from(&retry.recovery);
+                    if round.failed_lift.is_some() {
+                        // A retry starts with a fresh Observation. Do not let
+                        // its first floor sample count as an already settled
+                        // landing, otherwise a failed lift can be cleared
+                        // before the vertical escape gets a turn.
+                        footing = support::Observation::released(Instant::now());
+                    }
                     retry.input
                 } else {
                     ManualInput::read(self.options)
@@ -815,85 +844,184 @@ impl Worker {
                     SceneLost("地图位置、尺寸或地标改变")
                 );
             }
-            let observation =
-                footing.observe(s, p, active || self.target.is_some(), Instant::now())?;
+            // A failed lift must acquire the navigation lease before its
+            // escape action. This branch runs before the normal observation,
+            // because a hidden rope has no usable footing by definition.
+            if round.failed_lift.is_some() && !active {
+                locked = Some((s.frame, s.terrain.clone()));
+                lease = Some(self.acquire()?);
+                footing.acquired(Instant::now());
+                continue;
+            }
+            // Do not let the ordinary 1.5 second unsupported timeout abort a
+            // rope escape before its first opposite direction is sent.
+            let now = Instant::now();
+            let observation = if round.failed_lift.is_some() {
+                footing.observe_failed_lift(s, p, now)?
+            } else {
+                footing.observe(s, p, active || self.target.is_some(), now)?
+            };
             let observation = match observation {
-                Footing::Grounded => support::BlockedDrop::contact(&mut blocked_drop, s)?
+                Footing::Grounded => support::BlockedDrop::contact(&mut round.blocked_drop, s)?
                     .map_or(Footing::Grounded, Footing::Contact),
+                // Reacquiring output requires several frames of landing
+                // review. Keep the blocked column through those frames.
+                other @ Footing::Waiting { .. } => other,
                 other => {
-                    blocked_drop = None;
+                    round.blocked_drop = None;
                     other
                 }
             };
-            let recovery = match observation {
-                Footing::Grounded => None,
-                Footing::Waiting { first, sampling } => {
-                    probe.pending = None;
-                    candidate = None;
-                    if first {
-                        // A horizontal tap cannot explain time or distance
-                        // spent airborne. Landing now owns the stability check.
-                        motion.end_segment();
-                        corridor = Corridor::default();
-                        let prediction = s.preview_with_jump(&failures, can_jump, rope);
+            let mut lift_context = None;
+            round.pending_recovery = None;
+            let recovery = if let Some(failed) = round.failed_lift.clone() {
+                match observation {
+                    Footing::Grounded => {
+                        // A stable shelf means the lift has already ended
+                        // safely, even if it stopped on a different visible
+                        // level than the planned destination.
                         self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=failed_lift_landed at={p:?} shelf={:?}",
+                                s.terrain.on(p)
+                            ),
+                        );
+                        round.failed_lift = None;
+                        None
+                    }
+                    Footing::Waiting { sampling, .. } => {
+                        // A moving marker, an uncertain floor, or an unsettled
+                        // contact is not enough evidence to send the opposite
+                        // direction. Observation requires a stable contact for
+                        // 550 ms before the saved upper and lower shelves can
+                        // authorize an escape.
+                        probe.pending = None;
+                        candidate = None;
+                        self.status(if s.terrain.footing(p).is_some() {
+                            "绳索落点已出现，等待稳定后继续寻路"
+                        } else {
+                            "绳索动作中断，等待黄点稳定后上下脱困"
+                        });
+                        self.wait(
+                            if active || self.target.is_some() || sampling {
+                                self.options.moving
+                            } else {
+                                self.options.idle
+                            },
+                            active,
+                        )?;
+                        continue;
+                    }
+                    Footing::Contact(contact) => {
+                        // Preserve real rope exits and normal ledge corrections.
+                        // The extra pixel only authorizes vertical recovery.
+                        let step = if failed.phase != support::FailedLiftPhase::Exhausted {
+                            match round.recovery.failed_lift(
+                                &failed,
+                                contact,
+                                s,
+                                self.options,
+                                &failures,
+                            ) {
+                                Ok(step) => step,
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            let step = round.recovery.take(contact, s, self.options, &failures)?;
+                            if matches!(step.action, Action::Lift(_)) {
+                                lift_context =
+                                    Some(support::FailedLift::from_contact(s, p, step, contact));
+                            }
+                            step
+                        };
+                        round.pending_recovery = Some(contact);
+                        motion = Motion::default();
+                        corridor = Corridor::default();
+                        footing = support::Observation::default();
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=failed_lift_escape at={p:?} contact={contact:?} failed={:?} phase={:?} next={step:?}",
+                                failed.lift, failed.phase,
+                            ),
+                        );
+                        Some(vec![step])
+                    }
+                }
+            } else {
+                match observation {
+                    Footing::Grounded => None,
+                    Footing::Waiting { first, sampling } => {
+                        probe.pending = None;
+                        candidate = None;
+                        if first {
+                            // A horizontal tap cannot explain time or distance
+                            // spent airborne. Landing now owns the stability check.
+                            motion.end_segment();
+                            corridor = Corridor::default();
+                            let prediction = s.preview_with_jump(&failures, can_jump, rope);
+                            self.event(
                                 "nav_airborne",
                                 format!(
                                     "observed={p:?} anchored={} player_support={:?} goal_support={:?} prediction={prediction:?}",
                                     s.terrain.anchored, s.terrain.footing(p), s.terrain.on(q)
                                 ),
                             );
-                        // Before acquiring the lease, only a direct fall
-                        // onto the goal justifies tracking an occluded marker.
-                        if !active
-                            && !s.tracked
-                            && self.target.is_none()
-                            && prediction
-                                .is_some_and(|(landing, path)| landing.is_some() && path.is_empty())
-                        {
-                            self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
-                            if self.target.is_some() {
-                                locked = Some((s.frame, s.terrain.clone()));
+                            // Before acquiring the lease, only a direct fall
+                            // onto the goal justifies tracking an occluded marker.
+                            if !active
+                                && !s.tracked
+                                && self.target.is_none()
+                                && prediction.is_some_and(|(landing, path)| {
+                                    landing.is_some() && path.is_empty()
+                                })
+                            {
+                                self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
+                                if self.target.is_some() {
+                                    locked = Some((s.frame, s.terrain.clone()));
+                                }
                             }
                         }
-                    }
-                    self.status(if s.terrain.shelves.is_empty() {
-                        "已识别标记，未识别到平台，暂不移动"
-                    } else if !s.terrain.anchored && s.terrain.on(p).is_none() {
-                        "未确认黄点所在平台，正在重新识别"
-                    } else {
-                        "等待黄点在平台落稳"
-                    });
-                    self.wait(
-                        if active || self.target.is_some() || sampling {
-                            self.options.moving
+                        self.status(if s.terrain.shelves.is_empty() {
+                            "已识别标记，未识别到平台，暂不移动"
+                        } else if !s.terrain.anchored && s.terrain.on(p).is_none() {
+                            "未确认黄点所在平台，正在重新识别"
                         } else {
-                            self.options.idle
-                        },
-                        active,
-                    )?;
-                    continue;
-                }
-                Footing::Contact(contact) => {
-                    if !active {
-                        // Reconfirm the same contact after acquiring the output lease.
-                        locked = Some((s.frame, s.terrain.clone()));
-                        lease = Some(self.acquire()?);
-                        footing.acquired(Instant::now());
+                            "等待黄点在平台落稳"
+                        });
+                        self.wait(
+                            if active || self.target.is_some() || sampling {
+                                self.options.moving
+                            } else {
+                                self.options.idle
+                            },
+                            active,
+                        )?;
                         continue;
                     }
-                    let step = round.recovery.take(contact, s, self.options, &failures)?;
-                    self.event(
-                        "nav_recover",
-                        format!(
-                            "reason={} at={p:?} contact={contact:?} next={step:?}",
-                            contact.reason()
-                        ),
-                    );
-                    motion = Motion::default();
-                    corridor = Corridor::default();
-                    footing = support::Observation::default();
-                    Some(vec![step])
+                    Footing::Contact(contact) => {
+                        if !active {
+                            // Reconfirm the same contact after acquiring the output lease.
+                            locked = Some((s.frame, s.terrain.clone()));
+                            lease = Some(self.acquire()?);
+                            footing.acquired(Instant::now());
+                            continue;
+                        }
+                        let step = round.recovery.take(contact, s, self.options, &failures)?;
+                        round.pending_recovery = Some(contact);
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason={} at={p:?} contact={contact:?} next={step:?}",
+                                contact.reason()
+                            ),
+                        );
+                        motion = Motion::default();
+                        corridor = Corridor::default();
+                        footing = support::Observation::default();
+                        Some(vec![step])
+                    }
                 }
             };
             let feedback = motion.observe(p, s.terrain.dark, Instant::now());
@@ -906,8 +1034,8 @@ impl Worker {
                 continue;
             }
             if let Feedback::Blocked(block) = feedback {
-                blocked_drop = support::BlockedDrop::after_block(s, &failures);
-                if blocked_drop.is_some() {
+                round.blocked_drop = support::BlockedDrop::after_block(s, &failures);
+                if round.blocked_drop.is_some() {
                     self.event("nav_recover", format!("reason=blocked_drop at={p:?}"));
                 }
                 self.reject(&mut failures, block, &mut corridor)?;
@@ -988,7 +1116,7 @@ impl Worker {
                         self.status("未找到路线，短移后重新识别");
                         self.state.lock().steps += 1;
                         let tap = motion.tap(m, p, self.options, s.terrain.dark).min(70);
-                        self.act(m, s, tap, round)?;
+                        self.act(m, s, tap, round, None)?;
                         motion.released(m, p, tap, Instant::now(), None);
                         self.wait(self.options.moving.max(80), true)?;
                     }
@@ -1169,7 +1297,9 @@ impl Worker {
             if self.target.is_none() {
                 self.target = tracking::Target::begin(s, confirmed.unwrap_or(q), p);
             }
-            let outcome = self.act(m, s, tap, round);
+            let lift_attempt = matches!(m.action, Action::Lift(_))
+                && (round.failed_lift.is_none() || lift_context.is_some());
+            let outcome = self.act(m, s, tap, round, lift_context);
             let released = Instant::now();
             self.event(
                 "nav_step",
@@ -1194,11 +1324,22 @@ impl Worker {
                 let actual = match outcome? {
                     MoveOutcome::Complete => {
                         if m.action == Action::Descend {
-                            blocked_drop = None;
+                            round.blocked_drop = None;
+                        }
+                        if lift_attempt {
+                            round.failed_lift = None;
                         }
                         continue;
                     }
-                    MoveOutcome::Missed(m) => m,
+                    MoveOutcome::Missed(m) => {
+                        // The execution layer found a stable floor at a
+                        // different level. This is a normal replanning case,
+                        // not a stranded rope, so discard the escape guard.
+                        if lift_attempt {
+                            round.failed_lift = None;
+                        }
+                        m
+                    }
                     MoveOutcome::Unconfirmed(m) => {
                         footing = support::Observation::released(released);
                         self.roi = None;

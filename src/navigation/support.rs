@@ -30,6 +30,17 @@ impl Contact {
     }
 
     pub(super) fn detect(scene: &Scene, p: Point, q: Point) -> Option<Self> {
+        Self::detect_with_edge(scene, p, q, 0)
+    }
+
+    // A failed lift can leave the marker one pixel beyond a visible lip. This
+    // extra band is enabled only while that specific lift is being reviewed.
+    pub(super) fn detect_with_edge(
+        scene: &Scene,
+        p: Point,
+        q: Point,
+        edge_extra: i32,
+    ) -> Option<Self> {
         let t = &scene.terrain;
         if scene.tracked || !t.anchored || !t.dark || t.on(q).is_none() || t.footing(p).is_some() {
             return None;
@@ -38,7 +49,7 @@ impl Contact {
         let mut edges = t
             .shelves
             .iter()
-            .filter(|s| s.y.abs_diff(p.1) <= 2 && s.margin(p.0) >= -radius);
+            .filter(|s| s.y.abs_diff(p.1) <= 2 && s.margin(p.0) >= -radius - edge_extra);
         let Some(&shelf) = edges.next() else {
             if let Some(r) = t.hanging_rope(p) {
                 return Some(Self::Rope(r));
@@ -104,12 +115,85 @@ impl Contact {
     }
 }
 
+// A rope action that stopped without confirming its destination needs a
+// vertical escape before ordinary navigation or independent keys can resume.
+// Keep the shelves from the failed frame because the marker can cover the
+// rope on the following retry frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailedLiftPhase {
+    Descend,
+    Ascend,
+    Exhausted,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FailedLift {
+    pub(super) lift: Move,
+    pub(super) upper: Option<Shelf>,
+    pub(super) lower: Option<Shelf>,
+    pub(super) phase: FailedLiftPhase,
+}
+impl FailedLift {
+    pub(super) fn from_scene(scene: &Scene, from: Point, lift: Move) -> Self {
+        let current = scene
+            .terrain
+            .footing(from)
+            .or_else(|| scene.terrain.on(from))
+            .map(|row| scene.terrain.shelves[row]);
+        let target = scene
+            .terrain
+            .on(lift.to)
+            .map(|row| scene.terrain.shelves[row]);
+        let rope = scene.terrain.hanging_rope(from);
+        let rope_upper = rope.map(|r| scene.terrain.shelves[r.upper]);
+        let rope_lower = rope.map(|r| scene.terrain.shelves[r.lower]);
+        let descending = lift.action == Action::Descend;
+        Self {
+            lift,
+            upper: if descending {
+                current.or(rope_upper)
+            } else {
+                target.or(rope_upper)
+            },
+            lower: if descending {
+                target.or(rope_lower)
+            } else {
+                current.or(rope_lower)
+            },
+            phase: if descending {
+                FailedLiftPhase::Ascend
+            } else {
+                FailedLiftPhase::Descend
+            },
+        }
+    }
+
+    pub(super) fn from_contact(scene: &Scene, from: Point, lift: Move, contact: Contact) -> Self {
+        let mut failed = Self::from_scene(scene, from, lift);
+        match contact {
+            Contact::Suspended { upper, lower, .. } => {
+                failed.upper = Some(upper);
+                failed.lower = Some(lower);
+            }
+            Contact::Rope(rope) => {
+                failed.upper = Some(scene.terrain.shelves[rope.upper]);
+                failed.lower = Some(scene.terrain.shelves[rope.lower]);
+            }
+            Contact::Ledge { .. } => {}
+        }
+        failed
+    }
+}
+
 // A drop followed by three stationary horizontal pulses contradicts the
 // apparent support. Probe only the two ends of that verified column. Never
 // register an inferred rope as an edge for normal route planning.
 #[derive(Clone, Copy)]
 pub(super) struct BlockedDrop {
     at: Point,
+    // Keep the planned drop column. The observed marker can drift by one
+    // pixel while the failed transition is being reviewed.
+    column: i32,
     upper: Shelf,
     lower: Shelf,
 }
@@ -118,10 +202,19 @@ impl BlockedDrop {
         // Failed attempts to walk off a lip can intervene before the
         // horizontal controller reports no displacement. A different
         // vertical transition invalidates the original drop evidence.
-        let failed = failures
-            .iter()
-            .rev()
-            .find(|m| !matches!(m.action, Action::Edge(_)))?;
+        let failed = failures.iter().rev().find(|m| {
+            matches!(
+                m.action,
+                Action::Climb
+                    | Action::Ascend
+                    | Action::Descend
+                    | Action::JumpDown
+                    | Action::Lift(_)
+            )
+        })?;
+        if failed.action != Action::JumpDown {
+            return None;
+        }
         Self::detect(scene, *failed)
     }
     fn detect(scene: &Scene, failed: Move) -> Option<Self> {
@@ -139,11 +232,16 @@ impl BlockedDrop {
         let row = t.footing(at)?;
         let upper = t.shelves[row];
         let (below, lower) = t.below(row, at.0)?;
-        (upper.safe(at.0)
-            && lower.safe(at.0)
+        (upper.safe(failed.to.0)
+            && lower.safe(failed.to.0)
             && t.on(failed.to) == Some(below)
             && t.descent(at, failed.to).is_none())
-        .then_some(Self { at, upper, lower })
+        .then_some(Self {
+            at,
+            column: failed.to.0,
+            upper,
+            lower,
+        })
     }
 
     pub(super) fn contact(pending: &mut Option<Self>, scene: &Scene) -> Result<Option<Contact>> {
@@ -155,7 +253,7 @@ impl BlockedDrop {
             *pending = None;
             return Ok(None);
         }
-        let target = (review.at.0, review.lower.y);
+        let target = (review.column, review.lower.y);
         let fresh = Self::detect(
             scene,
             Move {
@@ -175,12 +273,70 @@ impl BlockedDrop {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Recovery {
     exits: Vec<Move>,
     ledge: bool,
 }
 impl Recovery {
+    pub(super) fn failed_lift(
+        &mut self,
+        failed: &FailedLift,
+        contact: Contact,
+        scene: &Scene,
+        options: Options,
+        failures: &[Move],
+    ) -> Result<Move> {
+        let Some(upper) = failed.upper else {
+            return Err(RouteExhausted("绳索上方平台无法确认，已松键").into());
+        };
+        let Some(lower) = failed.lower else {
+            return Err(RouteExhausted("绳索下方平台无法确认，已松键").into());
+        };
+        let x = failed.lift.to.0;
+        let step = match failed.phase {
+            FailedLiftPhase::Descend => Move {
+                action: Action::Descend,
+                to: (x, lower.y),
+            },
+            FailedLiftPhase::Ascend => Move {
+                action: Action::Ascend,
+                to: (x, upper.y),
+            },
+            FailedLiftPhase::Exhausted => {
+                return self.take(contact, scene, options, failures);
+            }
+        };
+        if !(step.attempts(failures) < Move::ROPE_LIMIT
+            && scene.terrain.on(step.to).is_some()
+            && !self.exits.iter().any(|old| old.same_passage(step)))
+        {
+            return self.take(contact, scene, options, failures);
+        }
+        Ok(step)
+    }
+
+    // Recovery proposes an exit before execution. Spend it only once its key
+    // is actually sent so focus/input errors cannot silently skip a direction.
+    pub(super) fn failed_lift_sent(&mut self, failed: &mut FailedLift, step: Move) {
+        let next = match (failed.phase, step.action) {
+            (FailedLiftPhase::Descend, Action::Descend) => Some(FailedLiftPhase::Ascend),
+            (FailedLiftPhase::Ascend, Action::Ascend) => Some(FailedLiftPhase::Exhausted),
+            _ => None,
+        };
+        if let Some(next) = next {
+            failed.phase = next;
+            self.exits.push(step);
+        }
+    }
+
+    pub(super) fn sent(&mut self, contact: Contact, step: Move) {
+        match contact {
+            Contact::Ledge { .. } => self.ledge = true,
+            Contact::Rope(_) | Contact::Suspended { .. } => self.exits.push(step),
+        }
+    }
+
     pub(super) fn take(
         &mut self,
         contact: Contact,
@@ -195,19 +351,40 @@ impl Recovery {
                 split,
             } => {
                 let (at, goal) = scene.pair().context(SceneLost("脱困前标记丢失"))?;
-                // Only after both jump-free holds fail at a stable split.
-                // A previous drop from the upper row may have stopped here.
-                let drop = (split
-                    && options.jump.is_some()
-                    && lower.y - at.1 > 9
-                    && scene
-                        .terrain
-                        .on(goal)
-                        .is_some_and(|i| scene.terrain.shelves[i].y >= lower.y))
-                .then_some(Move {
-                    action: Action::JumpDown,
-                    to: (at.0, lower.y),
-                });
+                let unsupported = scene.terrain.footing(at).is_none();
+                // Only after both jump-free holds fail at a stable unsupported
+                // stop. A previous drop from the upper row may have landed on
+                // an unmodeled intermediate ledge or a split floor.
+                let drop =
+                    (unsupported && options.jump.is_some() && lower.y - at.1 > 9).then_some(Move {
+                        action: Action::JumpDown,
+                        to: (at.0, lower.y),
+                    });
+                let lift = (unsupported && !split)
+                    .then_some(options.rope)
+                    .flatten()
+                    .and_then(|key| {
+                        let high = scene
+                            .terrain
+                            .shelves
+                            .iter()
+                            .copied()
+                            .filter(|s| scene.blocks_column(*s, at.0))
+                            .min_by_key(|s| s.y)?;
+                        (high.safe(at.0) && at.1 - high.y > 9).then_some(Move {
+                            action: Action::Lift(key),
+                            to: (at.0, high.y),
+                        })
+                    });
+                let goal_above = scene
+                    .terrain
+                    .on(goal)
+                    .is_some_and(|i| scene.terrain.shelves[i].y <= upper.y);
+                let fallbacks = if goal_above {
+                    [lift, drop]
+                } else {
+                    [drop, lift]
+                };
                 let step = [
                     Move {
                         action: Action::Descend,
@@ -219,36 +396,69 @@ impl Recovery {
                     },
                 ]
                 .into_iter()
-                .chain(drop)
+                .chain(fallbacks.into_iter().flatten())
                 .find(|m| m.attempts(&self.exits) == 0 && m.attempts(failures) < Move::ROPE_LIMIT)
                 .context(RouteExhausted("上下脱困均无位移，已松键"))?;
-                self.exits.push(step);
                 Ok(step)
             }
             Contact::Rope(r) => {
-                let step = scene
-                    .rope_exit(
-                        r,
-                        failures,
-                        options.jump.is_some(),
-                        options.rope,
-                        &self.exits,
-                    )
-                    .context(RouteExhausted("挂绳后没有可用的脱困方向，已松键"))?;
-                self.exits.push(step);
-                Ok(step)
+                if let Some(step) = scene.rope_exit(
+                    r,
+                    failures,
+                    options.jump.is_some(),
+                    options.rope,
+                    &self.exits,
+                ) {
+                    return Ok(step);
+                }
+                // Both vertical exits may be spent while the player remains
+                // beside the upper shelf. If the target is on that same
+                // verified shelf, leave the rope with a short horizontal
+                // approach. This is deliberately restricted to the target
+                // shelf and safe interior so a dead rope still terminates.
+                let Some((at, goal)) = scene.pair() else {
+                    return Err(RouteExhausted("挂绳后没有可用的脱困方向，已松键").into());
+                };
+                let upper = scene.terrain.shelves[r.upper];
+                if scene.terrain.on(goal) == Some(r.upper)
+                    && r.score < 75
+                    && upper.safe(goal.0)
+                    && at.1.abs_diff(upper.y) <= 7
+                    && at.0.abs_diff(goal.0) > 3
+                {
+                    let key = if at.0 < goal.0 {
+                        keys::RIGHT
+                    } else {
+                        keys::LEFT
+                    };
+                    let step = Move {
+                        action: Action::Walk(key),
+                        to: (goal.0, upper.y),
+                    };
+                    if step.attempts(failures) < Move::ROPE_LIMIT
+                        && !self.exits.iter().any(|old| old.same_passage(step))
+                    {
+                        return Ok(step);
+                    }
+                }
+                Err(RouteExhausted("挂绳后没有可用的脱困方向，已松键").into())
             }
             Contact::Ledge { shelf, key } => {
-                ensure!(
-                    !self.ledge,
-                    RouteExhausted("向平台内侧短移后仍未确认落点，已松键")
-                );
-                self.ledge = true;
                 let x = if key == keys::RIGHT {
                     shelf.l + 3
                 } else {
                     shelf.r - 3
                 };
+                ensure!(
+                    !self.ledge
+                        && !self.exits.iter().any(|old| {
+                            old.same_passage(Move {
+                                action: Action::Walk(key),
+                                to: (x, shelf.y),
+                            })
+                        }),
+                    RouteExhausted("向平台内侧短移后仍未确认落点，已松键")
+                );
                 Ok(Move {
                     action: Action::Walk(key),
                     to: (x, shelf.y),
@@ -269,9 +479,18 @@ pub(super) struct Rest {
 }
 impl Rest {
     pub(super) fn observe(rest: &mut Option<Self>, scene: &Scene, now: Instant) -> Option<Contact> {
+        Self::observe_with(rest, scene, now, 0)
+    }
+
+    fn observe_with(
+        rest: &mut Option<Self>,
+        scene: &Scene,
+        now: Instant,
+        edge_extra: i32,
+    ) -> Option<Contact> {
         let prev = rest.take();
         let (p, q) = scene.pair()?;
-        let contact = Contact::detect(scene, p, q)?;
+        let contact = Contact::detect_with_edge(scene, p, q, edge_extra)?;
         let mut sample = prev
             .filter(|old| {
                 now.duration_since(old.last) < Duration::from_millis(500)
@@ -345,6 +564,29 @@ impl Observation {
         active: bool,
         now: Instant,
     ) -> Result<Footing> {
+        self.observe_inner(scene, p, active, now, 0)
+    }
+
+    // A failed rope transition can leave the marker just beyond the visible
+    // platform edge. Keep the same multi-frame contact review while allowing
+    // one extra pixel of edge tolerance for that transition only.
+    pub(super) fn observe_failed_lift(
+        &mut self,
+        scene: &Scene,
+        p: Point,
+        now: Instant,
+    ) -> Result<Footing> {
+        self.observe_inner(scene, p, false, now, 1)
+    }
+
+    fn observe_inner(
+        &mut self,
+        scene: &Scene,
+        p: Point,
+        active: bool,
+        now: Instant,
+        edge_extra: i32,
+    ) -> Result<Footing> {
         let timed_out = self
             .since
             .is_some_and(|start| now.duration_since(start) >= Duration::from_millis(1500));
@@ -374,7 +616,7 @@ impl Observation {
             self.landing = None;
             let first = self.since.is_none();
             self.since.get_or_insert(now);
-            if let Some(contact) = Rest::observe(&mut self.rest, scene, now) {
+            if let Some(contact) = Rest::observe_with(&mut self.rest, scene, now, edge_extra) {
                 return Ok(Footing::Contact(contact));
             }
             return Ok(Footing::Waiting {
