@@ -58,6 +58,52 @@ pub(crate) fn staggered(keys: [u16; 4], mask: u8, frame: i32, sign: f32) -> Rgba
 }
 
 #[test]
+fn fixed_arrows_need_125_ms_and_reset_after_a_gap_over_75_ms() {
+    let mut detector = Detector::default();
+    let row = detector.read(&prompt(&CARDINALS)).sequence.unwrap();
+    let began = Instant::now();
+
+    let mut confirmation = Confirmation::default();
+    assert!(confirmation.observe(row, (470, 150), began).is_none());
+    assert!(confirmation
+        .observe(row, (470, 150), began + Duration::from_millis(75))
+        .is_none());
+    assert!(confirmation
+        .observe(row, (470, 150), began + Duration::from_millis(124))
+        .is_none());
+    assert_eq!(
+        confirmation
+            .observe(row, (470, 150), began + Duration::from_millis(125))
+            .map(Sequence::keys),
+        Some(CARDINALS),
+        "the 125 ms minimum is inclusive"
+    );
+
+    let mut confirmation = Confirmation::default();
+    assert!(confirmation.observe(row, (470, 150), began).is_none());
+    assert!(confirmation
+        .observe(row, (470, 150), began + Duration::from_millis(76))
+        .is_none());
+    assert!(confirmation
+        .observe(row, (470, 150), began + Duration::from_millis(126))
+        .is_none());
+    assert_eq!(
+        confirmation
+            .observe(row, (470, 150), began + Duration::from_millis(176))
+            .map(Sequence::keys),
+        None,
+        "a 76 ms gap restarts the stable period"
+    );
+    assert_eq!(
+        confirmation
+            .observe(row, (470, 150), began + Duration::from_millis(201))
+            .map(Sequence::keys),
+        Some(CARDINALS),
+        "125 ms after the reset, the row confirms"
+    );
+}
+
+#[test]
 fn staggered_reversals_in_every_pair_of_slots_and_both_rotation_senses() {
     let mut detector = Detector::default();
     let began = Instant::now();

@@ -4,6 +4,9 @@ use super::{Arrow, Detection, Detector, Rect, RgbaImage, Sequence, MAX_CANDIDATE
 use crate::direction::{DOWN, LEFT, RIGHT, UP};
 use std::time::{Duration, Instant};
 
+const FIXED_CONFIRMATION: Duration = Duration::from_millis(125);
+const MAX_SAMPLE_GAP: Duration = Duration::from_millis(75);
+
 impl Detector {
     // Separate saturated symbols from the blue/cyan backdrop which can merge
     // with an arrow in an ordinary chroma mask. The lower bit is consumed by
@@ -206,11 +209,12 @@ impl Spin {
 }
 
 /// One tracker per scan. Only complete, geometrically consistent rows can
-/// contribute observations. Fixed icons retain the ordinary two-frame check.
+/// contribute observations. Fixed directions need 125 ms of stable evidence.
 #[derive(Default)]
 pub(in crate::navigation) struct Confirmation {
     anchor: Option<(Sequence, (u32, u32), Instant)>,
     slots: [Spin; 4],
+    fixed_since: [Option<Instant>; 4],
 }
 impl Confirmation {
     pub fn clear(&mut self) {
@@ -224,19 +228,23 @@ impl Confirmation {
         now: Instant,
     ) -> Option<Sequence> {
         if self.anchor.is_some_and(|(anchor, old, last)| {
-            size != old
-                || !anchor.agrees(row)
-                || now.duration_since(last) > Duration::from_millis(100)
+            size != old || !anchor.agrees(row) || now.duration_since(last) > MAX_SAMPLE_GAP
         }) {
             self.clear();
         }
         let mut ready = self.anchor.is_some();
         self.anchor.get_or_insert((row, size, now)).2 = now;
-        for (slot, arrow) in self.slots.iter_mut().zip(&mut row.0) {
+        for (index, (slot, arrow)) in self.slots.iter_mut().zip(&mut row.0).enumerate() {
             if let Some(angle) = arrow.angle {
+                self.fixed_since[index] = None;
                 if let Some(key) = slot.observe(angle, now) {
                     arrow.key = key;
                 } else {
+                    ready = false;
+                }
+            } else {
+                let since = self.fixed_since[index].get_or_insert(now);
+                if now.duration_since(*since) < FIXED_CONFIRMATION {
                     ready = false;
                 }
             }
