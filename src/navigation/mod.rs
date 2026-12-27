@@ -39,6 +39,26 @@ use std::{
 pub use ui::Panel;
 pub(crate) use ui::{native_message, suspend_paste};
 use vision::{Point, Rect, Scene, Vision};
+
+const TRANSIENT_UNANCHORED_FRAMES: u8 = 4;
+const TRANSIENT_UNANCHORED_WINDOW: Duration = Duration::from_millis(350);
+
+fn is_transient_unanchored(
+    locked_frame: Rect,
+    locked_terrain: &plan::Terrain,
+    current: &Scene,
+    expected_goal: Point,
+) -> bool {
+    current.frame == locked_frame
+        && locked_terrain.anchored
+        && !current.terrain.anchored
+        && current.terrain.dark == locked_terrain.dark
+        && !current.terrain.shelves.is_empty()
+        && current
+            .pair()
+            .is_some_and(|(_, goal)| near(expected_goal, goal))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Options {
@@ -384,6 +404,12 @@ impl std::error::Error for SceneLost {}
 fn near(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() <= 5 && (a.1 - b.1).abs() <= 4
 }
+enum FrameRead {
+    Scene(Scene),
+    Missing,
+    CaptureBusy,
+}
+
 impl Worker {
     fn event(&self, stage: &'static str, message: impl std::fmt::Display) {
         crate::logging::navigation(
@@ -423,8 +449,37 @@ impl Worker {
         }
     }
     fn read(&mut self, mode: MapRead) -> Result<Option<Scene>> {
-        let mut result = self.read_frame(mode);
-        if matches!(result, Ok(None)) {
+        let mut result = self.read_frame_status(mode);
+        if matches!(result, Ok(FrameRead::CaptureBusy)) {
+            let moving = matches!(mode, MapRead::Moving | MapRead::Arrival);
+            let crop = self.roi.is_some();
+            if crop && mode != MapRead::Preview {
+                // A transient capture-lock contention does NOT mean the minimap moved
+                // or vanished. Keep `self.roi` and learned terrain intact instead of
+                // falling back to an expensive 800x480 full-area re-search storm.
+                if moving {
+                    for attempt in 1..=2 {
+                        self.wait(self.options.moving.min(40), true)?;
+                        result = self.read_frame_status(mode);
+                        self.check(true)?;
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=capture_busy attempt={attempt} crop={crop} found={}",
+                                matches!(result, Ok(FrameRead::Scene(_)))
+                            ),
+                        );
+                        if !matches!(result, Ok(FrameRead::CaptureBusy)) {
+                            break;
+                        }
+                    }
+                }
+                if matches!(result, Ok(FrameRead::CaptureBusy)) {
+                    return Ok(None);
+                }
+            }
+        }
+        if matches!(result, Ok(FrameRead::Missing | FrameRead::CaptureBusy)) {
             let moving = matches!(mode, MapRead::Moving | MapRead::Arrival);
             let crop = self.roi.is_some();
             // The output gate stays closed throughout navigation, including
@@ -438,23 +493,27 @@ impl Worker {
                     } else {
                         self.check(false)?;
                     }
-                    result = self.read_frame(mode);
+                    result = self.read_frame_status(mode);
                     if moving {
                         self.check(true)?;
                         self.event(
                             "nav_recover",
                             format!(
                                 "reason=missing_map attempt={attempt} crop={crop} found={}",
-                                matches!(result, Ok(Some(_)))
+                                matches!(result, Ok(FrameRead::Scene(_)))
                             ),
                         );
                     }
-                    if !matches!(result, Ok(None)) {
+                    if !matches!(result, Ok(FrameRead::Missing | FrameRead::CaptureBusy)) {
                         break;
                     }
                 }
             }
         }
+        let result = result.map(|r| match r {
+            FrameRead::Scene(scene) => Some(scene),
+            FrameRead::Missing | FrameRead::CaptureBusy => None,
+        });
         if !matches!(&result, Ok(Some(_))) {
             // The frame and route are one observation. Never leave an old
             // target/route on display while waiting for a new map.
@@ -468,7 +527,7 @@ impl Worker {
         }
         result
     }
-    fn read_frame(&mut self, mode: MapRead) -> Result<Option<Scene>> {
+    fn read_frame_status(&mut self, mode: MapRead) -> Result<FrameRead> {
         self.frames += 1;
         let started = Instant::now();
         let region = self.roi;
@@ -479,12 +538,22 @@ impl Worker {
         let image = match captured {
             Ok(i) => i,
             Err(e) if region.is_some() => {
-                self.event("nav_capture", format!("roi={region:?} error={e:#}"));
-                return Ok(None);
+                let msg = format!("{e:#}");
+                self.event("nav_capture", format!("roi={region:?} error={msg}"));
+                return Ok(if msg.contains("截图资源忙") {
+                    FrameRead::CaptureBusy
+                } else {
+                    FrameRead::Missing
+                });
             }
             Err(e) if mode != MapRead::Preview => {
-                self.event("nav_capture", format!("search_error={e:#}"));
-                return Ok(None);
+                let msg = format!("{e:#}");
+                self.event("nav_capture", format!("search_error={msg}"));
+                return Ok(if msg.contains("截图资源忙") {
+                    FrameRead::CaptureBusy
+                } else {
+                    FrameRead::Missing
+                });
             }
             Err(e) => return Err(e),
         };
@@ -504,7 +573,7 @@ impl Worker {
                     self.vision.miss(&image)
                 ),
             );
-            return Ok(None);
+            return Ok(FrameRead::Missing);
         };
         let elapsed = started.elapsed();
         let vision_us = elapsed.saturating_sub(grabbed).as_micros();
@@ -573,7 +642,7 @@ impl Worker {
         if map_changed {
             self.event("nav_map", format!("{:?}", s.terrain));
         }
-        Ok(Some(s))
+        Ok(FrameRead::Scene(s))
     }
     fn status(&self, msg: impl Into<String>) {
         let message = msg.into();
@@ -725,6 +794,8 @@ impl Worker {
         let mut candidate = None;
         let mut probe = Probe::default();
         let mut recovered = false;
+        let mut unanchored_frames = 0u8;
+        let mut unanchored_since: Option<Instant> = None;
         loop {
             let active = lease.is_some();
             ensure!(
@@ -839,10 +910,34 @@ impl Worker {
                 return Err(RouteExhausted("黄点持续没有进展，已松键").into());
             }
             if let Some((frame, ref terrain)) = locked {
+                if !s.terrain.consistent_with(terrain)
+                    && is_transient_unanchored(frame, terrain, s, confirmed.unwrap_or(q))
+                {
+                    let now = Instant::now();
+                    let since = *unanchored_since.get_or_insert(now);
+                    if unanchored_frames < TRANSIENT_UNANCHORED_FRAMES
+                        && now.duration_since(since) < TRANSIENT_UNANCHORED_WINDOW
+                    {
+                        unanchored_frames += 1;
+                        if unanchored_frames == 1 {
+                            self.event(
+                                "nav_recover",
+                                format!(
+                                    "reason=transient_unanchored stage=navigate shelves={} player={p:?}",
+                                    s.terrain.shelves.len()
+                                ),
+                            );
+                        }
+                        self.wait(self.options.moving, active)?;
+                        continue;
+                    }
+                }
                 ensure!(
                     s.frame == frame && s.terrain.consistent_with(terrain),
                     SceneLost("地图位置、尺寸或地标改变")
                 );
+                unanchored_frames = 0;
+                unanchored_since = None;
             }
             // A failed lift must acquire the navigation lease before its
             // escape action. This branch runs before the normal observation,

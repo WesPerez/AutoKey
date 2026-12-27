@@ -428,7 +428,9 @@ impl Session {
             edit_gate,
             binding,
             snapshot,
-            |binding, snapshot, check| platform::capture(binding, snapshot, check),
+            |binding, snapshot, check| {
+                platform::capture_recent(binding, snapshot, Duration::from_millis(80), check)
+            },
         )
     }
 
@@ -579,7 +581,25 @@ impl Session {
                             }
                         }
                         // Screen Watch production cadence, with a separate error backoff.
-                        let delay = scan_delay(settings.interval_ms, started.elapsed(), failed);
+                        let elapsed = started.elapsed();
+                        let mut delay = scan_delay(settings.interval_ms, elapsed, failed);
+                        // When an uncached OCR miss ran, keep a bounded cool-down floor so
+                        // slow CPU backends (e.g. Rten in a VM) cannot collapse to an 80ms gap
+                        // and saturate cores at >90% duty cycle.
+                        if !failed {
+                            if let Some(det) = detector.as_ref() {
+                                if det.text_ms > 0 {
+                                    let rest_ms = if elapsed
+                                        >= Duration::from_millis(settings.interval_ms.into())
+                                    {
+                                        u64::from(settings.interval_ms).clamp(500, 2000)
+                                    } else {
+                                        (u64::from(settings.interval_ms) / 2).clamp(250, 1000)
+                                    };
+                                    delay = delay.max(Duration::from_millis(rest_ms));
+                                }
+                            }
+                        }
                         worker_stop.wait(delay);
                     }
                     worker_stop.stop();

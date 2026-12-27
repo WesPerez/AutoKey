@@ -3979,3 +3979,66 @@ fn waiting_for_the_lease_requires_fresh_evidence_and_preserves_review_time() {
         );
     }
 }
+
+#[test]
+fn suspended_rope_two_pixels_from_upper_lip_recovers_while_one_pixel_edge_is_rejected() {
+    // Logged BlueFloor stall at (90, 51) between Shelf { l: 88, r: 125, y: 45 }
+    // (margin = 2) and Shelf { l: 76, r: 97, y: 57 } (margin = 7).
+    let scene = Vision::default()
+        .read(&compact_floors::scene_image((90, 51), (91, 67)))
+        .unwrap();
+    assert!(scene.terrain.anchored && scene.terrain.footing((90, 51)).is_none());
+    let contact = Contact::detect(&scene, (90, 51), (91, 67))
+        .expect("suspended column at margin 2 / 7 should be recoverable");
+    let mut recovery = support::Recovery::default();
+    let step = recovery
+        .take(contact, &scene, Options::default(), &[])
+        .unwrap();
+    assert_eq!(
+        step,
+        Move {
+            action: Action::Descend,
+            to: (90, 57),
+        }
+    );
+    // One pixel from the upper lip ((89, 51), margin = 1) must still be rejected.
+    let mut edge = scene.clone();
+    edge.player = Some((89, 51));
+    assert!(Contact::detect(&edge, (89, 51), (91, 67)).is_none());
+}
+
+#[test]
+fn transient_unanchored_detection_only_matches_same_frame_and_goal() {
+    let anchored = Vision::default()
+        .read(&compact_floors::scene_image((90, 48), (91, 67)))
+        .unwrap();
+    assert!(anchored.terrain.anchored);
+
+    let mut glitch = anchored.clone();
+    glitch.terrain.anchored = false;
+    glitch.terrain.shelves.truncate(4);
+    assert!(is_transient_unanchored(
+        anchored.frame,
+        &anchored.terrain,
+        &glitch,
+        (91, 67),
+    ));
+
+    // Goal moved or map frame changed must still abort immediately.
+    let mut shifted_goal = glitch.clone();
+    shifted_goal.goal = Some((120, 67));
+    assert!(!is_transient_unanchored(
+        anchored.frame,
+        &anchored.terrain,
+        &shifted_goal,
+        (91, 67),
+    ));
+    let mut resized = glitch.clone();
+    resized.frame = [8, 68, 192, 95];
+    assert!(!is_transient_unanchored(
+        anchored.frame,
+        &anchored.terrain,
+        &resized,
+        (91, 67),
+    ));
+}

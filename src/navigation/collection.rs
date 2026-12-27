@@ -292,7 +292,6 @@ impl Worker {
                     }
                 }
                 Err(e) => {
-                    evidence.partial = 0;
                     reason = format!("{e:#}");
                     self.event("nav_arrows", format!("capture_error={reason}"));
                     confirmation.clear();

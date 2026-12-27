@@ -42,11 +42,27 @@ impl Line {
     }
 }
 
+// Fast non-cryptographic hash used strictly as a prefilter before exact pixel equality.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash ^= word;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in bytes.chunks_exact(8).remainder() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 // Quantized BGR before normalization is lossless here: bilinear sampling
 // already rounds each channel to an integer in [0,255]. These are only
 // candidate boxes, never recognized text or a decision to trigger an alert.
 struct Layout {
     source: [u32; 2],
+    hash: u64,
     pixels: Vec<u8>,
     boxes: Vec<Area>,
 }
@@ -54,9 +70,16 @@ const LAYOUT_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_BYTES: usize = 12 * 1024 * 1024;
 
 struct Cached {
+    hash: u64,
     crop: RgbaImage,
     text: String,
     score: f32,
+}
+
+struct DetailEntry {
+    hash: u64,
+    patch: RgbaImage,
+    lines: Vec<Line>,
 }
 
 pub(super) struct Engine {
@@ -70,7 +93,7 @@ pub(super) struct Engine {
     layouts: VecDeque<Layout>,
     cache: VecDeque<Cached>,
     cache_bytes: usize,
-    details: Vec<(RgbaImage, Vec<Line>)>,
+    details: Vec<DetailEntry>,
     previous: Weak<RgbaImage>,
     groups: Vec<Vec<Line>>,
     complete: bool,
@@ -215,6 +238,20 @@ fn detail_areas(frame: &RgbaImage) -> Vec<Area> {
 impl Area {
     fn intersects(self, b: Self) -> bool {
         self.x < b.x + b.w && b.x < self.x + self.w && self.y < b.y + b.h && b.y < self.y + self.h
+    }
+
+    fn covered_by_existing(self, existing: &[Self]) -> bool {
+        let area = u64::from(self.w) * u64::from(self.h);
+        if area == 0 {
+            return false;
+        }
+        existing.iter().any(|&g| {
+            let ix = (self.x + self.w).min(g.x + g.w).saturating_sub(self.x.max(g.x));
+            let iy = (self.y + self.h).min(g.y + g.h).saturating_sub(self.y.max(g.y));
+            let inter = u64::from(ix) * u64::from(iy);
+            let g_area = u64::from(g.w) * u64::from(g.h);
+            inter * 10 >= area * 7 && area * 10 >= g_area * 6
+        })
     }
 }
 
@@ -403,16 +440,51 @@ impl Engine {
         let Some(region) = content(frame) else {
             return self.remember(frame, vec![], true);
         };
-        if region.w.max(region.h) > 960 {
+        check(cancel)?;
+        let lines = self.read_region(frame, region, cancel)?;
+        let global_done = visit(&lines);
+        let mut global_boxes: Vec<Area> = Vec::new();
+        if !lines.is_empty() {
+            global_boxes.extend(lines.iter().map(|l| l.area));
+            groups.push(lines);
+        }
+        if global_done {
+            return self.remember(frame, groups, true);
+        }
+        // Global `det.onnx` runs up to 960px on the long edge and crops text from
+        // native-resolution pixels. At <= 1440px (e.g. 1280x720, 1366x768) the
+        // downscale factor is >= 0.67x, where global detection already resolves UI
+        // text cleanly; running up to 6 extra `detail_areas` passes on animated
+        // game screens wastes >50% of OCR CPU on non-text HUD/background textures.
+        // Keep `detail_areas` for genuinely downscaled high-res frames (> 1440px,
+        // such as 1080p at 0.5x and 1440p at 0.375x).
+        if region.w.max(region.h) > 1440 {
             let mut next = Vec::new();
             for area in detail_areas(frame) {
                 check(cancel)?;
+                // Skip detail regions already cleanly covered by global OCR boxes
+                // unless they are very compact (where downscaling could hide small text).
+                let covered_by_global = !global_boxes.is_empty()
+                    && area.w.max(area.h) > 220
+                    && global_boxes
+                        .iter()
+                        .filter(|b| b.intersects(area))
+                        .count()
+                        >= 2;
+                if covered_by_global {
+                    continue;
+                }
                 let patch =
                     image::imageops::crop_imm(frame.as_ref(), area.x, area.y, area.w, area.h)
                         .to_image();
-                let lines = match self.details.iter().position(|(prev, _)| *prev == patch) {
-                    Some(i) => self.details.swap_remove(i).1,
-                    None => self.read_region(
+                let hash = fnv1a_64(patch.as_raw());
+                let lines = match self
+                    .details
+                    .iter()
+                    .position(|prev| prev.hash == hash && prev.patch == patch)
+                {
+                    Some(i) => self.details.swap_remove(i).lines,
+                    None => self.read_region_excluding(
                         &patch,
                         Area {
                             x: 0,
@@ -420,6 +492,9 @@ impl Engine {
                             w: area.w,
                             h: area.h,
                         },
+                        area.x,
+                        area.y,
+                        &global_boxes,
                         cancel,
                     )?,
                 };
@@ -432,19 +507,13 @@ impl Engine {
                 if !absolute.is_empty() {
                     groups.push(absolute);
                 }
-                next.push((patch, lines));
+                next.push(DetailEntry { hash, patch, lines });
                 if done {
                     self.details = next;
                     return self.remember(frame, groups, false);
                 }
             }
             self.details = next;
-        }
-        check(cancel)?;
-        let lines = self.read_region(frame, region, cancel)?;
-        visit(&lines);
-        if !lines.is_empty() {
-            groups.push(lines);
         }
         self.remember(frame, groups, true)
     }
@@ -472,10 +541,15 @@ impl Engine {
         let size = [scaled(w), scaled(h)];
         sample(frame, region, size, &mut self.sampled);
         check(cancel)?;
+        let sampled_hash = fnv1a_64(&self.sampled);
         if let Some(i) = self
             .layouts
             .iter()
-            .position(|layout| layout.source == [w, h] && layout.pixels == self.sampled)
+            .position(|layout| {
+                layout.hash == sampled_hash
+                    && layout.source == [w, h]
+                    && layout.pixels == self.sampled
+            })
         {
             let entry = self.layouts.remove(i).unwrap();
             let boxes = entry.boxes.clone();
@@ -494,6 +568,7 @@ impl Engine {
             }
             self.layouts.push_back(Layout {
                 source: [w, h],
+                hash: sampled_hash,
                 pixels: self.sampled.clone(),
                 boxes: boxes.clone(),
             });
@@ -514,12 +589,35 @@ impl Engine {
         region: Area,
         cancel: &AtomicBool,
     ) -> Result<Vec<Line>> {
+        self.read_region_excluding(frame, region, 0, 0, &[], cancel)
+    }
+
+    fn read_region_excluding(
+        &mut self,
+        frame: &RgbaImage,
+        region: Area,
+        origin_x: u32,
+        origin_y: u32,
+        already_read: &[Area],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Line>> {
         let areas = self.locate_region(frame, region, cancel)?;
         let mut lines = Vec::new();
         for mut area in areas {
             area.x += region.x;
             area.y += region.y;
             check(cancel)?;
+            if !already_read.is_empty() {
+                let abs = Area {
+                    x: area.x + origin_x,
+                    y: area.y + origin_y,
+                    w: area.w,
+                    h: area.h,
+                };
+                if abs.covered_by_existing(already_read) {
+                    continue;
+                }
+            }
             if !crate::image_match::visible_rect(frame, [area.x, area.y, area.w, area.h]) {
                 continue;
             }
@@ -556,7 +654,12 @@ impl Engine {
         Ok(lines)
     }
     fn cached(&mut self, crop: RgbaImage) -> Result<(String, f32)> {
-        if let Some(index) = self.cache.iter().position(|c| c.crop == crop) {
+        let hash = fnv1a_64(crop.as_raw());
+        if let Some(index) = self
+            .cache
+            .iter()
+            .position(|c| c.hash == hash && c.crop == crop)
+        {
             let item = self.cache.remove(index).unwrap();
             let result = (item.text.clone(), item.score);
             self.cache.push_back(item);
@@ -566,6 +669,7 @@ impl Engine {
         if crop.len() <= 2 * 1024 * 1024 {
             self.cache_bytes += crop.len();
             self.cache.push_back(Cached {
+                hash,
                 crop,
                 text: text.clone(),
                 score,
@@ -629,28 +733,99 @@ impl Engine {
 // Bilinear BGR, channels first. Masked desktop pixels must never reach OCR.
 fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], out: &mut Vec<u8>) {
     let (sw, sh) = (region.w, region.h);
+    let raw = frame.as_raw();
+    let stride = frame.width() as usize * 4;
+    let plane = w * h;
+    out.resize(plane * 3, 0);
+    let (b_plane, rest) = out.split_at_mut(plane);
+    let (g_plane, r_plane) = rest.split_at_mut(plane);
+
+    // Fast 1:1 copy path when no scaling is needed.
+    if sw as usize == w && sh as usize == h {
+        let x_off = region.x as usize * 4;
+        for y in 0..h {
+            let src_row = &raw[(region.y as usize + y) * stride + x_off..];
+            let dst_off = y * w;
+            for x in 0..w {
+                let p = x * 4;
+                if src_row[p + 3] == 0 {
+                    b_plane[dst_off + x] = 0;
+                    g_plane[dst_off + x] = 0;
+                    r_plane[dst_off + x] = 0;
+                } else {
+                    b_plane[dst_off + x] = src_row[p + 2];
+                    g_plane[dst_off + x] = src_row[p + 1];
+                    r_plane[dst_off + x] = src_row[p];
+                }
+            }
+        }
+        return;
+    }
+
     let axis = |at: usize, original: u32, len: usize| {
         let x = ((at as f32 + 0.5) * original as f32 / len as f32 - 0.5)
             .clamp(0., (original - 1) as f32);
         let left = x as u32;
         (left, (left + 1).min(original - 1), x - left as f32)
     };
-    let cols: Vec<_> = (0..w).map(|x| axis(x, sw, w)).collect();
-    out.resize(w * h * 3, 0);
+    let cols: Vec<(usize, usize, f32, f32)> = (0..w)
+        .map(|x| {
+            let (l, r, fx) = axis(x, sw, w);
+            (
+                (l + region.x) as usize * 4,
+                (r + region.x) as usize * 4,
+                1.0 - fx,
+                fx,
+            )
+        })
+        .collect();
     for y in 0..h {
         let (t, b, fy) = axis(y, sh, h);
-        let (t, b) = (t + region.y, b + region.y);
-        for (x, &(l, r, fx)) in cols.iter().enumerate() {
-            let (l, r) = (l + region.x, r + region.x);
-            let [a, b, c, d] = [frame[(l, t)], frame[(r, t)], frame[(l, b)], frame[(r, b)]]
-                .map(|p| if p[3] == 0 { [0; 4] } else { p.0 });
-            for k in 0..3 {
-                let v = 2 - k;
-                let top = a[v] as f32 * (1. - fx) + b[v] as f32 * fx;
-                let low = c[v] as f32 * (1. - fx) + d[v] as f32 * fx;
-                let pixel = (top * (1. - fy) + low * fy).round();
-                out[k * w * h + y * w + x] = pixel as u8;
-            }
+        let top_row = &raw[(t + region.y) as usize * stride..];
+        let bot_row = &raw[(b + region.y) as usize * stride..];
+        let wy0 = 1.0 - fy;
+        let wy1 = fy;
+        let dst_off = y * w;
+        for (x, &(lo, ro, wx0, wx1)) in cols.iter().enumerate() {
+            let (a0, a1, a2) = if top_row[lo + 3] == 0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    top_row[lo + 2] as f32,
+                    top_row[lo + 1] as f32,
+                    top_row[lo] as f32,
+                )
+            };
+            let (b0, b1, b2) = if top_row[ro + 3] == 0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    top_row[ro + 2] as f32,
+                    top_row[ro + 1] as f32,
+                    top_row[ro] as f32,
+                )
+            };
+            let (c0, c1, c2) = if bot_row[lo + 3] == 0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    bot_row[lo + 2] as f32,
+                    bot_row[lo + 1] as f32,
+                    bot_row[lo] as f32,
+                )
+            };
+            let (d0, d1, d2) = if bot_row[ro + 3] == 0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    bot_row[ro + 2] as f32,
+                    bot_row[ro + 1] as f32,
+                    bot_row[ro] as f32,
+                )
+            };
+            b_plane[dst_off + x] = ((a0 * wx0 + b0 * wx1) * wy0 + (c0 * wx0 + d0 * wx1) * wy1).round() as u8;
+            g_plane[dst_off + x] = ((a1 * wx0 + b1 * wx1) * wy0 + (c1 * wx0 + d1 * wx1) * wy1).round() as u8;
+            r_plane[dst_off + x] = ((a2 * wx0 + b2 * wx1) * wy0 + (c2 * wx0 + d2 * wx1) * wy1).round() as u8;
         }
     }
 }
@@ -804,5 +979,58 @@ mod tests {
         assert!(engine
             .locate_region(&page, Area { x: 0, y: 0, w, h }, &AtomicBool::new(true))
             .is_err());
+    }
+
+    #[test]
+    #[ignore = "profiling benchmark for real user 1366x768 Rten OCR workload"]
+    fn bench_rten_1366x768_breakdown() {
+        std::env::set_var("AUTOKEY_OCR_BACKEND", "rten");
+        std::env::set_var("RTEN_NUM_THREADS", model::threads().to_string());
+        let mut engine = Engine::new().unwrap();
+        let src = image::open("tests/fixtures/mushroom-video-arrow.png")
+            .unwrap()
+            .into_rgba8();
+        let frame = Arc::new(image::imageops::resize(
+            &src,
+            1366,
+            768,
+            image::imageops::FilterType::Triangle,
+        ));
+        let cancel = AtomicBool::new(false);
+        // Measure detail_areas count on this game screenshot
+        let details = detail_areas(&frame);
+        println!("detail_areas count={} areas={details:?}", details.len());
+        // Measure global locate + read
+        let t0 = std::time::Instant::now();
+        let region = content(&frame).unwrap();
+        let global_boxes = engine.locate_region(&frame, region, &cancel).unwrap();
+        let t_det = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let global_lines = engine.read_region(&frame, region, &cancel).unwrap();
+        let t_read_cached_det = t1.elapsed();
+        // Now test full engine.read on slightly mutated frame (cold layout)
+        let mut frame2 = (*frame).clone();
+        frame2.put_pixel(10, 10, image::Rgba([1, 2, 3, 255]));
+        frame2.put_pixel(1350, 750, image::Rgba([3, 2, 1, 255]));
+        let frame2 = Arc::new(frame2);
+        let mut total_lines = 0usize;
+        let t2 = std::time::Instant::now();
+        engine
+            .read(&frame2, &cancel, |lines| {
+                total_lines += lines.len();
+                false
+            })
+            .unwrap();
+        let t_full_miss = t2.elapsed();
+        println!(
+            "rten threads={} global_det={:?} global_boxes={} global_rec_after_det={:?} global_lines={} full_read_miss={:?} total_lines={}",
+            model::threads(),
+            t_det,
+            global_boxes.len(),
+            t_read_cached_det,
+            global_lines.len(),
+            t_full_miss,
+            total_lines
+        );
     }
 }

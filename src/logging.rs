@@ -197,10 +197,16 @@ struct Bucket {
     allowed: u32,
     suppressed: u64,
 }
+struct OpenLog {
+    path: PathBuf,
+    file: fs::File,
+    written_len: u64,
+}
 #[derive(Default)]
 struct Logger {
     buckets: HashMap<Key, Bucket>,
     last_prune: Option<Instant>,
+    open: Option<OpenLog>,
 }
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
 fn write_log(error: bool, source: &str, message: &str) {
@@ -358,19 +364,32 @@ impl Logger {
         epoch: u64,
     ) -> io::Result<()> {
         let path = directory.join(LOG_FILE);
-        let len = match fs::metadata(&path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(directory)?;
-                0
+        let same_open = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.path == path);
+        if !same_open {
+            self.open = None;
+        }
+        let len = if let Some(open) = self.open.as_ref() {
+            open.written_len
+        } else {
+            match fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(directory)?;
+                    0
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let full = len.saturating_add(line.len() as u64) > LOG_FILE_LIMIT;
         let expired = self
             .last_prune
             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300));
         if full || expired {
+            // Close the cached handle before compacting/replacing the file on Windows.
+            self.open = None;
             compact(
                 &path,
                 epoch,
@@ -382,11 +401,40 @@ impl Logger {
             )?;
             self.last_prune = Some(now);
         }
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?
-            .write_all(line)
+        if self.open.is_none() {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.open = Some(OpenLog {
+                path: path.clone(),
+                file,
+                written_len: current_len,
+            });
+        }
+        let write_res = {
+            let open = self.open.as_mut().unwrap();
+            open.file.write_all(line).map(|()| {
+                open.written_len = open.written_len.saturating_add(line.len() as u64);
+            })
+        };
+        if write_res.is_err() {
+            // Recover once if the file was externally deleted or rotated.
+            self.open = None;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            file.write_all(line)?;
+            let current_len = file.metadata().map(|m| m.len()).unwrap_or(line.len() as u64);
+            self.open = Some(OpenLog {
+                path,
+                file,
+                written_len: current_len,
+            });
+        }
+        Ok(())
     }
 }
 fn unix_ms() -> u64 {
@@ -703,5 +751,41 @@ mod tests {
                 .count(),
             22
         );
+    }
+    #[test]
+    fn persistent_handle_survives_compaction_and_directory_switch() {
+        let dir_a = Temp::new();
+        let dir_b = Temp::new();
+        let mut logger = Logger::default();
+        let now = Instant::now();
+        let epoch = RETENTION_MS * 2;
+        for i in 0..5 {
+            logger
+                .record(&dir_a.0, false, "src", &format!("a={i}"), None, now, epoch)
+                .unwrap();
+        }
+        assert!(logger.open.is_some());
+        // Trigger 300s periodic prune; persistent handle must close cleanly before MoveFileExW and reopen.
+        logger
+            .record(
+                &dir_a.0,
+                false,
+                "src",
+                "after_prune",
+                None,
+                now + Duration::from_secs(301),
+                epoch + 301_000,
+            )
+            .unwrap();
+        // Switch directory and ensure writes go to the new directory without leaking to dir_a.
+        logger
+            .record(&dir_b.0, false, "src", "b=0", None, now, epoch)
+            .unwrap();
+        let text_a = fs::read_to_string(dir_a.0.join(LOG_FILE)).unwrap();
+        let text_b = fs::read_to_string(dir_b.0.join(LOG_FILE)).unwrap();
+        assert_eq!(text_a.lines().count(), 6);
+        assert!(text_a.contains("after_prune"));
+        assert_eq!(text_b.lines().count(), 1);
+        assert!(text_b.contains("b=0"));
     }
 }

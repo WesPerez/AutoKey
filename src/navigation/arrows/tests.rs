@@ -234,6 +234,47 @@ fn uneven_gaps_from_run_92_require_clear_shapes_and_agree_across_frames() {
     weak[1].margin = 7;
     assert!(!compatible(&weak));
     assert_eq!(frame([904, 340, 42, 44], 1210).reason(), "row_geometry");
+
+    // Real 1366x768 prompt where the center pair is 45px apart while the outer left gap is 141px
+    // (ratio 3.13x) with strong, well-separated orientations.
+    let mut compact_center = Detection {
+        candidates: vec![
+            Arrow {
+                key: UP,
+                angle: None,
+                bounds: [510, 192, 25, 23],
+                score: 88,
+                margin: 15,
+            },
+            Arrow {
+                key: LEFT,
+                angle: None,
+                bounds: [649, 199, 28, 28],
+                score: 88,
+                margin: 13,
+            },
+            Arrow {
+                key: DOWN,
+                angle: None,
+                bounds: [695, 190, 27, 27],
+                score: 92,
+                margin: 16,
+            },
+            Arrow {
+                key: UP,
+                angle: None,
+                bounds: [822, 191, 23, 28],
+                score: 89,
+                margin: 14,
+            },
+        ],
+        ..Default::default()
+    };
+    compact_center.resolve();
+    assert_eq!(
+        compact_center.sequence.map(Sequence::keys),
+        Some([UP, LEFT, DOWN, UP])
+    );
 }
 
 #[test]

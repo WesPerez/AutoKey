@@ -191,11 +191,14 @@ impl Helper {
     }
 
     fn scan(&mut self, frame: &RgbaImage) -> Result<Result<Vec<u64>>> {
+        let payload_len = frame_bytes(frame.width(), frame.height())?;
+        let mut header = [0u8; 8];
+        header[..4].copy_from_slice(&frame.width().to_le_bytes());
+        header[4..8].copy_from_slice(&frame.height().to_le_bytes());
         let mut guard = self.pipe.input.lock();
         let input = guard.as_mut().context("本地文字识别已停止")?;
-        input.write_all(&frame.width().to_le_bytes())?;
-        input.write_all(&frame.height().to_le_bytes())?;
-        input.write_all(&frame.as_raw()[..frame_bytes(frame.width(), frame.height())?])?;
+        input.write_all(&header)?;
+        input.write_all(&frame.as_raw()[..payload_len])?;
         drop(guard);
         let mut line = String::new();
         ensure!(self.output.read_line(&mut line)? > 0, "识别组件已退出");
@@ -409,12 +412,11 @@ pub(crate) fn serve() -> Result<()> {
 
 fn read_frames(tx: std::sync::mpsc::SyncSender<Arc<RgbaImage>>) -> Result<()> {
     let mut input = io::stdin().lock();
-    let mut header = [0; 4];
+    let mut header = [0u8; 8];
     while !input.fill_buf()?.is_empty() {
         input.read_exact(&mut header)?;
-        let w = u32::from_le_bytes(header);
-        input.read_exact(&mut header)?;
-        let h = u32::from_le_bytes(header);
+        let w = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let h = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let mut pixels = vec![0u8; frame_bytes(w, h)?];
         input.read_exact(&mut pixels)?;
         let frame = Arc::new(RgbaImage::from_raw(w, h, pixels).unwrap());

@@ -3,7 +3,6 @@
 use super::{ClickMode, Phase, Snapshot};
 use crate::gui::theme::{ACCENT_BLUE, BORDER, CARD_BG, STOP_RED, TEXT_PRIMARY, TEXT_SECONDARY};
 use eframe::egui;
-use std::time::Duration;
 
 pub(super) struct UiActions {
     pub toggle: bool,
@@ -14,6 +13,7 @@ pub(super) fn show_panel(
     ctx: &egui::Context,
     running: bool,
     snap: &Snapshot,
+    auto_monitor: &mut bool,
     auto_click: &mut bool,
     auto_confirm: &mut bool,
     click_mode: &mut ClickMode,
@@ -89,9 +89,11 @@ pub(super) fn show_panel(
 
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(auto_click, "自动点击数字 (1-4)");
+                        ui.checkbox(auto_monitor, "绑定后自动开启识别监控");
                         ui.add_space(12.0);
-                        ui.checkbox(auto_confirm, "完成后自动点击确认");
+                        ui.checkbox(auto_click, "自动点击数字 (1-4，默认关闭)");
+                        ui.add_space(12.0);
+                        ui.checkbox(auto_confirm, "完成后自动点击确认 (默认关闭)");
                         ui.add_space(12.0);
                         ui.label("点击方式:");
                         ui.radio_value(click_mode, ClickMode::Auto, "前台自动");
@@ -118,10 +120,10 @@ pub(super) fn show_panel(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "已完成 {} 轮闭环 · 轮询 {:.0}/新帧 {:.0} FPS · 截图 {:.1}ms · 识别 {:.1}ms",
+                                    "已完成 {} 轮闭环 · 轮询 {:.0}/画面变化 {:.0} FPS · 截图 {:.1}ms · 识别 {:.1}ms",
                                     snap.completed_runs,
                                     snap.fps,
-                                    snap.fresh_fps,
+                                    snap.changed_fps,
                                     snap.last_capture_ms,
                                     snap.last_proc_ms
                                 ))
@@ -203,20 +205,24 @@ pub(super) fn show_panel(
                         }
                     });
 
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "总捕获/画面变化/内容未变: {}/{}/{} · 截图失败: {} · 弹窗状态: {}",
+                            snap.frames,
+                            snap.changed_frames,
+                            snap.unchanged_frames,
+                            snap.capture_failures,
+                            if snap.popup_visible { "已锁定中央弹窗" } else { "等待出现" }
+                        ))
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                    );
                     if let Some(cue) = snap.initial_cue {
-                        ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "初始锁定方式: {} · 总帧/新帧/静帧: {}/{}/{} · 截图失败: {} · 弹窗状态: {}",
-                                cue,
-                                snap.frames,
-                                snap.fresh_frames,
-                                snap.stale_frames,
-                                snap.capture_failures,
-                                if snap.popup_visible { "已锁定中央弹窗" } else { "等待出现" }
-                            ))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
+                            egui::RichText::new(format!("初始锁定方式: {cue}"))
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
                         );
                     }
                 });
@@ -246,7 +252,7 @@ pub(super) fn show_panel(
                     ui.add_space(6.0);
                     if snap.logs.is_empty() {
                         ui.label(
-                            egui::RichText::new("暂无记录 · 开启监控后将自动检测中央蘑菇弹窗并闭环执行。")
+                            egui::RichText::new("暂无记录 · 开启监控后默认仅识别并写入 logs/ 持久化日志，不执行自动点击。")
                                 .size(12.0)
                                 .color(TEXT_SECONDARY),
                         );
@@ -259,9 +265,6 @@ pub(super) fn show_panel(
         });
     });
 
-    if running {
-        ctx.request_repaint_after(Duration::from_millis(60));
-    }
     actions
 }
 

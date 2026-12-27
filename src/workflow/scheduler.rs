@@ -329,7 +329,16 @@ pub fn run(
         output,
         status,
         |workflow, round, commands, binding, snapshot, output, status, id| {
-            execute_slice(
+            let mut live_capture = |snap: &BindingSnapshot, check: &mut dyn FnMut() -> Result<()>| {
+                platform::capture(binding, snap, check)
+            };
+            let mut wait_capture =
+                |snap: &BindingSnapshot, poll_ms: u32, check: &mut dyn FnMut() -> Result<()>| {
+                    let max_age =
+                        Duration::from_millis((u64::from(poll_ms) / 2).clamp(55, 125));
+                    platform::capture_recent_shared(binding, snap, max_age, check)
+                };
+            execute_slice_with_wait_capture(
                 workflow,
                 round,
                 commands,
@@ -338,7 +347,8 @@ pub fn run(
                 output,
                 status,
                 id,
-                |snap, check| platform::capture(binding, snap, check),
+                &mut live_capture,
+                Some(&mut wait_capture),
             )
         },
     )

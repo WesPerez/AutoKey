@@ -339,9 +339,9 @@ pub(super) fn execute_with_capture(
     output: &Arc<OutputGate>,
     status: &RwLock<String>,
     task_id: u64,
-    capture: impl FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+    mut capture: impl FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
 ) -> Outcome {
-    execute_slice(
+    execute_slice_with_wait_capture(
         workflow,
         &mut Round::default(),
         commands,
@@ -350,11 +350,13 @@ pub(super) fn execute_with_capture(
         output,
         status,
         task_id,
-        capture,
+        &mut capture,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn execute_slice(
     workflow: &Workflow,
     round: &mut Round,
@@ -365,6 +367,39 @@ pub(super) fn execute_slice(
     status: &RwLock<String>,
     task_id: u64,
     mut capture: impl FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+) -> Outcome {
+    execute_slice_with_wait_capture(
+        workflow,
+        round,
+        commands,
+        binding,
+        snapshot,
+        output,
+        status,
+        task_id,
+        &mut capture,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_slice_with_wait_capture<'a>(
+    workflow: &Workflow,
+    round: &mut Round,
+    commands: &Receiver<AppCommand>,
+    binding: &Arc<WindowBinding>,
+    snapshot: BindingSnapshot,
+    output: &Arc<OutputGate>,
+    status: &RwLock<String>,
+    task_id: u64,
+    mut capture: &mut dyn FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+    mut wait_capture: Option<
+        &'a mut dyn FnMut(
+            &BindingSnapshot,
+            u32,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Arc<RgbaImage>>,
+    >,
 ) -> Outcome {
     let start = Instant::now();
     let mut current_step = 0usize;
@@ -549,11 +584,16 @@ pub(super) fn execute_slice(
                         .context("等待图片缺少已准备的模板")?;
                     let scan_start = Instant::now();
                     let snap = control.snapshot.clone();
-                    let frame = capture(&snap, &mut || control.check());
+                    let frame = match wait_capture.as_deref_mut() {
+                        Some(recent) => recent(&snap, *poll_ms, &mut || control.check()),
+                        None => capture(&snap, &mut || control.check()).map(Arc::new),
+                    };
                     control.check()?;
                     ensure!(binding.is_current(&snap), "绑定窗口已更改");
                     let probe = match frame {
-                        Ok(frame) => waiting.probe(frame, *region, matcher, || control.check()),
+                        Ok(frame) => {
+                            waiting.probe_shared(frame, *region, matcher, || control.check())
+                        }
                         Err(error) => Err(error),
                     };
                     control.check()?;
@@ -958,23 +998,37 @@ pub(super) fn execute_slice(
 // Only a completed miss on identical pixels can be reused. A hit is consumed
 // immediately and never carried over to a later step or round.
 impl Waiting {
+    #[cfg(test)]
     fn probe(
         &mut self,
         frame: RgbaImage,
         region: Option<Region>,
         matcher: &vision::Matcher,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<vision::Hit>> {
+        self.probe_shared(Arc::new(frame), region, matcher, check)
+    }
+
+    fn probe_shared(
+        &mut self,
+        frame: Arc<RgbaImage>,
+        region: Option<Region>,
+        matcher: &vision::Matcher,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Option<vision::Hit>> {
         let search = match region {
-            Some(r) => r.crop(&frame)?,
+            Some(r) => Arc::new(r.crop(&frame)?),
             None => frame,
         };
         check()?;
-        if self.miss.as_deref() == Some(&search) {
+        if self
+            .miss
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &search) || prev.as_ref() == search.as_ref())
+        {
             return Ok(None);
         }
         self.miss = None;
-        let search = Arc::new(search);
         let hit = matcher.find_shared(search.clone(), check)?;
         if hit.is_none() {
             self.miss = Some(search);

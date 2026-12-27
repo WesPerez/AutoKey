@@ -64,36 +64,42 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     let scale = (480.0 / w.max(h) as f32).min(1.0);
     let sw = (w as f32 * scale).round().max(1.0) as u32;
     let sh = (h as f32 * scale).round().max(1.0) as u32;
-    let small = if sw == w && sh == h {
-        frame.clone()
-    } else {
-        image::imageops::resize(frame, sw, sh, image::imageops::FilterType::Triangle)
-    };
+    // Only the upper half (y <= 48%) is searched for the 4 top score wells; sampling directly
+    // from the source RGBA buffer avoids full-frame Triangle resize allocation on every frame.
+    let sh_scan = ((sh * 48 / 100) + 2).min(sh);
+    let x_map: Vec<usize> = (0..sw)
+        .map(|x| (((x as f32 + 0.5) / scale) as u32).min(w - 1) as usize)
+        .collect();
+    let y_map: Vec<usize> = (0..sh_scan)
+        .map(|y| (((y as f32 + 0.5) / scale) as u32).min(h - 1) as usize)
+        .collect();
+    let raw = frame.as_raw();
+    let src_stride = w as usize * 4;
 
     let stride = sw as usize + 1;
-    let mut dark_int = vec![0u32; stride * (sh as usize + 1)];
-    for y in 0..sh {
+    let mut dark_int = vec![0u32; stride * (sh_scan as usize + 1)];
+    let mut row_dark_prefix = vec![0u32; sh_scan as usize + 1];
+    for y in 0..sh_scan {
+        let row_off = y_map[y as usize] * src_stride;
         let mut row = 0u32;
+        let dst_row = (y as usize + 1) * stride;
+        let prev_row = y as usize * stride;
         for x in 0..sw {
-            let p = small.get_pixel(x, y);
-            let gray = (u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3;
+            let off = row_off + x_map[x as usize] * 4;
+            let gray = (u16::from(raw[off]) + u16::from(raw[off + 1]) + u16::from(raw[off + 2])) / 3;
             row += u32::from(gray < 48);
-            let idx = (y as usize + 1) * stride + x as usize + 1;
-            dark_int[idx] = dark_int[idx - stride] + row;
+            dark_int[dst_row + x as usize + 1] = dark_int[prev_row + x as usize + 1] + row;
         }
+        row_dark_prefix[y as usize + 1] = row_dark_prefix[y as usize] + row;
     }
 
-    let dark_frac = |x: u32, y: u32, bw: u32, bh: u32| -> f32 {
-        let x2 = (x + bw).min(sw);
-        let y2 = (y + bh).min(sh);
-        if x2 <= x || y2 <= y {
-            return 0.0;
-        }
-        let n = dark_int[y2 as usize * stride + x2 as usize]
+    let dark_sum = |x: u32, y: u32, bw: u32, bh: u32| -> u32 {
+        let x2 = x + bw;
+        let y2 = y + bh;
+        dark_int[y2 as usize * stride + x2 as usize]
             + dark_int[y as usize * stride + x as usize]
             - dark_int[y as usize * stride + x2 as usize]
-            - dark_int[y2 as usize * stride + x as usize];
-        n as f32 / ((x2 - x) * (y2 - y)) as f32
+            - dark_int[y2 as usize * stride + x as usize]
     };
 
     // Search for the 4-well horizontal group in the upper-middle band of the ROI.
@@ -112,40 +118,76 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
         let x_lo = sw * 22 / 100;
         let x_hi = (sw * 78 / 100).saturating_sub(gw);
         let y_lo = sh * 3 / 100;
-        let y_hi = (sh * 45 / 100).saturating_sub(bh);
+        let y_hi = (sh * 45 / 100).min(sh_scan).saturating_sub(bh);
         if x_hi <= x_lo || y_hi <= y_lo {
             continue;
         }
+        let well_area = (bw * bh) as f32;
+        let inv_well = 1.0 / well_area;
+        let inv_gap = 1.0 / (gap * bh) as f32;
+        let min_band_dark = (well_area * (0.48 * 3.0 + 0.28)).floor() as u32;
+        let step_w = bw + gap;
+        let min_well_px = (well_area * 0.28) as u32;
+        let hit_well_px = (well_area * 0.48) as u32;
         for y in (y_lo..=y_hi).step_by(2) {
+            if row_dark_prefix[(y + bh) as usize] - row_dark_prefix[y as usize] < min_band_dark {
+                continue;
+            }
+            let y_top = y as usize * stride;
+            let y_bot = (y + bh) as usize * stride;
             for x in (x_lo..=x_hi).step_by(2) {
-                let mut dark_wells = 0usize;
-                let mut well_sum = 0.0f32;
-                let mut min_well = 1.0f32;
-                for i in 0..4 {
-                    let f = dark_frac(x + i * (bw + gap), y, bw, bh);
-                    if f > 0.48 {
-                        dark_wells += 1;
-                    }
-                    well_sum += f;
-                    min_well = min_well.min(f);
+                // Fast pre-check on well 0 and well 1 before touching the remaining wells/gaps.
+                let x0 = x as usize;
+                let n0 = dark_int[y_bot + x0 + bw as usize] + dark_int[y_top + x0]
+                    - dark_int[y_top + x0 + bw as usize]
+                    - dark_int[y_bot + x0];
+                if n0 < min_well_px {
+                    continue;
                 }
+                let x1 = (x + step_w) as usize;
+                let n1 = dark_int[y_bot + x1 + bw as usize] + dark_int[y_top + x1]
+                    - dark_int[y_top + x1 + bw as usize]
+                    - dark_int[y_bot + x1];
+                if n1 < min_well_px {
+                    continue;
+                }
+                let mut dark_wells = usize::from(n0 > hit_well_px) + usize::from(n1 > hit_well_px);
+                if dark_wells == 0 {
+                    continue;
+                }
+                let n2 = dark_sum(x + 2 * step_w, y, bw, bh);
+                if n2 < min_well_px {
+                    continue;
+                }
+                dark_wells += usize::from(n2 > hit_well_px);
+                if dark_wells < 2 {
+                    continue;
+                }
+                let n3 = dark_sum(x + 3 * step_w, y, bw, bh);
+                if n3 < min_well_px {
+                    continue;
+                }
+                dark_wells += usize::from(n3 > hit_well_px);
                 if dark_wells < 3 {
                     continue;
                 }
+                let f0 = n0 as f32 * inv_well;
+                let f1 = n1 as f32 * inv_well;
+                let f2 = n2 as f32 * inv_well;
+                let f3 = n3 as f32 * inv_well;
+                let min_well = f0.min(f1).min(f2).min(f3);
                 if min_well < 0.28 {
                     continue;
                 }
+                let well_sum = f0 + f1 + f2 + f3;
                 // Verify gaps between wells are brighter/lighter than the dark wells themselves
                 // individually AND on average (prevents matching a uniform solid dark rectangle!).
-                let mut gap_sum = 0.0f32;
-                let mut max_gap = 0.0f32;
-                for i in 0..3 {
-                    let gf = dark_frac(x + i * (bw + gap) + bw, y, gap, bh);
-                    gap_sum += gf;
-                    max_gap = max_gap.max(gf);
-                }
+                let g0 = dark_sum(x + bw, y, gap, bh) as f32 * inv_gap;
+                let g1 = dark_sum(x + step_w + bw, y, gap, bh) as f32 * inv_gap;
+                let g2 = dark_sum(x + 2 * step_w + bw, y, gap, bh) as f32 * inv_gap;
                 let avg_well = well_sum / 4.0;
-                let avg_gap = gap_sum / 3.0;
+                let avg_gap = (g0 + g1 + g2) / 3.0;
+                let max_gap = g0.max(g1).max(g2);
                 if avg_well - avg_gap < 0.16 || avg_well - max_gap < 0.08 {
                     continue;
                 }
@@ -179,14 +221,15 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     let scan_x0 = gx.saturating_sub(pad_x);
     let scan_x1 = (gx + gw + pad_x).min(sw);
     let scan_y0 = gy + bh / 5;
-    let scan_y1 = (gy + bh - bh / 5).min(sh).max(scan_y0 + 1);
+    let scan_y1 = (gy + bh - bh / 5).min(sh_scan).max(scan_y0 + 1);
     let scan_h = (scan_y1 - scan_y0) as f32;
     let mut dark_cols = Vec::with_capacity((scan_x1 - scan_x0) as usize);
     for x in scan_x0..scan_x1 {
         let mut cnt = 0u32;
+        let sx = x_map[x as usize] * 4;
         for y in scan_y0..scan_y1 {
-            let p = small.get_pixel(x, y);
-            let gray = (u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3;
+            let off = y_map[y as usize] * src_stride + sx;
+            let gray = (u16::from(raw[off]) + u16::from(raw[off + 1]) + u16::from(raw[off + 2])) / 3;
             cnt += u32::from(gray < 48);
         }
         dark_cols.push(cnt as f32 / scan_h >= 0.45);
@@ -249,12 +292,160 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     if rw < 120 || rh < 80 {
         return None;
     }
-    Some(PopupRect {
+    let rect = PopupRect {
         x: rx,
         y: ry,
         w: rw,
         h: rh,
-    })
+    };
+    if !verify_popup_structure(frame, rect) {
+        return None;
+    }
+    Some(rect)
+}
+
+/// Lightweight structural verification of a candidate `PopupRect` directly on the source RGBA
+/// buffer (~360 sampled pixels, < 0.02 ms). Rejects normal game-map false positives that happen
+/// to contain 3~4 dark patches in the upper half by requiring:
+/// 1. A bright, low-saturation stage floor (`y in [0.58, 0.79]`, `x in [0.06, 0.94]`).
+/// 2. Four uniform bottom digit buttons (`y in [0.85, 0.94]` at `SLOT_NORM_XS`), either all
+///    disabled neutral gray or all active cyan/blue-green, with consistent color across all 4.
+pub(crate) fn verify_popup_structure(frame: &RgbaImage, rect: PopupRect) -> bool {
+    let (w, h) = frame.dimensions();
+    let raw = frame.as_raw();
+    let stride = w as usize * 4;
+    let rx = rect.x as f32;
+    let ry = rect.y as f32;
+    let rw = rect.w as f32;
+    let rh = rect.h as f32;
+
+    // 1. Bright low-saturation stage floor.
+    let sx0 = ((rx + rw * 0.06).round().max(0.0) as u32).min(w.saturating_sub(1));
+    let sx1 = ((rx + rw * 0.94).round().max(0.0) as u32).min(w);
+    let sy0 = ((ry + rh * 0.58).round().max(0.0) as u32).min(h.saturating_sub(1));
+    let sy1 = ((ry + rh * 0.79).round().max(0.0) as u32).min(h);
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return false;
+    }
+    let step_x = ((sx1 - sx0) / 20).max(1);
+    let step_y = ((sy1 - sy0) / 10).max(1);
+    let mut stage_total = 0u32;
+    let mut stage_bright = 0u32;
+    let mut stage_lum_sum = 0u64;
+    let mut y = sy0;
+    while y < sy1 {
+        let row_off = y as usize * stride;
+        let mut x = sx0;
+        while x < sx1 {
+            let off = row_off + x as usize * 4;
+            let r = raw[off];
+            let g = raw[off + 1];
+            let b = raw[off + 2];
+            let lum = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+            stage_total += 1;
+            stage_lum_sum += u64::from(lum);
+            if lum >= 148 && sat <= 115 {
+                stage_bright += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if stage_total == 0 {
+        return false;
+    }
+    let stage_bright_frac = stage_bright as f32 / stage_total as f32;
+    let stage_avg_lum = stage_lum_sum as f32 / stage_total as f32;
+    if stage_bright_frac < 0.45 || stage_avg_lum < 150.0 {
+        return false;
+    }
+
+    // 2. Bottom 4 digit buttons at SLOT_NORM_XS, y in [0.85, 0.94].
+    let by0 = ((ry + rh * 0.85).round().max(0.0) as u32).min(h.saturating_sub(1));
+    let by1 = ((ry + rh * 0.94).round().max(0.0) as u32).min(h);
+    if by1 <= by0 {
+        return false;
+    }
+    let by_step = ((by1 - by0) / 5).max(1);
+    let mut btn_means = [[0.0f32; 3]; 4];
+    let mut gray_fracs = [0.0f32; 4];
+    let mut cyan_fracs = [0.0f32; 4];
+
+    for (idx, &nx) in SLOT_NORM_XS.iter().enumerate() {
+        let bx0 = ((rx + rw * (nx - 0.07)).round().max(0.0) as u32).min(w.saturating_sub(1));
+        let bx1 = ((rx + rw * (nx + 0.07)).round().max(0.0) as u32).min(w);
+        if bx1 <= bx0 {
+            return false;
+        }
+        let bx_step = ((bx1 - bx0) / 8).max(1);
+        let mut tot = 0u32;
+        let mut gray_cnt = 0u32;
+        let mut cyan_cnt = 0u32;
+        let mut r_sum = 0u64;
+        let mut g_sum = 0u64;
+        let mut b_sum = 0u64;
+        let mut by = by0;
+        while by < by1 {
+            let row_off = by as usize * stride;
+            let mut bx = bx0;
+            while bx < bx1 {
+                let off = row_off + bx as usize * 4;
+                let r = raw[off];
+                let g = raw[off + 1];
+                let b = raw[off + 2];
+                let lum = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+                let sat = r.max(g).max(b) - r.min(g).min(b);
+                tot += 1;
+                r_sum += u64::from(r);
+                g_sum += u64::from(g);
+                b_sum += u64::from(b);
+                if (75..=200).contains(&lum) && sat <= 52 {
+                    gray_cnt += 1;
+                }
+                if g >= r.saturating_add(30)
+                    && b >= r.saturating_add(35)
+                    && g >= 100
+                    && b >= 110
+                {
+                    cyan_cnt += 1;
+                }
+                bx += bx_step;
+            }
+            by += by_step;
+        }
+        if tot == 0 {
+            return false;
+        }
+        btn_means[idx] = [
+            r_sum as f32 / tot as f32,
+            g_sum as f32 / tot as f32,
+            b_sum as f32 / tot as f32,
+        ];
+        gray_fracs[idx] = gray_cnt as f32 / tot as f32;
+        cyan_fracs[idx] = cyan_cnt as f32 / tot as f32;
+    }
+
+    let all_gray = gray_fracs.iter().all(|&f| f >= 0.45)
+        && (gray_fracs.iter().sum::<f32>() / 4.0) >= 0.60;
+    let all_cyan = cyan_fracs.iter().all(|&f| f >= 0.45)
+        && (cyan_fracs.iter().sum::<f32>() / 4.0) >= 0.60;
+    if !all_gray && !all_cyan {
+        return false;
+    }
+
+    // All 4 buttons should share consistent appearance (tolerates single-button hover highlight).
+    let mut max_diff = 0.0f32;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let diff = ((btn_means[i][0] - btn_means[j][0]).abs()
+                + (btn_means[i][1] - btn_means[j][1]).abs()
+                + (btn_means[i][2] - btn_means[j][2]).abs())
+                / 3.0;
+            max_diff = max_diff.max(diff);
+        }
+    }
+    max_diff <= 45.0
 }
 
 /// Detect which mushroom slot (`1..=4`) is initially marked as Fiona inside `popup`.
@@ -514,11 +705,6 @@ pub(crate) fn detect_confirm_button(frame: &RgbaImage) -> Option<(u32, u32)> {
     let scale = (400.0 / w.max(h) as f32).min(1.0);
     let sw = (w as f32 * scale).round().max(1.0) as u32;
     let sh = (h as f32 * scale).round().max(1.0) as u32;
-    let small = if sw == w && sh == h {
-        frame.clone()
-    } else {
-        image::imageops::resize(frame, sw, sh, image::imageops::FilterType::Triangle)
-    };
 
     // Search only the central band where the completion dialog sits.
     let x_lo = sw * 22 / 100;
@@ -528,11 +714,22 @@ pub(crate) fn detect_confirm_button(frame: &RgbaImage) -> Option<(u32, u32)> {
 
     let rw = (x_hi - x_lo) as usize;
     let rh = (y_hi - y_lo) as usize;
+    let raw = frame.as_raw();
+    let src_stride = w as usize * 4;
+    let x_map: Vec<usize> = (0..rw)
+        .map(|rx| ((((x_lo + rx as u32) as f32 + 0.5) / scale) as u32).min(w - 1) as usize * 4)
+        .collect();
     let mut mask = vec![false; rw * rh];
     for ry in 0..rh {
+        let sy = ((((y_lo + ry as u32) as f32 + 0.5) / scale) as u32).min(h - 1) as usize;
+        let row_off = sy * src_stride;
         for rx in 0..rw {
-            let p = small.get_pixel(x_lo + rx as u32, y_lo + ry as u32);
-            let (r, g, b) = (i16::from(p[0]), i16::from(p[1]), i16::from(p[2]));
+            let off = row_off + x_map[rx];
+            let (r, g, b) = (
+                i16::from(raw[off]),
+                i16::from(raw[off + 1]),
+                i16::from(raw[off + 2]),
+            );
             // MapleStory green/lime confirm button fill
             if g >= 115 && g - r >= 22 && g - b >= 32 && r <= 190 && b <= 160 {
                 mask[ry * rw + rx] = true;

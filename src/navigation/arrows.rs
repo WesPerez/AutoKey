@@ -132,7 +132,7 @@ fn compatible(row: &[Arrow]) -> bool {
     let strong = row.iter().all(|a| a.score >= 82 && a.margin >= 10);
     min_gap * 10 >= size * 13
         && max_gap <= size * 7
-        && (10 * max_gap <= 27 * min_gap || (strong && max_gap <= 3 * min_gap))
+        && (10 * max_gap <= 27 * min_gap || (strong && 10 * max_gap <= 33 * min_gap))
 }
 impl Detection {
     pub fn reason(&self) -> &'static str {

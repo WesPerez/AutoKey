@@ -215,6 +215,46 @@ impl MushroomTracker {
         nearest_slot(self.tracks[self.target_id].x, &self.slot_xs)
     }
 
+    /// Current tracked state `(x, y, vx, vy, ax, occluded_ms)` of the marked target mushroom.
+    pub(crate) fn target_track(&self) -> Track {
+        self.tracks[self.target_id]
+    }
+
+    /// Current tracked states of all 4 mushrooms in stage coordinates (`192×84`).
+    pub(crate) fn all_tracks(&self) -> [Track; 4] {
+        self.tracks
+    }
+
+    /// Current horizontal/vertical movement direction label of the target mushroom.
+    pub(crate) fn target_direction(&self) -> &'static str {
+        let t = self.tracks[self.target_id];
+        let h = if t.vx > 0.65 {
+            "右"
+        } else if t.vx < -0.65 {
+            "左"
+        } else {
+            ""
+        };
+        let v = if t.vy < -0.55 {
+            "上"
+        } else if t.vy > 0.55 {
+            "下"
+        } else {
+            ""
+        };
+        match (h, v) {
+            ("右", "上") => "右上",
+            ("右", "下") => "右下",
+            ("左", "上") => "左上",
+            ("左", "下") => "左下",
+            ("右", "") => "右",
+            ("左", "") => "左",
+            ("", "上") => "上",
+            ("", "下") => "下",
+            _ => "静止",
+        }
+    }
+
     /// Feed one new frame captured `dt_ms` milliseconds after the previous frame.
     pub(crate) fn update(&mut self, frame: &RgbaImage, popup: PopupRect, dt_ms: u32) -> TrackEvent {
         let dt_ms = dt_ms.clamp(8, 120);

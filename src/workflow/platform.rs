@@ -16,6 +16,127 @@ use windows::Win32::{
 
 const MAX_PIXELS: u64 = 8_500_000;
 static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
+static CAPTURE_WAIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static CAPTURE_WAKE: parking_lot::Condvar = parking_lot::Condvar::new();
+
+struct SharedClientFrame {
+    hwnd: isize,
+    size: (u32, u32),
+    origin: POINT,
+    captured_at: Instant,
+    frame: Arc<RgbaImage>,
+}
+
+static SHARED_CLIENT_FRAME: parking_lot::Mutex<Option<SharedClientFrame>> =
+    parking_lot::Mutex::new(None);
+
+/// Store the latest visible full-client capture at most once every ~25 ms so read-only
+/// background monitors (such as idle mushroom popup watching and concurrent polling) can
+/// reuse it without another GDI capture or `CAPTURE_BUSY` contention.
+fn publish_shared_frame(hwnd: isize, size: (u32, u32), origin: POINT, image: &RgbaImage) {
+    let now = Instant::now();
+    {
+        let guard = SHARED_CLIENT_FRAME.lock();
+        if let Some(entry) = guard.as_ref() {
+            if entry.hwnd == hwnd
+                && entry.size == size
+                && entry.origin == origin
+                && now.saturating_duration_since(entry.captured_at) < Duration::from_millis(25)
+            {
+                return;
+            }
+        }
+    }
+    let frame = Arc::new(image.clone());
+    *SHARED_CLIENT_FRAME.lock() = Some(SharedClientFrame {
+        hwnd,
+        size,
+        origin,
+        captured_at: now,
+        frame,
+    });
+}
+
+/// Slice a client-relative ROI from a very recent full-client capture of the same window,
+/// avoiding redundant GDI BitBlt and lock contention during idle monitoring.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shared_client_crop(
+    target: &BoundWindow,
+    region: [u32; 4],
+    max_age: Duration,
+) -> Option<RgbaImage> {
+    let (frame, size) = {
+        let guard = SHARED_CLIENT_FRAME.lock();
+        let entry = guard.as_ref()?;
+        if entry.hwnd != target.hwnd() || entry.captured_at.elapsed() > max_age {
+            return None;
+        }
+        (Arc::clone(&entry.frame), entry.size)
+    };
+    let [x, y, w, h] = region;
+    if w == 0 || h == 0 || x.saturating_add(w) > size.0 || y.saturating_add(h) > size.1 {
+        return None;
+    }
+    let src_stride = size.0 as usize * 4;
+    let dst_stride = w as usize * 4;
+    let src = frame.as_raw();
+    let mut out = vec![0u8; dst_stride * h as usize];
+    let x_off = x as usize * 4;
+    for row in 0..h as usize {
+        let src_start = (y as usize + row) * src_stride + x_off;
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&src[src_start..src_start + dst_stride]);
+    }
+    RgbaImage::from_raw(w, h, out)
+}
+
+/// Reuse a fresh visible full-client frame within `max_age` as a shared `Arc<RgbaImage>`
+/// for read-only polling monitors without cloning the full 4+ MB pixel buffer.
+pub(crate) fn capture_recent_shared(
+    binding: &Arc<WindowBinding>,
+    snapshot: &BindingSnapshot,
+    #[cfg_attr(test, allow(unused_variables))] max_age: Duration,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Arc<RgbaImage>> {
+    check()?;
+    ensure!(binding.is_current(snapshot), "绑定窗口已更改");
+    #[cfg(not(test))]
+    {
+        let target = snapshot.target();
+        let cached = {
+            let guard = SHARED_CLIENT_FRAME.lock();
+            guard.as_ref().and_then(|entry| {
+                (entry.hwnd == target.hwnd() && entry.captured_at.elapsed() <= max_age)
+                    .then(|| (entry.size, entry.origin, Arc::clone(&entry.frame)))
+            })
+        };
+        if let Some((size, origin, frame)) = cached {
+            let _dpi = Dpi::enter();
+            if let Ok(cur_size) = client_size(target) {
+                let mut cur_origin = POINT::default();
+                let hwnd = HWND(target.hwnd() as *mut _);
+                let ok_origin = unsafe { ClientToScreen(hwnd, &mut cur_origin).as_bool() };
+                if ok_origin && cur_size == size && cur_origin == origin {
+                    return Ok(frame);
+                }
+            }
+        }
+    }
+    capture(binding, snapshot, check).map(Arc::new)
+}
+
+/// Reuse a fresh visible full-client frame within `max_age` for read-only polling monitors
+/// that need an owned `RgbaImage` (such as background image/text monitoring).
+pub(crate) fn capture_recent(
+    binding: &Arc<WindowBinding>,
+    snapshot: &BindingSnapshot,
+    max_age: Duration,
+    check: impl FnMut() -> Result<()>,
+) -> Result<RgbaImage> {
+    capture_recent_shared(binding, snapshot, max_age, check)
+        .map(|frame| Arc::try_unwrap(frame).unwrap_or_else(|shared| (*shared).clone()))
+}
 pub(super) struct Dpi(DPI_AWARENESS_CONTEXT);
 impl Dpi {
     pub(super) fn enter() -> Self {
@@ -40,7 +161,9 @@ impl Drop for Dpi {
 struct Busy<'a>(&'a AtomicBool);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
+        let _guard = CAPTURE_WAIT_LOCK.lock();
         self.0.store(false, Ordering::Release);
+        CAPTURE_WAKE.notify_all();
     }
 }
 
@@ -53,7 +176,10 @@ fn acquire_capture(busy: &AtomicBool, mut wait: impl FnMut() -> Result<()>) -> R
         {
             return Ok(Busy(busy));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let mut guard = CAPTURE_WAIT_LOCK.lock();
+        if busy.load(Ordering::Acquire) {
+            CAPTURE_WAKE.wait_for(&mut guard, Duration::from_millis(10));
+        }
     }
 }
 
@@ -259,6 +385,9 @@ fn capture_native(
     if let Some(covered) = &coverage {
         mask_covered(&mut image, origin, covered);
     }
+    if visible {
+        publish_shared_frame(target.hwnd(), size, origin, &image);
+    }
     let (mut dark, mut masked) = (0usize, 0usize);
     for p in image.as_raw().chunks_exact(4).step_by(64) {
         dark += usize::from(p[0].max(p[1]).max(p[2]) <= 8);
@@ -441,14 +570,72 @@ fn rectangles_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-struct Gdi {
+struct SourceDc {
     hwnd: HWND,
-    source: HDC,
+    dc: HDC,
+}
+impl Drop for SourceDc {
+    fn drop(&mut self) {
+        if !self.dc.is_invalid() {
+            unsafe {
+                ReleaseDC(self.hwnd, self.dc);
+            }
+        }
+    }
+}
+
+/// Thread-local reusable top-down 32bpp DIBSection memory DC.
+/// Eliminates per-frame CreateCompatibleDC / CreateCompatibleBitmap / GetDIBits /
+/// DeleteObject / DeleteDC kernel churn across all capture loops.
+struct ReusableDib {
+    width: u32,
+    height: u32,
     memory: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    bits: *mut u8,
 }
-impl Drop for Gdi {
+
+impl ReusableDib {
+    unsafe fn create(source: HDC, width: u32, height: u32) -> Result<Self> {
+        let memory = CreateCompatibleDC(source);
+        ensure!(!memory.is_invalid(), "CreateCompatibleDC 失败");
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        if bitmap.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(memory);
+            bail!("CreateDIBSection 失败");
+        }
+        let previous = SelectObject(memory, bitmap);
+        if previous.is_invalid() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(memory);
+            bail!("SelectObject 失败");
+        }
+        Ok(Self {
+            width,
+            height,
+            memory,
+            bitmap,
+            previous,
+            bits: bits.cast::<u8>(),
+        })
+    }
+}
+
+impl Drop for ReusableDib {
     fn drop(&mut self) {
         unsafe {
             if !self.previous.is_invalid() {
@@ -460,21 +647,38 @@ impl Drop for Gdi {
             if !self.memory.is_invalid() {
                 let _ = DeleteDC(self.memory);
             }
-            if !self.source.is_invalid() {
-                ReleaseDC(self.hwnd, self.source);
-            }
         }
     }
 }
+
+thread_local! {
+    static CAPTURE_DIB: std::cell::RefCell<Option<ReusableDib>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn read_client(
     hwnd: HWND,
     (width, height): (u32, u32),
     screen: Option<POINT>,
 ) -> Result<RgbaImage> {
-    read_client_pixels(
+    let needs_clear = match screen {
+        Some(origin) => unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            origin.x < vx
+                || origin.y < vy
+                || origin.x + width as i32 > vr
+                || origin.y + height as i32 > vb
+        },
+        None => true,
+    };
+    read_client_pixels_inner(
         hwnd,
         (width, height),
         screen.is_some(),
+        needs_clear,
         |memory, source| unsafe {
             if let Some(origin) = screen {
                 let left = origin.x.max(GetSystemMetrics(SM_XVIRTUALSCREEN));
@@ -507,66 +711,67 @@ fn read_client(
         },
     )
 }
+
+#[cfg(test)]
 fn read_client_pixels(
     hwnd: HWND,
     (width, height): (u32, u32),
     screen: bool,
     draw: impl FnOnce(HDC, HDC) -> Result<()>,
 ) -> Result<RgbaImage> {
+    read_client_pixels_inner(hwnd, (width, height), screen, true, draw)
+}
+
+fn read_client_pixels_inner(
+    hwnd: HWND,
+    (width, height): (u32, u32),
+    screen: bool,
+    clear_before_draw: bool,
+    draw: impl FnOnce(HDC, HDC) -> Result<()>,
+) -> Result<RgbaImage> {
     unsafe {
         let source_window = if screen { HWND::default() } else { hwnd };
-        let mut g = Gdi {
+        let source = SourceDc {
             hwnd: source_window,
-            source: GetDC(source_window),
-            memory: HDC::default(),
-            bitmap: HBITMAP::default(),
-            previous: HGDIOBJ::default(),
+            dc: GetDC(source_window),
         };
-        ensure!(!g.source.is_invalid(), "GetDC 失败");
-        g.memory = CreateCompatibleDC(g.source);
-        ensure!(!g.memory.is_invalid(), "CreateCompatibleDC 失败");
-        g.bitmap = CreateCompatibleBitmap(g.source, width as i32, height as i32);
-        ensure!(!g.bitmap.is_invalid(), "CreateCompatibleBitmap 失败");
-        g.previous = SelectObject(g.memory, g.bitmap);
-        ensure!(!g.previous.is_invalid(), "SelectObject 失败");
-        PatBlt(g.memory, 0, 0, width as i32, height as i32, BLACKNESS).ok()?;
-        draw(g.memory, g.source)?;
-        SelectObject(g.memory, g.previous);
-        g.previous = HGDIOBJ::default();
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        ensure!(
-            GetDIBits(
-                g.memory,
-                g.bitmap,
-                0,
-                height,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS
-            ) == height as i32,
-            "GetDIBits 失败"
-        );
-        ensure!(
-            screen || pixels.chunks_exact(4).any(|p| p[..3] != [0; 3]),
-            "后台截图返回黑屏，请保持目标窗口可见"
-        );
-        for p in pixels.chunks_exact_mut(4) {
-            p.swap(0, 2);
-            p[3] = 255;
-        }
-        RgbaImage::from_raw(width, height, pixels).context("截图格式无效")
+        ensure!(!source.dc.is_invalid(), "GetDC 失败");
+        CAPTURE_DIB.with(|slot| -> Result<RgbaImage> {
+            let mut dib_opt = slot.borrow_mut();
+            let needs_new = dib_opt
+                .as_ref()
+                .is_none_or(|d| d.width != width || d.height != height);
+            if needs_new {
+                *dib_opt = None;
+                *dib_opt = Some(ReusableDib::create(source.dc, width, height)?);
+            }
+            let dib = dib_opt.as_mut().unwrap();
+            if clear_before_draw {
+                PatBlt(dib.memory, 0, 0, width as i32, height as i32, BLACKNESS).ok()?;
+            }
+            draw(dib.memory, source.dc)?;
+            let _ = GdiFlush();
+            let byte_len = width as usize * height as usize * 4;
+            let bgra = std::slice::from_raw_parts(dib.bits, byte_len);
+            let mut pixels = Vec::with_capacity(byte_len);
+            #[allow(clippy::uninit_vec)]
+            pixels.set_len(byte_len);
+            let mut any_non_black = screen;
+            for (src, dst) in bgra.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+                let b = src[0];
+                let g = src[1];
+                let r = src[2];
+                if !any_non_black && (b | g | r) != 0 {
+                    any_non_black = true;
+                }
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 255;
+            }
+            ensure!(any_non_black, "后台截图返回黑屏，请保持目标窗口可见");
+            RgbaImage::from_raw(width, height, pixels).context("截图格式无效")
+        })
     }
 }
 

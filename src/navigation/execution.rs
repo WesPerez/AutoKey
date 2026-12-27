@@ -113,6 +113,8 @@ impl Worker {
         let mut progress = Instant::now();
         let origin = scene.terrain.footing(p);
         let destination = scene.terrain.on(m.to);
+        let mut unanchored_frames = 0u8;
+        let mut unanchored_since: Option<Instant> = None;
         loop {
             let tick = Instant::now();
             self.wait(self.options.moving, true)?;
@@ -125,10 +127,41 @@ impl Worker {
                 })?
                 .context(SceneLost("移动时地图丢失，已松键"))?;
             round.check_manual(self.options)?;
+            if !s.terrain.consistent_with(&scene.terrain)
+                && is_transient_unanchored(scene.frame, &scene.terrain, &s, q)
+            {
+                // Translucent compact minimaps can briefly lose anchored
+                // landmark matching while holding a vertical key. Confirm over
+                // a short bounded window instead of dropping the player
+                // mid-rope, while still aborting immediately on real map or
+                // target changes.
+                let now = Instant::now();
+                let since = *unanchored_since.get_or_insert(now);
+                if tick.elapsed() < Duration::from_millis(500)
+                    && unanchored_frames < TRANSIENT_UNANCHORED_FRAMES
+                    && now.duration_since(since) < TRANSIENT_UNANCHORED_WINDOW
+                    && now.duration_since(start).as_millis() < self.options.timeout as u128
+                {
+                    unanchored_frames += 1;
+                    if unanchored_frames == 1 {
+                        self.event(
+                            "nav_recover",
+                            format!(
+                                "reason=transient_unanchored move={m:?} shelves={} player={:?}",
+                                s.terrain.shelves.len(),
+                                s.player
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            }
             ensure!(
                 scene.frame == s.frame && s.terrain.consistent_with(&scene.terrain),
                 SceneLost("目标或地图改变，已松键")
             );
+            unanchored_frames = 0;
+            unanchored_since = None;
             ensure!(
                 tick.elapsed() < Duration::from_millis(500),
                 RouteExhausted("识图过慢，已松键")

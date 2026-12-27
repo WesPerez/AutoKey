@@ -178,6 +178,7 @@ struct GrayFrame {
     exact_samples: OnceLock<Vec<(u32, u32, f32)>>,
     sparse_samples: OnceLock<Option<SparseTemplateSamples>>,
     bounded_samples: OnceLock<Box<BoundedSamples>>,
+    fft_kernel: OnceLock<Box<correlation::CachedFftKernel>>,
 }
 
 impl PartialEq for GrayFrame {
@@ -825,6 +826,37 @@ impl PreparedDetector {
             .count()
     }
 
+    /// Return `(target_id, max_scaled_width, max_scaled_height)` for each enabled template.
+    /// Allows callers with multiple overlapping visible rectangles to trim redundant strips
+    /// by each template's own size instead of widening every small template to the largest one.
+    pub fn template_dimensions(&self) -> Vec<(String, u32, u32)> {
+        self.targets
+            .iter()
+            .filter_map(|target| {
+                let PreparedTarget::Template {
+                    name,
+                    id,
+                    template,
+                    scales,
+                    ..
+                } = target
+                else {
+                    return None;
+                };
+                let (mut mw, mut mh) = (0u32, 0u32);
+                for scale in scales {
+                    if let Some((w, h)) =
+                        scaled_dimensions(template.width, template.height, scale.scale)
+                    {
+                        mw = mw.max(w);
+                        mh = mh.max(h);
+                    }
+                }
+                (mw > 0 && mh > 0).then(|| (id.as_deref().unwrap_or(name).to_string(), mw, mh))
+            })
+            .collect()
+    }
+
     /// Whether at least one enabled template can be searched in a visible ROI.
     /// OCR and pixel targets do not count because the image workflow uses templates only.
     pub fn any_template_fits_in(&self, width: u32, height: u32) -> bool {
@@ -839,6 +871,31 @@ impl PreparedDetector {
                 .iter()
                 .any(|scale| scaled_template_fits(width, height, template, scale.scale))
         })
+    }
+
+    /// Maximum scaled `(width, height)` across all enabled templates.
+    /// Used to trim redundant overlap between maximal visible rectangles without
+    /// missing any template placement straddling a partition boundary.
+    pub fn max_template_dimensions(&self) -> Option<(u32, u32)> {
+        let mut max_w = 0u32;
+        let mut max_h = 0u32;
+        for target in &self.targets {
+            let PreparedTarget::Template {
+                template, scales, ..
+            } = target
+            else {
+                continue;
+            };
+            for scale in scales {
+                if let Some((w, h)) =
+                    scaled_dimensions(template.width, template.height, scale.scale)
+                {
+                    max_w = max_w.max(w);
+                    max_h = max_h.max(h);
+                }
+            }
+        }
+        (max_w > 0 && max_h > 0).then_some((max_w, max_h))
     }
 
     /// AutoKey click adapter: the primary result is exactly `run`. Only clicks

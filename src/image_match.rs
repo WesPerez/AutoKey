@@ -109,6 +109,8 @@ impl FrameWorker {
 #[derive(Default)]
 pub(crate) struct MatchGate {
     pub busy: AtomicBool,
+    wait_lock: parking_lot::Mutex<()>,
+    wake: parking_lot::Condvar,
     worker: FrameWorker,
 }
 
@@ -117,7 +119,9 @@ pub(crate) static MATCH_GATE: once_cell::sync::Lazy<Arc<MatchGate>> =
 struct MatchLease(Arc<MatchGate>);
 impl Drop for MatchLease {
     fn drop(&mut self) {
+        let _guard = self.0.wait_lock.lock();
         self.0.busy.store(false, Ordering::Release);
+        self.0.wake.notify_one();
     }
 }
 struct CancelMatch(Arc<AtomicBool>);
@@ -140,7 +144,10 @@ pub(crate) fn run_detection<T: Send + 'static>(
         {
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        let mut guard = gate.wait_lock.lock();
+        if gate.busy.load(Ordering::Acquire) {
+            gate.wake.wait_for(&mut guard, Duration::from_millis(10));
+        }
     }
     let lease = MatchLease(gate.clone());
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -196,16 +203,24 @@ fn visible_regions(frame: &image::RgbaImage) -> Result<Vec<[u32; 4]>> {
     }
     let mut covered = Vec::<[u32; 4]>::new();
     let mut active = BTreeMap::<(u32, u32), usize>::new();
+    let width = frame.width();
+    let stride = width as usize * 4;
+    let raw = frame.as_raw();
     for y in 0..frame.height() {
+        let row = &raw[y as usize * stride..(y as usize + 1) * stride];
+        if fully_visible(row) {
+            active.clear();
+            continue;
+        }
         let mut next = BTreeMap::new();
-        let mut x = 0;
-        while x < frame.width() {
-            if frame.get_pixel(x, y)[3] != 0 {
+        let mut x = 0u32;
+        while x < width {
+            if row[x as usize * 4 + 3] != 0 {
                 x += 1;
                 continue;
             }
             let start = x;
-            while x < frame.width() && frame.get_pixel(x, y)[3] == 0 {
+            while x < width && row[x as usize * 4 + 3] == 0 {
                 x += 1;
             }
             let index = if let Some(index) = active.get(&(start, x)) {
@@ -258,6 +273,92 @@ fn visible_regions(frame: &image::RgbaImage) -> Result<Vec<[u32; 4]>> {
     Ok(regions)
 }
 
+/// Subtract already-searched rectangles while keeping an exact `(max_w - 1, max_h - 1)`
+/// overlap collar around newly exposed strips so no template straddling the boundary can
+/// ever be missed, eliminating 2x-4x duplicate full-frame scans caused by small edge overlays.
+fn trim_overlapping_regions(
+    mut regions: Vec<[u32; 4]>,
+    max_dims: Option<(u32, u32)>,
+) -> Vec<[u32; 4]> {
+    let Some((max_w, max_h)) = max_dims else {
+        return regions;
+    };
+    if regions.len() <= 1 {
+        return regions;
+    }
+    let pad_x = max_w.saturating_sub(1);
+    let pad_y = max_h.saturating_sub(1);
+    // Scan the largest visible rectangle first so subsequent strips shrink maximally.
+    regions.sort_by(|a, b| {
+        let area_a = u64::from(a[2] - a[0]) * u64::from(a[3] - a[1]);
+        let area_b = u64::from(b[2] - b[0]) * u64::from(b[3] - b[1]);
+        area_b.cmp(&area_a).then_with(|| a.cmp(b))
+    });
+    let mut scanned: Vec<[u32; 4]> = Vec::with_capacity(regions.len());
+    let mut out: Vec<[u32; 4]> = Vec::with_capacity(regions.len());
+    for rect in regions {
+        let mut pending = vec![rect];
+        for &[sl, st, sr, sb] in &scanned {
+            let mut next = Vec::with_capacity(pending.len());
+            for [x, y, r, b] in pending {
+                if sl >= r || sr <= x || st >= b || sb <= y {
+                    next.push([x, y, r, b]);
+                    continue;
+                }
+                // Every placement strictly inside `scanned` was already evaluated.
+                // Only keep strips outside `scanned`, expanded inward by `(pad_x, pad_y)`
+                // and clamped back to `[x, y, r, b]`.
+                if x < sl {
+                    next.push([x, y, sl.saturating_add(pad_x).min(r), b]);
+                }
+                if r > sr {
+                    next.push([sr.saturating_sub(pad_x).max(x), y, r, b]);
+                }
+                if y < st {
+                    next.push([x, y, r, st.saturating_add(pad_y).min(b)]);
+                }
+                if b > sb {
+                    next.push([x, sb.saturating_sub(pad_y).max(y), r, b]);
+                }
+            }
+            pending = next;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        // Drop sub-rectangles already covered by another pending strip.
+        let filtered: Vec<[u32; 4]> = pending
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, a)| {
+                !pending.iter().enumerate().any(|(j, b)| {
+                    i != &j && b[0] <= a[0] && b[1] <= a[1] && b[2] >= a[2] && b[3] >= a[3]
+                })
+            })
+            .map(|(_, r)| r)
+            .collect();
+        // Only adopt trimmed strips when they actually reduce total pixel area.
+        let orig_area = u64::from(rect[2] - rect[0]) * u64::from(rect[3] - rect[1]);
+        let trimmed_area: u64 = filtered
+            .iter()
+            .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+            .sum();
+        if trimmed_area < orig_area {
+            out.extend(filtered);
+        } else {
+            out.push(rect);
+        }
+        scanned.push(rect);
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanMode {
     Monitor,
@@ -307,7 +408,94 @@ pub(crate) fn scan_visible(
     {
         return Err(NoVisibleSearchArea.into());
     }
-    for [left, top, right, bottom] in visible {
+    let search_rects = trim_overlapping_regions(visible.clone(), prepared.max_template_dimensions());
+    // In monitor mode with multiple overlapping visible rectangles (e.g. a small corner overlay)
+    // and widely varying template sizes (e.g. 10x10 alongside 265x249), trimming strips by the
+    // global max template size forces every small template to rescan a huge overlap collar that
+    // was already covered by the primary visible rectangle. Split secondary strips into two size
+    // tiers when there is a large spread so small templates only scan their exact narrow collar.
+    if monitor && visible.len() > 1 {
+        let dims = prepared.template_dimensions();
+        if let Some((global_w, global_h)) = prepared.max_template_dimensions() {
+            let small_limit_w = global_w / 2;
+            let small_limit_h = global_h / 2;
+            let small_ids: Vec<&str> = dims
+                .iter()
+                .filter(|(_, w, h)| *w <= small_limit_w && *h <= small_limit_h)
+                .map(|(id, _, _)| id.as_str())
+                .collect();
+            let large_ids: Vec<&str> = dims
+                .iter()
+                .filter(|(_, w, h)| *w > small_limit_w || *h > small_limit_h)
+                .map(|(id, _, _)| id.as_str())
+                .collect();
+            if !small_ids.is_empty() && !large_ids.is_empty() {
+                let small_max = dims
+                    .iter()
+                    .filter(|(_, w, h)| *w <= small_limit_w && *h <= small_limit_h)
+                    .fold((0u32, 0u32), |(mw, mh), (_, w, h)| (mw.max(*w), mh.max(*h)));
+                let mut sorted_visible = visible;
+                sorted_visible.sort_by(|a, b| {
+                    let area_a = u64::from(a[2] - a[0]) * u64::from(a[3] - a[1]);
+                    let area_b = u64::from(b[2] - b[0]) * u64::from(b[3] - b[1]);
+                    area_b.cmp(&area_a).then_with(|| a.cmp(b))
+                });
+                let primary = sorted_visible[0];
+                let small_rects =
+                    trim_overlapping_regions(sorted_visible.clone(), Some(small_max));
+                let large_rects =
+                    trim_overlapping_regions(sorted_visible, Some((global_w, global_h)));
+                // Scan the primary (largest) rectangle once for all unmatched templates.
+                let scan_one = |rect: [u32; 4],
+                                extra_exclude: &[&str],
+                                hits: &mut Vec<(screen_watch_detector::detect::Match, bool)>| {
+                    let [left, top, right, bottom] = rect;
+                    if !prepared.any_template_fits_in(right - left, bottom - top) {
+                        return;
+                    }
+                    let mut matched: Vec<&str> =
+                        hits.iter().map(|(h, _)| h.target_id.as_str()).collect();
+                    for &id in extra_exclude {
+                        if !matched.contains(&id) {
+                            matched.push(id);
+                        }
+                    }
+                    if matched.len() >= prepared.template_count() {
+                        return;
+                    }
+                    let cache = prepared.rgba_region(frame, rect);
+                    for mut hit in prepared.templates_excluding(&cache, &matched) {
+                        hit.box_xyxy[0] += left;
+                        hit.box_xyxy[2] += left;
+                        hit.box_xyxy[1] += top;
+                        hit.box_xyxy[3] += top;
+                        if !hits
+                            .iter()
+                            .any(|(h, _)| h.target_id == hit.target_id && h.box_xyxy == hit.box_xyxy)
+                        {
+                            hits.push((hit, false));
+                        }
+                    }
+                };
+                scan_one(primary, &[], &mut hits);
+                if hits.len() < prepared.template_count() {
+                    for rect in small_rects.into_iter().skip(1) {
+                        scan_one(rect, &large_ids, &mut hits);
+                    }
+                }
+                if hits.len() < prepared.template_count() {
+                    for rect in large_rects.into_iter().skip(1) {
+                        scan_one(rect, &small_ids, &mut hits);
+                    }
+                }
+                return Ok(hits);
+            }
+        }
+    }
+    for [left, top, right, bottom] in search_rects {
+        if !prepared.any_template_fits_in(right - left, bottom - top) {
+            continue;
+        }
         let rect = [left, top, right, bottom];
         let cache = prepared.rgba_region(frame, rect);
         let found = if mode == ScanMode::Click && prepared.template_count() == 1 {
@@ -445,5 +633,173 @@ mod worker_tests {
                 42
             );
         }
+    }
+
+    #[test]
+    fn trim_overlapping_regions_removes_redundant_pixels_without_missing_boundary_templates() {
+        let frame_w = 1366u32;
+        let frame_h = 768u32;
+        let mut frame = image::RgbaImage::from_pixel(frame_w, frame_h, image::Rgba([20, 40, 60, 255]));
+        // Simulate a 1% edge overlay (like covered_rects=1 masked_percent=1 in production logs).
+        for y in 0..60 {
+            for x in 1200..1366 {
+                frame.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        let visible = visible_regions(&frame).unwrap();
+        assert_eq!(visible.len(), 2);
+        let orig_pixels: u64 = visible
+            .iter()
+            .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+            .sum();
+        let tpl_w = 32u32;
+        let tpl_h = 24u32;
+        let trimmed = trim_overlapping_regions(visible.clone(), Some((tpl_w, tpl_h)));
+        let trimmed_pixels: u64 = trimmed
+            .iter()
+            .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+            .sum();
+        // Almost cuts searched pixel area in half (from ~1.93M down to ~1.06M).
+        assert!(
+            trimmed_pixels * 10 < orig_pixels * 6,
+            "expected major area reduction: orig={orig_pixels}, trimmed={trimmed_pixels}"
+        );
+        // Verify every valid template placement inside the visible frame is covered by at least one trimmed rect.
+        for y in (0..=frame_h - tpl_h).step_by(7) {
+            for x in (0..=frame_w - tpl_w).step_by(11) {
+                let in_visible = visible.iter().any(|r| {
+                    x >= r[0] && y >= r[1] && x + tpl_w <= r[2] && y + tpl_h <= r[3]
+                });
+                let in_trimmed = trimmed.iter().any(|r| {
+                    x >= r[0] && y >= r[1] && x + tpl_w <= r[2] && y + tpl_h <= r[3]
+                });
+                assert_eq!(
+                    in_visible, in_trimmed,
+                    "placement mismatch at ({x},{y}) for {tpl_w}x{tpl_h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "profiling benchmark for real user 9-template 1366x768 workload"]
+    fn bench_user_9_templates_1366x768() {
+        let src = image::open("tests/fixtures/mushroom-video-arrow.png")
+            .unwrap()
+            .into_rgba8();
+        let mut frame = image::imageops::resize(
+            &src,
+            1366,
+            768,
+            image::imageops::FilterType::Triangle,
+        );
+        // Simulate 1% corner occlusion (covered_rects=1, masked_percent=1).
+        for y in 0..80 {
+            for x in 1240..1366 {
+                frame.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        let dims: [(u64, u32, u32); 9] = [
+            (1, 6, 9),
+            (2, 10, 10),
+            (3, 10, 6),
+            (4, 33, 34),
+            (5, 51, 23),
+            (6, 265, 249),
+            (7, 72, 15),
+            (8, 86, 21),
+            (9, 93, 23),
+        ];
+        // Synthetic textured templates not present in the frame (miss case = worst case).
+        let mut seed = 0x1234_5678u32;
+        let mut next_u8 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let templates: Vec<(u64, RgbFrame)> = dims
+            .iter()
+            .map(|&(id, w, h)| {
+                let img = image::RgbaImage::from_fn(w, h, |_, _| {
+                    image::Rgba([next_u8(), next_u8(), next_u8(), 255])
+                });
+                (id, rgb_frame(img))
+            })
+            .collect();
+        let prepared = prepare(templates.clone(), 900).unwrap().unwrap();
+        // Warmup
+        let _ = scan_visible(&prepared, &frame, ScanMode::Monitor, &[]).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let hits = scan_visible(&prepared, &frame, ScanMode::Monitor, &[]).unwrap();
+            assert!(hits.is_empty());
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("9-templates 1366x768 (1% masked) runs_ms={times:?}");
+        // Also test opaque frame
+        let opaque = image::imageops::resize(
+            &src,
+            1366,
+            768,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut opaque_times = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let hits = scan_visible(&prepared, &opaque, ScanMode::Monitor, &[]).unwrap();
+            assert!(hits.is_empty());
+            opaque_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("9-templates 1366x768 (opaque) runs_ms={opaque_times:?}");
+    }
+
+    #[test]
+    fn monitor_two_tier_trim_matches_small_and_large_templates_across_occlusion_seams() {
+        let mut frame =
+            image::RgbaImage::from_fn(640, 360, |x, y| {
+                let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 0x7f) as u8;
+                image::Rgba([v, v.wrapping_add(30), v.wrapping_add(60), 255])
+            });
+        // Corner overlay splitting visible area into two maximal overlapping rectangles:
+        // [0, 0, 560, 360] (primary) and [0, 48, 640, 360] (secondary).
+        for y in 0..48 {
+            for x in 560..640 {
+                frame.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        let small = image::RgbaImage::from_fn(14, 12, |x, y| {
+            image::Rgba([
+                ((x * 53 + y * 29) % 251) as u8,
+                ((x * 17 + y * 71) % 251) as u8,
+                ((x * 97 + y * 13) % 251) as u8,
+                255,
+            ])
+        });
+        let large = image::RgbaImage::from_fn(120, 100, |x, y| {
+            image::Rgba([
+                ((x * 19 + y * 43) % 241) as u8,
+                ((x * 61 + y * 11) % 241) as u8,
+                ((x * 31 + y * 83) % 241) as u8,
+                255,
+            ])
+        });
+        // Place small template straddling the x=560 seam inside the secondary strip (y>=48).
+        image::imageops::replace(&mut frame, &small, 554, 120);
+        // Place large template straddling the x=560 seam inside the secondary strip (y>=48).
+        image::imageops::replace(&mut frame, &large, 500, 180);
+        let prepared = prepare(
+            vec![(1, rgb_frame(small)), (2, rgb_frame(large))],
+            950,
+        )
+        .unwrap()
+        .unwrap();
+        let hits = scan_visible(&prepared, &frame, ScanMode::Monitor, &[]).unwrap();
+        assert_eq!(hits.len(), 2, "both seam-straddling templates must be found");
+        let h1 = hits.iter().find(|(h, _)| h.target_id == "1").unwrap();
+        let h2 = hits.iter().find(|(h, _)| h.target_id == "2").unwrap();
+        assert_eq!(h1.0.box_xyxy, [554, 120, 568, 132]);
+        assert_eq!(h2.0.box_xyxy, [500, 180, 620, 280]);
     }
 }

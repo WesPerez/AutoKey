@@ -941,7 +941,17 @@ fn digit_click_failure_retries_and_never_advances_unverified() {
     assert_eq!(engine.step(&frame1, cfg.dt_ms), EngineAction::None);
     assert_eq!(engine.answers(), &[3]);
 
-    // Also verify 3 consecutive dispatch failures safely reset instead of advancing.
+    // A dispatch error can race with an accepted game click, so verify the well before retrying.
+    let mut rng3 = Rng::new(cfg.seed + 10);
+    let (mut engine3, _, pos3, _) = drive_to_first_digit_click(&cfg, &mut rng3);
+    engine3.report_click_result(false);
+    let accepted_backdrop = render_popup_backdrop(&cfg, 1);
+    let accepted_frame =
+        render_popup_frame_on(&accepted_backdrop, &cfg, &pos3, None, None, &mut rng3);
+    assert_eq!(engine3.step(&accepted_frame, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine3.answers(), &[3]);
+
+    // After three failed dispatches, preserve a final visual-verification window before reset.
     let mut rng2 = Rng::new(cfg.seed + 9);
     let (mut engine2, backdrop0b, pos2, _) = drive_to_first_digit_click(&cfg, &mut rng2);
     for attempt in 1..=3 {
@@ -957,6 +967,11 @@ fn digit_click_failure_retries_and_never_advances_unverified() {
             }
             assert!(saw_retry, "expected retry after attempt {attempt}");
         }
+    }
+    assert_eq!(engine2.phase(), Phase::TrackingShuffle);
+    for _ in 0..4 {
+        let f = render_popup_frame_on(&backdrop0b, &cfg, &pos2, None, None, &mut rng2);
+        engine2.step(&f, 120);
     }
     assert_eq!(engine2.phase(), Phase::WaitingPopup);
     assert!(engine2.answers().is_empty());
@@ -1005,7 +1020,15 @@ fn confirm_click_requires_dialog_dismissal_and_retries_on_failure() {
     assert!(matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }));
     assert_eq!(engine.completed_runs(), 0);
 
-    // Dispatch failure -> schedules retry, completed_runs stays 0
+    // A failed dispatch can still be accepted. Observe dismissal before retrying.
+    engine.report_click_result(false);
+    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 1);
+
+    engine.phase = Phase::WaitingConfirm;
+    assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
+    assert!(matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }));
     engine.report_click_result(false);
     let mut retried = false;
     for _ in 0..8 {
@@ -1015,20 +1038,20 @@ fn confirm_click_requires_dialog_dismissal_and_retries_on_failure() {
         }
     }
     assert!(retried, "expected confirm retry after dispatch failure");
-    assert_eq!(engine.completed_runs(), 0);
+    assert_eq!(engine.completed_runs(), 1);
 
     // Dispatch succeeds, but dialog stays visible for 3 frames -> completed_runs still 0
     engine.report_click_result(true);
     for _ in 0..3 {
         assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
-        assert_eq!(engine.completed_runs(), 0);
+        assert_eq!(engine.completed_runs(), 1);
     }
 
-    // Dialog disappears for 2 consecutive frames -> NOW completed_runs becomes 1 and resets
-    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
-    assert_eq!(engine.completed_runs(), 0);
+    // Dialog disappears for 2 consecutive frames -> NOW completed_runs becomes 2 and resets
     assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
     assert_eq!(engine.completed_runs(), 1);
+    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 2);
     assert_eq!(engine.phase(), Phase::WaitingPopup);
 }
 
@@ -1109,13 +1132,104 @@ fn dpi_and_aspect_ratio_variants_locate_accurately_and_reject_distorted_boxes() 
 }
 
 #[test]
-fn frame_fingerprint_distinguishes_fresh_and_stale_frames() {
+fn frame_change_detector_distinguishes_changed_and_unchanged_frames() {
     let a = RgbaImage::from_pixel(320, 240, Rgba([30, 40, 50, 255]));
     let b = a.clone();
     let mut c = a.clone();
-    *c.get_pixel_mut(160, 120) = Rgba([255, 200, 100, 255]);
-    assert_eq!(frame_fingerprint(&a), frame_fingerprint(&b));
-    assert_ne!(frame_fingerprint(&a), frame_fingerprint(&c));
+    *c.get_pixel_mut(10, 10) = Rgba([255, 200, 100, 255]);
+    let mut d = a.clone();
+    *d.get_pixel_mut(319, 239) = Rgba([240, 20, 30, 255]);
+    let mut detector = FrameChangeDetector::default();
+    assert!(detector.update(&a));
+    assert!(!detector.update(&b));
+    assert!(detector.update(&c));
+    assert!(detector.update(&d));
+    assert!(detector.update(&a));
+}
+
+#[test]
+fn late_round_digit_retry_keeps_locked_popup_geometry_even_with_filled_wells() {
+    let cfg = base_scene_cfg(0xA11CE_006);
+    let mut rng = Rng::new(cfg.seed);
+    let (mut engine, _, pos, first_act) = drive_to_first_digit_click(&cfg, &mut rng);
+    let (orig_x, orig_y) = match first_act {
+        EngineAction::ClickDigit { roi_x, roi_y, .. } => (roi_x, roi_y),
+        other => panic!("expected ClickDigit, got {other:?}"),
+    };
+    let locked_rect = engine.popup_rect.expect("popup_rect should be locked");
+
+    // Simulate round 4 state where 3 top score wells are already lit gold (which can confuse locate_popup).
+    let backdrop3 = render_popup_backdrop(&cfg, 3);
+    if let Some(p) = &mut engine.pending_digit {
+        p.round = 4;
+        p.expected_wells = 4;
+    }
+    engine.round_index = 3;
+
+    // Dispatch failure must retry cleanly using the locked popup geometry without stalling or drifting.
+    engine.report_click_result(false);
+    let mut retry = None;
+    for _ in 0..6 {
+        let f = render_popup_frame_on(&backdrop3, &cfg, &pos, None, None, &mut rng);
+        if let EngineAction::ClickDigit { roi_x, roi_y, .. } = engine.step(&f, cfg.dt_ms) {
+            retry = Some((roi_x, roi_y));
+            break;
+        }
+    }
+    assert_eq!(retry, Some((orig_x, orig_y)), "retry must reuse locked button geometry");
+    assert_eq!(engine.popup_rect, Some(locked_rect), "popup_rect must not drift on late-round retry");
+
+    // Retry succeeds and 4th well fills -> cleanly transitions to WaitingConfirm.
+    engine.report_click_result(true);
+    let backdrop4 = render_popup_backdrop(&cfg, 4);
+    let f4 = render_popup_frame_on(&backdrop4, &cfg, &pos, None, None, &mut rng);
+    assert_eq!(engine.step(&f4, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.phase(), Phase::WaitingConfirm);
+}
+
+#[test]
+fn confirm_retry_never_clicks_on_first_frame_after_dialog_disappears() {
+    let cfg = base_scene_cfg(0xA11CE_007);
+    let mut rng = Rng::new(cfg.seed);
+    let mut engine = MushroomEngine::new();
+    engine.phase = Phase::WaitingConfirm;
+
+    let (confirm_img, _) = render_confirm_dialog(&cfg, &mut rng);
+    let blank = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([40, 44, 52, 255]));
+
+    assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
+    assert!(matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }));
+
+    // Case 1: backoff expires right on the 1st frame where the confirm dialog has disappeared -> MUST NOT blind-click!
+    engine.report_click_result(false);
+    assert_eq!(engine.step(&blank, 100), EngineAction::None, "must not blind-click on disappearing frame (backoff)");
+    assert_eq!(engine.completed_runs(), 0);
+    assert_eq!(engine.step(&blank, 25), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 1);
+
+    // Case 2: verification timeout expires right on the 1st frame where the dialog disappeared -> MUST NOT blind-click!
+    engine.phase = Phase::WaitingConfirm;
+    assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
+    assert!(matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }));
+    engine.report_click_result(true);
+    for _ in 0..3 {
+        assert_eq!(engine.step(&confirm_img, 120), EngineAction::None);
+    }
+    assert_eq!(engine.step(&blank, 120), EngineAction::None, "must not blind-click on disappearing frame (timeout)");
+    assert_eq!(engine.step(&blank, 25), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 2);
+}
+
+#[test]
+fn popup_detector_rejects_severely_clipped_popup_before_click_geometry_is_used() {
+    let mut cfg = base_scene_cfg(0xC11F_0001);
+    cfg.popup_x = 240;
+    cfg.popup_w = 760;
+    cfg.frame_w = 800;
+    cfg.frame_h = 540;
+    cfg.popup_y = 40;
+    cfg.popup_h = 450;
+    assert!(locate_popup(&render_popup_backdrop(&cfg, 0)).is_none());
 }
 
 #[test]
@@ -1143,6 +1257,10 @@ fn observe_only_mode_and_panel_lifecycle_behave_safely() {
 
     // 2. Panel without a bound window refuses to start and tolerates repeated stop/shutdown.
     let mut panel = Panel::new(Arc::new(WindowBinding::default()));
+    let default_cfg = *panel.config.lock();
+    assert!(default_cfg.auto_monitor, "auto_monitor must default to enabled on window bind");
+    assert!(!default_cfg.auto_click, "auto_click must default to disabled for safety");
+    assert!(!default_cfg.auto_confirm, "auto_confirm must default to disabled for safety");
     assert!(!panel.running());
     panel.toggle();
     assert!(!panel.running());
@@ -1150,6 +1268,37 @@ fn observe_only_mode_and_panel_lifecycle_behave_safely() {
     panel.stop();
     panel.shutdown();
     assert!(!panel.running());
+
+    // 3. Motion detail exposes direction and coordinates during active shuffle tracking.
+    let cfg2 = base_scene_cfg(0xA11CE_008);
+    let mut rng2 = Rng::new(cfg2.seed);
+    let mut eng = MushroomEngine::new();
+    let rest_xs = tracker::canonical_slot_xs();
+    let init_pos: [(f32, f32); 4] = std::array::from_fn(|s| (rest_xs[s], 0.52));
+    let backdrop0 = render_popup_backdrop(&cfg2, 0);
+    for _ in 0..6 {
+        let f = render_popup_frame_on(&backdrop0, &cfg2, &init_pos, None, Some(2), &mut rng2);
+        eng.step(&f, cfg2.dt_ms);
+    }
+    let mut saw_right_motion = false;
+    let mut pos2 = init_pos;
+    for st in 1..=10u32 {
+        let u = st as f32 / 10.0;
+        let ease = u * u * (3.0 - 2.0 * u);
+        let arc = (u * std::f32::consts::PI).sin() * cfg2.arc_height_frac;
+        let mut next = init_pos;
+        next[1] = (rest_xs[1] + (rest_xs[2] - rest_xs[1]) * ease, 0.52 - arc);
+        next[2] = (rest_xs[2] + (rest_xs[1] - rest_xs[2]) * ease, 0.52 + arc);
+        let f = render_popup_frame_on(&backdrop0, &cfg2, &next, Some(&pos2), None, &mut rng2);
+        eng.step(&f, cfg2.dt_ms);
+        if let Some((_, dir, t, _, in_motion, _)) = eng.target_motion_detail() {
+            if in_motion && dir.contains('右') && t.vx > 0.65 {
+                saw_right_motion = true;
+            }
+        }
+        pos2 = next;
+    }
+    assert!(saw_right_motion, "expected tracker motion detail to report rightward movement");
 }
 
 #[test]
@@ -1259,5 +1408,30 @@ fn synthetic_120_video_scenarios_achieve_100_percent_closed_loop_accuracy() {
         failures.is_empty(),
         "Expected 100% pass rate across 120 scenarios, got {passed}/{total_scenarios}. First failures:\n{}",
         failures.into_iter().take(10).collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
+fn locate_popup_rejects_game_map_with_four_dark_patches_but_no_popup_structure() {
+    // Simulate a normal game map that accidentally has 4 dark rectangular patches in the
+    // upper-center band (like UI/map foliage/platforms), but lacks the bright white stage floor
+    // and the 4 uniform bottom digit buttons of the real Fiona mushroom popup.
+    let mut map = RgbaImage::from_pixel(888, 538, Rgba([112, 138, 96, 255]));
+    // 4 dark patches spaced exactly like the 4 top score wells
+    for i in 0..4 {
+        fill_rect(&mut map, 392 + i * 27, 94, 21, 20, [20, 22, 24]);
+    }
+    assert!(
+        locate_popup(&map).is_none(),
+        "4 dark patches on a normal game map must be rejected without stage floor + 4 buttons"
+    );
+
+    // Even if there is a bright middle area, mismatched/non-button bottom pixels must still fail.
+    fill_rect(&mut map, 190, 310, 500, 120, [235, 238, 240]);
+    fill_rect(&mut map, 220, 440, 100, 50, [180, 60, 50]);
+    fill_rect(&mut map, 540, 440, 100, 50, [40, 90, 160]);
+    assert!(
+        locate_popup(&map).is_none(),
+        "bright mid-band without 4 uniform gray/cyan bottom buttons must be rejected"
     );
 }

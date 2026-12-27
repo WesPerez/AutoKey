@@ -2,7 +2,9 @@ pub mod clipboard;
 mod execution;
 #[cfg(test)]
 use execution::{execute, execute_task, execute_with_capture};
-use execution::{execute_slice, Outcome, Progress, Round};
+#[cfg(test)]
+use execution::execute_slice;
+use execution::{execute_slice_with_wait_capture, Outcome, Progress, Round};
 mod recognition;
 mod search;
 use recognition::{locate, MatchMode};

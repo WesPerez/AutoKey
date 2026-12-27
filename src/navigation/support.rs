@@ -71,13 +71,17 @@ impl Contact {
                 .filter(|s| s.y.abs_diff(p.1) > 2 && scene.blocks_column(*s, p.0));
             let upper = column.clone().filter(|s| s.y < p.1).max_by_key(|s| s.y)?;
             let lower = column.filter(|s| s.y > p.1).min_by_key(|s| s.y)?;
-            return (upper.safe(p.0) && lower.safe(p.0) && lower.y - upper.y > 9).then_some(
-                Self::Suspended {
-                    upper,
-                    lower,
-                    split,
-                },
-            );
+            // A real rope can sit two pixels inside one shelf lip while the
+            // opposite shelf is well inside its interior. Keep rejecting 1 px
+            // edge noise so suspended recovery never fires beside a drop lip.
+            let clear_column = upper.margin(p.0) >= 2
+                && lower.margin(p.0) >= 2
+                && (upper.safe(p.0) || lower.safe(p.0));
+            return (clear_column && lower.y - upper.y > 9).then_some(Self::Suspended {
+                upper,
+                lower,
+                split,
+            });
         };
         // A short inward tap is justified only for a single, wide ledge.
         // Do not guess between two ledges, a strand and a ledge, or a

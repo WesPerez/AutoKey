@@ -2338,6 +2338,7 @@ impl eframe::App for AutoKeyApp {
         let edit_gate = self.profiles.edit_gate.clone();
         let _edit = edit_gate.lock();
         self.navigation.sync_binding();
+        self.mushroom.sync_binding();
         self.sync_background_profile(ctx);
         if !self.placement_checked {
             self.placement_checked = crate::window::check_own_window_placement();
@@ -2498,12 +2499,15 @@ impl eframe::App for AutoKeyApp {
             }
         }
         self.render_control_settings(ctx);
-        let repaint_after = if self.navigation.running() && self.page == Page::Navigation {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let repaint_after = if self.close_save.is_some() {
+            Duration::from_millis(25)
+        } else if minimized {
+            Duration::from_millis(1000)
+        } else if self.navigation.running() && self.page == Page::Navigation {
             Duration::from_millis(120)
         } else if self.mushroom.running() && self.page == Page::Mushroom {
-            Duration::from_millis(80)
-        } else if self.close_save.is_some() {
-            Duration::from_millis(25)
+            Duration::from_millis(120)
         } else if self.is_running.load(Ordering::Acquire)
             || self.workflow_running.load(Ordering::Acquire)
             || self.key_capture.active_slot().is_some()

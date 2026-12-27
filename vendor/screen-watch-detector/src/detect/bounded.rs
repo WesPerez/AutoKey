@@ -4,7 +4,8 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct BoundedSamples {
-    positions: Vec<u32>,
+    /// Sorted by descending `|pixel - mean|`: `(x, y, centered_f64)`.
+    coords: Vec<(u32, u32, f64)>,
     energy: f64,
     blocks: Vec<BoundedBlock>,
     residual_energy: f64,
@@ -33,6 +34,14 @@ impl BoundedSamples {
                 .abs()
                 .total_cmp(&(template.pixels[*a as usize] as f64 - mean).abs())
         });
+        let coords = positions
+            .into_iter()
+            .map(|p| {
+                let x = p % template.width;
+                let y = p / template.width;
+                (x, y, template.pixels[p as usize] as f64 - mean)
+            })
+            .collect();
         let mut blocks = Vec::new();
         let mut residual_energy = energy;
         // Project onto disjoint rectangles. Integral sums give a cheap upper
@@ -62,7 +71,7 @@ impl BoundedSamples {
             }
         }
         Self {
-            positions,
+            coords,
             energy,
             blocks,
             residual_energy: residual_energy.max(0.0),
@@ -87,27 +96,42 @@ pub(super) fn find_template_above_threshold(
         .bounded_samples
         .get_or_init(|| Box::new(BoundedSamples::new(template)));
     let stats = template.mean_and_energy();
-    let offsets: Vec<_> = samples
-        .positions
-        .iter()
-        .map(|&p| {
-            (
-                (p / template.width * frame.width + p % template.width) as usize,
-                template.pixels[p as usize] as f64 - stats.0 as f64,
-            )
-        })
-        .collect();
-    let filter = Projection::prepare(&offsets, samples.energy, threshold);
+    let fw = frame.width as usize;
+    // Two-stage cascade: a tiny prefix (<= 16 samples) eliminates ~99%+ of
+    // non-matching windows with minimal memory traffic before running the
+    // deeper Cauchy-Schwarz projection on surviving chunks.
+    let filter = Projection::prepare_coords(&samples.coords, fw, samples.energy, threshold);
+    // Defer full offsets allocation unless a candidate survives projection screening.
+    let mut offsets: Vec<(usize, f64)> = Vec::new();
     let width = (frame.width - template.width + 1) as usize;
     let mut candidates = vec![true; width];
     let mut best: Option<TemplateMatch> = None;
+    let tw = template.width as usize;
+    let th = template.height as usize;
+    let count_f64 = (tw * th) as f64;
+    let inv_count_f64 = 1.0 / count_f64;
+    let int_stride = integral.width as usize + 1;
+    let sum_slice = &integral.sum;
+    let sq_slice = &integral.sum_sq;
     for y in 0..=frame.height - template.height {
         if cancelled() {
             return None;
         }
+        let r0 = y as usize * int_stride;
+        let r1 = (y as usize + th) * int_stride;
         if let Some(filter) = &filter {
             filter.screen_row(frame, y, &mut candidates, |x| {
-                integral.window_mean_and_energy(x, y, template.width, template.height)
+                let x1 = x as usize;
+                let x2 = x1 + tw;
+                let s = sum_slice[r1 + x2] + sum_slice[r0 + x1]
+                    - sum_slice[r0 + x2]
+                    - sum_slice[r1 + x1];
+                let sq = sq_slice[r1 + x2] + sq_slice[r0 + x1]
+                    - sq_slice[r0 + x2]
+                    - sq_slice[r1 + x1];
+                let mean = s * inv_count_f64;
+                let energy = (sq - s * mean).max(0.0);
+                (mean as f32, energy as f32)
             });
         }
         'position: for x in 0..=frame.width - template.width {
@@ -121,8 +145,16 @@ pub(super) fn find_template_above_threshold(
                 .as_ref()
                 .map_or(threshold, |hit| hit.score)
                 .max(threshold) as f64;
-            let (mean, energy) =
-                integral.window_mean_and_energy(x, y, template.width, template.height);
+            let x1 = x as usize;
+            let x2 = x1 + tw;
+            let s = sum_slice[r1 + x2] + sum_slice[r0 + x1]
+                - sum_slice[r0 + x2]
+                - sum_slice[r1 + x1];
+            let sq = sq_slice[r1 + x2] + sq_slice[r0 + x1]
+                - sq_slice[r0 + x2]
+                - sq_slice[r1 + x1];
+            let mean = (s * inv_count_f64) as f32;
+            let energy = (sq - s * (s * inv_count_f64)).max(0.0) as f32;
             if energy <= f32::EPSILON {
                 continue;
             }
@@ -149,6 +181,13 @@ pub(super) fn find_template_above_threshold(
                 {
                     continue 'position;
                 }
+            }
+            if offsets.is_empty() {
+                offsets = samples
+                    .coords
+                    .iter()
+                    .map(|&(cx, cy, t)| (cy as usize * fw + cx as usize, t))
+                    .collect();
             }
             let base = (y * frame.width + x) as usize;
             for (i, &(offset, t)) in offsets.iter().enumerate() {
@@ -187,9 +226,55 @@ pub(super) struct Projection {
     samples: Vec<(usize, f32)>,
     remaining: f32,
     cutoff: f32,
+    early_len: usize,
+    early_remaining: f32,
 }
 
 impl Projection {
+    pub(super) fn prepare_coords(
+        coords: &[(u32, u32, f64)],
+        frame_width: usize,
+        energy: f64,
+        threshold: f32,
+    ) -> Option<Self> {
+        if !(0.45..=1.0).contains(&threshold) || energy <= 0.01 {
+            return None;
+        }
+        let mut remaining = energy;
+        let mut samples = Vec::new();
+        let stop = energy
+            * (threshold as f64 * threshold as f64
+                - if threshold == 1.0 { 0.006 } else { 0.115 });
+        for &(cx, cy, value) in coords.iter().take(2048) {
+            remaining -= value * value;
+            samples.push((cy as usize * frame_width + cx as usize, value as f32));
+            if remaining < stop {
+                let early_len = if samples.len() >= 24 {
+                    16.min(samples.len() / 2)
+                } else {
+                    0
+                };
+                let early_remaining = if early_len > 0 {
+                    let used_t: f64 = samples[..early_len]
+                        .iter()
+                        .map(|&(_, v)| f64::from(v) * f64::from(v))
+                        .sum();
+                    (energy - used_t).max(0.0) as f32
+                } else {
+                    0.0
+                };
+                return Some(Self {
+                    samples,
+                    remaining: remaining.max(0.) as f32,
+                    cutoff: (threshold - 0.002) * energy.sqrt() as f32,
+                    early_len,
+                    early_remaining,
+                });
+            }
+        }
+        None
+    }
+
     pub(super) fn prepare(offsets: &[(usize, f64)], energy: f64, threshold: f32) -> Option<Self> {
         if !(0.45..=1.0).contains(&threshold) || energy <= 0.01 {
             return None;
@@ -208,10 +293,26 @@ impl Projection {
                     * (threshold as f64 * threshold as f64
                         - if threshold == 1.0 { 0.006 } else { 0.115 })
             {
+                let early_len = if samples.len() >= 24 {
+                    16.min(samples.len() / 2)
+                } else {
+                    0
+                };
+                let early_remaining = if early_len > 0 {
+                    let used_t: f64 = samples[..early_len]
+                        .iter()
+                        .map(|&(_, v)| f64::from(v) * f64::from(v))
+                        .sum();
+                    (energy - used_t).max(0.0) as f32
+                } else {
+                    0.0
+                };
                 return Some(Self {
                     samples,
                     remaining: remaining.max(0.) as f32,
                     cutoff: (threshold - 0.002) * energy.sqrt() as f32,
+                    early_len,
+                    early_remaining,
                 });
             }
         }
@@ -226,6 +327,11 @@ impl Projection {
         stats: impl Fn(u32) -> (f32, f32),
     ) {
         const N: usize = 32;
+        let remaining = self.remaining;
+        let cutoff = self.cutoff;
+        let early_len = self.early_len;
+        let early_remaining = self.early_remaining;
+        let row_base = y as usize * frame.width as usize;
         for (chunk, out) in candidates.chunks_exact_mut(N).enumerate() {
             if chunk % 2 == 0 && cancelled() {
                 return;
@@ -237,8 +343,13 @@ impl Projection {
             }
             let mut dot = [0f32; N];
             let mut used = [0f32; N];
-            let base = y as usize * frame.width as usize + chunk * N;
-            for &(offset, t) in &self.samples {
+            let base = row_base + chunk * N;
+            let first_slice = if early_len > 0 {
+                &self.samples[..early_len]
+            } else {
+                &self.samples[..]
+            };
+            for &(offset, t) in first_slice {
                 let row = &frame.pixels[base + offset..base + offset + N];
                 for i in 0..N {
                     let v = row[i] - means[i];
@@ -246,12 +357,34 @@ impl Projection {
                     used[i] += v * v;
                 }
             }
+            if early_len > 0 {
+                let mut any_alive = false;
+                for i in 0..N {
+                    let energy = energies[i];
+                    let residual = (energy * 1.0005 + 0.0001 - used[i]).max(0.);
+                    let alive = energy < 0.01
+                        || dot[i] + (early_remaining * residual).sqrt() >= cutoff * energy.sqrt();
+                    out[i] = alive;
+                    any_alive |= alive;
+                }
+                if !any_alive {
+                    continue;
+                }
+                for &(offset, t) in &self.samples[early_len..] {
+                    let row = &frame.pixels[base + offset..base + offset + N];
+                    for i in 0..N {
+                        let v = row[i] - means[i];
+                        dot[i] += t * v;
+                        used[i] += v * v;
+                    }
+                }
+            }
             for i in 0..N {
                 let energy = energies[i];
                 // Round outward for mean rounding and f32 accumulation.
                 let residual = (energy * 1.0005 + 0.0001 - used[i]).max(0.);
                 out[i] = energy < 0.01
-                    || dot[i] + (self.remaining * residual).sqrt() >= self.cutoff * energy.sqrt();
+                    || dot[i] + (remaining * residual).sqrt() >= cutoff * energy.sqrt();
             }
         }
     }
