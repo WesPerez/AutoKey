@@ -42,6 +42,7 @@ use vision::{Point, Rect, Scene, Vision};
 
 const TRANSIENT_UNANCHORED_FRAMES: u8 = 4;
 const TRANSIENT_UNANCHORED_WINDOW: Duration = Duration::from_millis(350);
+const RECOVERY_WALK_TAP_MS: u64 = 200;
 
 fn is_transient_unanchored(
     locked_frame: Rect,
@@ -1383,7 +1384,7 @@ impl Worker {
             };
             let start = Instant::now();
             let tap = if recovering && m.walking() {
-                self.options.tap.min(70)
+                self.options.tap.max(RECOVERY_WALK_TAP_MS)
             } else if matches!(m.action, Action::Walk(_) | Action::Edge(_)) {
                 motion.tap(m, p, self.options, s.terrain.dark)
             } else {

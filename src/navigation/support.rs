@@ -341,6 +341,13 @@ impl Recovery {
         }
     }
 
+    pub(super) fn for_retry(&self) -> Self {
+        Self {
+            exits: self.exits.clone(),
+            ledge: false,
+        }
+    }
+
     pub(super) fn take(
         &mut self,
         contact: Contact,

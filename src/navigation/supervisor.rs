@@ -87,8 +87,9 @@ impl RoundInput {
         let failed_lift = self.failed_lift;
         // The round is seeded from the previous attempt before navigating.
         // Read the live recovery ledger here so exits actually sent during
-        // that round stay spent when another interruption occurs.
-        let recovery = self.recovery.clone();
+        // that round stay spent when another interruption occurs, while
+        // allowing a fresh inward ledge tap after the backoff window.
+        let recovery = self.recovery.for_retry();
         let returned = previous.is_some_and(|a| a.returned_after_collect);
         let collection = arrival.is_some();
         let action = match arrival {
@@ -570,5 +571,67 @@ mod tests {
             .take(contact, &scene, Options::default(), &[])
             .unwrap();
         assert_eq!(fallback.action, Action::JumpDown);
+    }
+
+    #[test]
+    fn retry_plan_resets_ledge_recovery_while_preserving_vertical_exits() {
+        let shelf = plan::Shelf {
+            l: 106,
+            r: 184,
+            y: 74,
+        };
+        let lower = plan::Shelf {
+            l: 4,
+            r: 271,
+            y: 95,
+        };
+        let scene = Scene {
+            player: Some((103, 75)),
+            goal: Some((57, 93)),
+            terrain: plan::Terrain {
+                shelves: vec![shelf, lower],
+                dark: true,
+                anchored: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let contact = Contact::Ledge {
+            shelf,
+            key: keys::RIGHT,
+        };
+        let gate = Arc::new(OutputGate::default());
+        let mut round = RoundInput {
+            goal: Some((57, 93)),
+            automatic: Some((
+                ManualInput::read(Options::default()),
+                gate.stop_for_navigation(),
+            )),
+            ..Default::default()
+        };
+        let first = round
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .unwrap();
+        assert_eq!(first.action, Action::Walk(keys::RIGHT));
+        round.recovery.sent(contact, first);
+        assert!(round
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .is_err());
+
+        let retry = round.retry_plan(None).unwrap().attempt;
+        let mut resumed = RoundInput {
+            retry: Some(retry),
+            ..Default::default()
+        };
+        resumed
+            .recovery
+            .clone_from(&resumed.retry.as_ref().unwrap().recovery);
+        let second = resumed
+            .recovery
+            .take(contact, &scene, Options::default(), &[])
+            .unwrap();
+        assert_eq!(second, first);
     }
 }
