@@ -550,6 +550,14 @@ fn simulate_full_video_scenario(cfg: &SceneConfig) -> Result<(u32, f64), String>
                 roi_y,
             } = act
             {
+            // State must NOT prematurely advance before click result & well verification.
+            if engine.answers().len() != round as usize {
+                return Err(format!(
+                    "Round {} prematurely pushed answer before click verification",
+                    round + 1
+                ));
+            }
+            engine.report_click_result(true);
                 recorded_clicks.push((r, slot, roi_x, roi_y));
                 return Ok(true);
             } else if act != EngineAction::None {
@@ -557,15 +565,6 @@ fn simulate_full_video_scenario(cfg: &SceneConfig) -> Result<(u32, f64), String>
             }
             Ok(false)
         };
-
-        // Wait through cooldown frames between rounds
-        if round > 0 {
-            let cool_frames = (220 / cfg.dt_ms).max(4);
-            for _ in 0..cool_frames {
-                let frame = render_popup_frame_on(&round_backdrop, cfg, &pos, None, None, &mut rng);
-                feed_frame(&frame, &mut engine)?;
-            }
-        }
 
         for swap_i in 0..cfg.swaps_per_round {
             // Choose pattern: single pair, simultaneous dual pairs, or 3-cycle!
@@ -710,6 +709,25 @@ fn simulate_full_video_scenario(cfg: &SceneConfig) -> Result<(u32, f64), String>
                 round + 1
             ));
         }
+
+        // Simulate the game accepting the click: top score well count increments to `round + 1`.
+        let accepted_backdrop = render_popup_backdrop(cfg, round + 1);
+        for _ in 0..2 {
+            let frame = render_popup_frame_on(&accepted_backdrop, cfg, &pos, None, None, &mut rng);
+            let t0 = Instant::now();
+            let act = engine.step(&frame, cfg.dt_ms);
+            total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            total_frames += 1;
+            if act != EngineAction::None {
+                return Err(format!("Unexpected action during post-click well verify: {act:?}"));
+            }
+        }
+        if engine.answers().len() != (round as usize + 1) {
+            return Err(format!(
+                "Round {} did not commit answer after score well updated",
+                round + 1
+            ));
+        }
     }
 
     // 4. Verify final confirmation dialog detection & click!
@@ -738,6 +756,18 @@ fn simulate_full_video_scenario(cfg: &SceneConfig) -> Result<(u32, f64), String>
             "Confirm click ({cx},{cy}) missed expected ({gt_cx},{gt_cy})"
         ));
     }
+    // Must NOT mark completed_runs before confirm click is dispatched and dialog actually disappears!
+    if engine.completed_runs() != 0 {
+        return Err("completed_runs incremented before confirm dialog dismissed".into());
+    }
+    engine.report_click_result(true);
+    // Dialog disappears for 2 consecutive frames -> now closed loop completes!
+    for _ in 0..2 {
+        let t0 = Instant::now();
+        let _ = engine.step(&blank, cfg.dt_ms);
+        total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        total_frames += 1;
+    }
     if engine.completed_runs() != 1 || engine.phase() != Phase::WaitingPopup {
         return Err(format!(
             "Engine did not cleanly finish & reset: runs={}, phase={:?}",
@@ -757,17 +787,40 @@ fn real_fixtures_locate_popup_and_detect_initial_target() {
     let ref_det = detect_initial_target(&ref_img, ref_rect)
         .expect("reference marked slot should be detected");
     assert_eq!(ref_det.slot, 2, "reference image arrow points to slot 2");
+    let ref_aspect = ref_rect.w as f32 / ref_rect.h as f32;
+    assert!(
+        (1.15..=1.80).contains(&ref_aspect),
+        "reference popup aspect out of range: {ref_rect:?} (aspect={ref_aspect:.3})"
+    );
 
-    // Additional real video frames should all locate the popup reliably
-    for bytes in [
-        include_bytes!("../../tests/fixtures/mushroom-video-arrow.png").as_slice(),
-        include_bytes!("../../tests/fixtures/mushroom-video-6700.png").as_slice(),
-        include_bytes!("../../tests/fixtures/mushroom-video-6725.png").as_slice(),
-        include_bytes!("../../tests/fixtures/mushroom-video-6775.png").as_slice(),
-        include_bytes!("../../tests/fixtures/mushroom-video-6900.png").as_slice(),
+    // Video frames containing the blue V-shaped arrow above slot 4 must locate a geometrically
+    // plausible popup AND detect slot 4 via the dedicated blue arrow detector.
+    for (name, bytes, expect_slot) in [
+        ("video-arrow", include_bytes!("../../tests/fixtures/mushroom-video-arrow.png").as_slice(), Some(4)),
+        ("video-6700", include_bytes!("../../tests/fixtures/mushroom-video-6700.png").as_slice(), None),
+        ("video-6725", include_bytes!("../../tests/fixtures/mushroom-video-6725.png").as_slice(), Some(4)),
+        ("video-6750", include_bytes!("../../tests/fixtures/mushroom-video-6750.png").as_slice(), Some(4)),
+        ("video-6775", include_bytes!("../../tests/fixtures/mushroom-video-6775.png").as_slice(), Some(4)),
+        ("video-6800", include_bytes!("../../tests/fixtures/mushroom-video-6800.png").as_slice(), Some(4)),
+        ("video-6900", include_bytes!("../../tests/fixtures/mushroom-video-6900.png").as_slice(), Some(4)),
     ] {
         let img = fixture(bytes);
-        assert!(locate_popup(&img).is_some(), "video popup frame should be detected");
+        let rect = locate_popup(&img)
+            .unwrap_or_else(|| panic!("{name}: video popup frame should be detected"));
+        let aspect = rect.w as f32 / rect.h as f32;
+        assert!(
+            (1.25..=1.70).contains(&aspect),
+            "{name}: popup aspect out of range: {rect:?} (aspect={aspect:.3})"
+        );
+        if let Some(slot) = expect_slot {
+            let det = detect_initial_target(&img, rect)
+                .unwrap_or_else(|| panic!("{name}: expected slot {slot} detection"));
+            assert_eq!(
+                det.slot, slot,
+                "{name}: expected slot {slot}, got {det:?} (rect={rect:?})"
+            );
+            assert_eq!(det.cue, "blue_arrow", "{name}: expected blue_arrow cue, got {det:?}");
+        }
     }
 }
 
@@ -790,6 +843,313 @@ fn rejects_blank_random_noise_and_uniform_dark_blocks() {
     let mut dark_bar = RgbaImage::from_pixel(800, 500, Rgba([160, 165, 170, 255]));
     fill_rect(&mut dark_bar, 260, 80, 280, 60, [20, 20, 24]);
     assert!(locate_popup(&dark_bar).is_none());
+}
+
+fn base_scene_cfg(seed: u32) -> SceneConfig {
+    SceneConfig {
+        seed,
+        frame_w: 800,
+        frame_h: 540,
+        popup_x: 70,
+        popup_y: 42,
+        popup_w: 660,
+        popup_h: 450,
+        initial_slot: 2,
+        arrow_angle_deg: 0.0,
+        eyes_only: false,
+        shadow_strength: 0.15,
+        color_tint: [1.0, 1.0, 1.0],
+        noise_level: 4,
+        dt_ms: 25,
+        swap_duration_ms: 300,
+        swaps_per_round: 2,
+        arc_height_frac: 0.09,
+        motion_blur_ghost: false,
+    }
+}
+
+/// Helper that drives `engine` through initial lock + 1 swap until the first `ClickDigit` is emitted.
+fn drive_to_first_digit_click(
+    cfg: &SceneConfig,
+    rng: &mut Rng,
+) -> (MushroomEngine, RgbaImage, [(f32, f32); 4], EngineAction) {
+    let mut engine = MushroomEngine::new();
+    let rest_xs = tracker::canonical_slot_xs();
+    let rest_y = 0.52f32;
+    let rest_pos = |slot_idx: usize| (rest_xs[slot_idx], rest_y);
+    let init_pos: [(f32, f32); 4] = std::array::from_fn(rest_pos);
+    let backdrop0 = render_popup_backdrop(cfg, 0);
+    for _ in 0..6 {
+        let frame = render_popup_frame_on(&backdrop0, cfg, &init_pos, None, Some(cfg.initial_slot), rng);
+        engine.step(&frame, cfg.dt_ms);
+    }
+    assert_eq!(engine.phase(), Phase::TrackingShuffle);
+
+    // Swap slot 1 (idx 1) with slot 2 (idx 2)
+    let mut pos = init_pos;
+    let steps = 12u32;
+    for st in 1..=steps {
+        let u = st as f32 / steps as f32;
+        let ease = u * u * (3.0 - 2.0 * u);
+        let arc = (u * std::f32::consts::PI).sin() * cfg.arc_height_frac;
+        let mut next = init_pos;
+        next[1] = (rest_xs[1] + (rest_xs[2] - rest_xs[1]) * ease, rest_y - arc);
+        next[2] = (rest_xs[2] + (rest_xs[1] - rest_xs[2]) * ease, rest_y + arc);
+        let frame = render_popup_frame_on(&backdrop0, cfg, &next, Some(&pos), None, rng);
+        assert_eq!(engine.step(&frame, cfg.dt_ms), EngineAction::None);
+        pos = next;
+    }
+    pos[1] = rest_pos(2);
+    pos[2] = rest_pos(1);
+    for _ in 0..20 {
+        let frame = render_popup_frame_on(&backdrop0, cfg, &pos, None, None, rng);
+        let act = engine.step(&frame, cfg.dt_ms);
+        if act != EngineAction::None {
+            return (engine, backdrop0, pos, act);
+        }
+    }
+    panic!("Expected ClickDigit after settle");
+}
+
+#[test]
+fn digit_click_failure_retries_and_never_advances_unverified() {
+    let cfg = base_scene_cfg(0xA11CE_001);
+    let mut rng = Rng::new(cfg.seed);
+    let (mut engine, backdrop0, pos, first_act) = drive_to_first_digit_click(&cfg, &mut rng);
+    assert!(matches!(first_act, EngineAction::ClickDigit { round: 1, slot: 3, .. }));
+    assert!(engine.answers().is_empty(), "must not record answer before click succeeds");
+
+    // 1st failure -> retry after backoff
+    engine.report_click_result(false);
+    assert!(engine.answers().is_empty());
+    let mut retry_act = EngineAction::None;
+    for _ in 0..8 {
+        let frame = render_popup_frame_on(&backdrop0, &cfg, &pos, None, None, &mut rng);
+        let act = engine.step(&frame, cfg.dt_ms);
+        if act != EngineAction::None {
+            retry_act = act;
+            break;
+        }
+    }
+    assert!(matches!(retry_act, EngineAction::ClickDigit { round: 1, slot: 3, .. }));
+
+    // 2nd attempt succeeds, game updates score well -> now answer commits!
+    engine.report_click_result(true);
+    assert!(engine.answers().is_empty(), "must wait for well update before committing");
+    let backdrop1 = render_popup_backdrop(&cfg, 1);
+    let frame1 = render_popup_frame_on(&backdrop1, &cfg, &pos, None, None, &mut rng);
+    assert_eq!(engine.step(&frame1, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.answers(), &[3]);
+
+    // Also verify 3 consecutive dispatch failures safely reset instead of advancing.
+    let mut rng2 = Rng::new(cfg.seed + 9);
+    let (mut engine2, backdrop0b, pos2, _) = drive_to_first_digit_click(&cfg, &mut rng2);
+    for attempt in 1..=3 {
+        engine2.report_click_result(false);
+        if attempt < 3 {
+            let mut saw_retry = false;
+            for _ in 0..8 {
+                let f = render_popup_frame_on(&backdrop0b, &cfg, &pos2, None, None, &mut rng2);
+                if matches!(engine2.step(&f, cfg.dt_ms), EngineAction::ClickDigit { .. }) {
+                    saw_retry = true;
+                    break;
+                }
+            }
+            assert!(saw_retry, "expected retry after attempt {attempt}");
+        }
+    }
+    assert_eq!(engine2.phase(), Phase::WaitingPopup);
+    assert!(engine2.answers().is_empty());
+}
+
+#[test]
+fn digit_click_timeout_when_wells_unchanged_retries_until_accepted() {
+    let cfg = base_scene_cfg(0xA11CE_002);
+    let mut rng = Rng::new(cfg.seed);
+    let (mut engine, backdrop0, pos, first_act) = drive_to_first_digit_click(&cfg, &mut rng);
+    assert!(matches!(first_act, EngineAction::ClickDigit { round: 1, slot: 3, .. }));
+    engine.report_click_result(true);
+
+    // Game ignores click: score wells stay at 0 beyond DIGIT_VERIFY_TIMEOUT_MS -> must retry!
+    let mut retried = false;
+    for _ in 0..25 {
+        let f = render_popup_frame_on(&backdrop0, &cfg, &pos, None, None, &mut rng);
+        if matches!(engine.step(&f, cfg.dt_ms), EngineAction::ClickDigit { round: 1, slot: 3, .. }) {
+            retried = true;
+            break;
+        }
+    }
+    assert!(retried, "expected ClickDigit retry when score wells did not increment");
+    assert!(engine.answers().is_empty());
+
+    // Retry succeeds and game updates well to 1 -> commits round 1.
+    engine.report_click_result(true);
+    let backdrop1 = render_popup_backdrop(&cfg, 1);
+    let f1 = render_popup_frame_on(&backdrop1, &cfg, &pos, None, None, &mut rng);
+    assert_eq!(engine.step(&f1, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.answers(), &[3]);
+}
+
+#[test]
+fn confirm_click_requires_dialog_dismissal_and_retries_on_failure() {
+    let cfg = base_scene_cfg(0xA11CE_003);
+    let mut rng = Rng::new(cfg.seed);
+    let mut engine = MushroomEngine::new();
+    engine.phase = Phase::WaitingConfirm;
+
+    let (confirm_img, _) = render_confirm_dialog(&cfg, &mut rng);
+    let blank = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([40, 44, 52, 255]));
+
+    // 2 frames detect confirm button -> emits ClickConfirm, completed_runs still 0
+    assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
+    assert!(matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }));
+    assert_eq!(engine.completed_runs(), 0);
+
+    // Dispatch failure -> schedules retry, completed_runs stays 0
+    engine.report_click_result(false);
+    let mut retried = false;
+    for _ in 0..8 {
+        if matches!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::ClickConfirm { .. }) {
+            retried = true;
+            break;
+        }
+    }
+    assert!(retried, "expected confirm retry after dispatch failure");
+    assert_eq!(engine.completed_runs(), 0);
+
+    // Dispatch succeeds, but dialog stays visible for 3 frames -> completed_runs still 0
+    engine.report_click_result(true);
+    for _ in 0..3 {
+        assert_eq!(engine.step(&confirm_img, cfg.dt_ms), EngineAction::None);
+        assert_eq!(engine.completed_runs(), 0);
+    }
+
+    // Dialog disappears for 2 consecutive frames -> NOW completed_runs becomes 1 and resets
+    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 0);
+    assert_eq!(engine.step(&blank, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.completed_runs(), 1);
+    assert_eq!(engine.phase(), Phase::WaitingPopup);
+}
+
+#[test]
+fn popup_brief_occlusion_recovers_and_long_disappearance_resets() {
+    let cfg = base_scene_cfg(0xA11CE_004);
+    let mut rng = Rng::new(cfg.seed);
+    let mut engine = MushroomEngine::new();
+    let rest_xs = tracker::canonical_slot_xs();
+    let init_pos: [(f32, f32); 4] = std::array::from_fn(|s| (rest_xs[s], 0.52));
+    let backdrop0 = render_popup_backdrop(&cfg, 0);
+    let blank = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([40, 44, 52, 255]));
+
+    // Enter LockingTarget
+    let popup_frame = render_popup_frame_on(&backdrop0, &cfg, &init_pos, None, None, &mut rng);
+    engine.step(&popup_frame, cfg.dt_ms);
+    engine.step(&popup_frame, cfg.dt_ms);
+    assert_eq!(engine.phase(), Phase::LockingTarget);
+
+    // Brief 3-frame occlusion should NOT reset LockingTarget
+    for _ in 0..3 {
+        engine.step(&blank, cfg.dt_ms);
+    }
+    assert_eq!(engine.phase(), Phase::LockingTarget);
+
+    // Popup returns -> missing counter clears and target locks cleanly
+    for _ in 0..3 {
+        let f = render_popup_frame_on(&backdrop0, &cfg, &init_pos, None, Some(cfg.initial_slot), &mut rng);
+        engine.step(&f, cfg.dt_ms);
+    }
+    assert_eq!(engine.phase(), Phase::TrackingShuffle);
+
+    // Prolonged disappearance during TrackingShuffle safely resets to WaitingPopup
+    for _ in 0..60 {
+        engine.step(&blank, cfg.dt_ms);
+    }
+    assert_eq!(engine.phase(), Phase::WaitingPopup);
+    assert!(!engine.popup_visible());
+}
+
+#[test]
+fn dpi_and_aspect_ratio_variants_locate_accurately_and_reject_distorted_boxes() {
+    // 100%, 125%, 150%, 175% DPI & varied client aspect ratios
+    let cases: [(u32, u32, u32, u32, u32, u32); 4] = [
+        (960, 540, 180, 45, 600, 409),   // 16:9
+        (1280, 800, 260, 120, 760, 518), // 16:10
+        (1440, 900, 310, 140, 820, 559), // 150% DPI
+        (1024, 768, 162, 144, 700, 477), // 4:3
+    ];
+    for (idx, (fw, fh, px, py, pw, ph)) in cases.into_iter().enumerate() {
+        let mut cfg = base_scene_cfg(0xD100 + idx as u32);
+        cfg.frame_w = fw;
+        cfg.frame_h = fh;
+        cfg.popup_x = px;
+        cfg.popup_y = py;
+        cfg.popup_w = pw;
+        cfg.popup_h = ph;
+        let backdrop = render_popup_backdrop(&cfg, 0);
+        let rect = locate_popup(&backdrop).unwrap_or_else(|| panic!("case {idx} should locate popup"));
+        let aspect = rect.w as f32 / rect.h as f32;
+        assert!((1.25..=1.68).contains(&aspect), "case {idx} bad aspect {aspect:.3}: {rect:?}");
+        for slot in 1..=4u8 {
+            let (bx, by) = rect.button_center(slot);
+            let exp_x = px as f32 + pw as f32 * vision::SLOT_NORM_XS[slot as usize - 1];
+            let exp_y = py as f32 + ph as f32 * vision::BUTTON_NORM_Y;
+            assert!(
+                (bx as f32 - exp_x).abs() <= pw as f32 * 0.06
+                    && (by as f32 - exp_y).abs() <= ph as f32 * 0.06,
+                "case {idx} slot {slot}: got ({bx},{by}), expected ({exp_x:.1},{exp_y:.1})"
+            );
+        }
+    }
+
+    // Tiny/minimized frame must return None cleanly
+    let tiny = RgbaImage::from_pixel(64, 48, Rgba([20, 20, 24, 255]));
+    assert!(locate_popup(&tiny).is_none());
+    assert!(detect_confirm_button(&tiny).is_none());
+}
+
+#[test]
+fn frame_fingerprint_distinguishes_fresh_and_stale_frames() {
+    let a = RgbaImage::from_pixel(320, 240, Rgba([30, 40, 50, 255]));
+    let b = a.clone();
+    let mut c = a.clone();
+    *c.get_pixel_mut(160, 120) = Rgba([255, 200, 100, 255]);
+    assert_eq!(frame_fingerprint(&a), frame_fingerprint(&b));
+    assert_ne!(frame_fingerprint(&a), frame_fingerprint(&c));
+}
+
+#[test]
+fn observe_only_mode_and_panel_lifecycle_behave_safely() {
+    // 1. Observe-only mode waits passively for manual click without emitting auto-retries.
+    let cfg = base_scene_cfg(0xA11CE_005);
+    let mut rng = Rng::new(cfg.seed);
+    let (mut engine, backdrop0, pos, first_act) = drive_to_first_digit_click(&cfg, &mut rng);
+    assert!(matches!(first_act, EngineAction::ClickDigit { round: 1, slot: 3, .. }));
+    engine.report_observe_only();
+
+    // Even after > 1 second of unchanged wells, observe-only mode does NOT spam retry clicks or reset.
+    for _ in 0..45 {
+        let f = render_popup_frame_on(&backdrop0, &cfg, &pos, None, None, &mut rng);
+        assert_eq!(engine.step(&f, cfg.dt_ms), EngineAction::None);
+    }
+    assert_eq!(engine.phase(), Phase::TrackingShuffle);
+    assert!(engine.answers().is_empty());
+
+    // Once user manually clicks and the well fills, engine commits answer and advances cleanly.
+    let backdrop1 = render_popup_backdrop(&cfg, 1);
+    let f1 = render_popup_frame_on(&backdrop1, &cfg, &pos, None, None, &mut rng);
+    assert_eq!(engine.step(&f1, cfg.dt_ms), EngineAction::None);
+    assert_eq!(engine.answers(), &[3]);
+
+    // 2. Panel without a bound window refuses to start and tolerates repeated stop/shutdown.
+    let mut panel = Panel::new(Arc::new(WindowBinding::default()));
+    assert!(!panel.running());
+    panel.toggle();
+    assert!(!panel.running());
+    assert!(panel.status().contains("绑定"));
+    panel.stop();
+    panel.shutdown();
+    assert!(!panel.running());
 }
 
 #[test]

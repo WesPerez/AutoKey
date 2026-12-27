@@ -97,8 +97,8 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     };
 
     // Search for the 4-well horizontal group in the upper-middle band of the ROI.
-    // Supports both tightly cropped popups (bw ~ sw/24) and full-client center crops (bw ~ sw/42).
-    let min_bw = (sw / 48).max(8);
+    // Supports both tightly cropped popups (bw ~ sw/24) and full-client center crops (bw ~ sw/56).
+    let min_bw = (sw / 60).max(5);
     let max_bw = (sw / 16).max(min_bw + 1);
     let mut best: Option<(f32, u32, u32, u32, u32)> = None; // (score, gx, gy, gw, bh)
 
@@ -111,7 +111,7 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
         }
         let x_lo = sw * 22 / 100;
         let x_hi = (sw * 78 / 100).saturating_sub(gw);
-        let y_lo = sh * 8 / 100;
+        let y_lo = sh * 3 / 100;
         let y_hi = (sh * 45 / 100).saturating_sub(bh);
         if x_hi <= x_lo || y_hi <= y_lo {
             continue;
@@ -132,15 +132,21 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
                 if dark_wells < 3 {
                     continue;
                 }
+                if min_well < 0.28 {
+                    continue;
+                }
                 // Verify gaps between wells are brighter/lighter than the dark wells themselves
-                // (prevents matching a uniform solid dark rectangle!).
+                // individually AND on average (prevents matching a uniform solid dark rectangle!).
                 let mut gap_sum = 0.0f32;
+                let mut max_gap = 0.0f32;
                 for i in 0..3 {
-                    gap_sum += dark_frac(x + i * (bw + gap) + bw, y, gap, bh);
+                    let gf = dark_frac(x + i * (bw + gap) + bw, y, gap, bh);
+                    gap_sum += gf;
+                    max_gap = max_gap.max(gf);
                 }
                 let avg_well = well_sum / 4.0;
                 let avg_gap = gap_sum / 3.0;
-                if avg_well - avg_gap < 0.14 {
+                if avg_well - avg_gap < 0.16 || avg_well - max_gap < 0.08 {
                     continue;
                 }
                 // Slight preference for horizontally centered well groups.
@@ -155,6 +161,9 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
                     + four_bonus
                     + size_bonus
                     - center_penalty;
+                if score < 1.05 {
+                    continue;
+                }
                 if best.is_none_or(|b| score > b.0) {
                     best = Some((score, x, y, gw, bh));
                 }
@@ -165,7 +174,8 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     let (_score, gx, gy, gw, bh) = best?;
     // Refine the exact left/right bounds of the 4-well dark group at 1px resolution in `small`
     // so integer `bw`/`gap` quantization never underestimates popup width at higher resolutions.
-    let pad_x = (gw / 8).max(3);
+    // Keep the search window tight around `[gx, gx + gw]` so dark header flanks cannot inflate `gw`.
+    let pad_x = (gw / 24).clamp(1, 3);
     let scan_x0 = gx.saturating_sub(pad_x);
     let scan_x1 = (gx + gw + pad_x).min(sw);
     let scan_y0 = gy + bh / 5;
@@ -185,7 +195,11 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
         dark_cols.iter().position(|&d| d),
         dark_cols.iter().rposition(|&d| d),
     ) {
-        (Some(l), Some(r)) if r > l && ((r - l + 1) as f32) >= gw as f32 * 0.80 => {
+        (Some(l), Some(r))
+            if r > l
+                && ((r - l + 1) as f32) >= gw as f32 * 0.85
+                && ((r - l + 1) as f32) <= gw as f32 * 1.15 =>
+        {
             (scan_x0 + l as u32, (r - l + 1) as u32)
         }
         _ => (gx, gw),
@@ -204,11 +218,33 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
     let est_px = orig_gx + orig_gw * 0.5 - est_pw * 0.5;
     let est_py = orig_gy - est_ph * 0.168;
 
-    // Clamp cleanly to frame bounds (handles both tightly cropped popups and full client frames).
-    let rx = est_px.max(0.0).min((w - 1) as f32).round() as u32;
-    let ry = est_py.max(0.0).min((h - 1) as f32).round() as u32;
-    let rw = (est_pw.round() as u32).min(w - rx).max(1);
-    let rh = (est_ph.round() as u32).min(h - ry).max(1);
+    if est_pw < 120.0 || est_ph < 80.0 {
+        return None;
+    }
+
+    // Intersect estimated popup rect with frame bounds and verify geometric plausibility.
+    // Never return a wildly clipped or aspect-distorted rectangle when evidence is weak.
+    let vis_x0 = est_px.max(0.0);
+    let vis_y0 = est_py.max(0.0);
+    let vis_x1 = (est_px + est_pw).min(w as f32);
+    let vis_y1 = (est_py + est_ph).min(h as f32);
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+        return None;
+    }
+    let vis_w = vis_x1 - vis_x0;
+    let vis_h = vis_y1 - vis_y0;
+    if vis_w / est_pw < 0.82 || vis_h / est_ph < 0.78 {
+        return None;
+    }
+    let aspect = vis_w / vis_h.max(1.0);
+    if !(POPUP_ASPECT * 0.78..=POPUP_ASPECT * 1.25).contains(&aspect) {
+        return None;
+    }
+
+    let rx = vis_x0.round().min((w - 1) as f32) as u32;
+    let ry = vis_y0.round().min((h - 1) as f32) as u32;
+    let rw = (vis_w.round() as u32).min(w - rx).max(1);
+    let rh = (vis_h.round() as u32).min(h - ry).max(1);
 
     if rw < 120 || rh < 80 {
         return None;
@@ -223,11 +259,12 @@ pub(crate) fn locate_popup(frame: &RgbaImage) -> Option<PopupRect> {
 
 /// Detect which mushroom slot (`1..=4`) is initially marked as Fiona inside `popup`.
 ///
-/// Fuses three independent visual cues so it works even when the arrow is rotating,
+/// Fuses four independent visual cues so it works even when the arrow is rotating,
 /// bobbing, partially faded, or under stage lighting tints:
-/// 1. Bright orange-red arrow above the slot (`y ∈ [0.19, 0.46]`, excluding side curtains).
-/// 2. Painted bright blue eyes on the target face (`y ∈ [0.51, 0.65]`).
-/// 3. Bright glowing aura/halo around the marked mushroom relative to the other 3.
+/// 1. Bright orange-red arrow above the slot (`y ∈ [0.19, 0.405]`, excluding side curtains).
+/// 2. Electric-blue V-shaped/rotating arrow above the slot (`y ∈ [0.19, 0.43]`).
+/// 3. Painted bright blue eyes on the target face (`y ∈ [0.51, 0.66]`).
+/// 4. Bright glowing aura/halo around the marked mushroom relative to the other 3.
 pub(crate) fn detect_initial_target(
     frame: &RgbaImage,
     popup: PopupRect,
@@ -243,6 +280,7 @@ pub(crate) fn detect_initial_target(
     let step_y = (popup.h / 160).max(1);
 
     let mut arrow_scores = [0.0f32; 4];
+    let mut blue_arrow_scores = [0.0f32; 4];
     let mut eye_scores = [0.0f32; 4];
     let mut halo_scores = [0.0f32; 4];
 
@@ -273,7 +311,49 @@ pub(crate) fn detect_initial_target(
         arrow_scores[slot_idx] = hits as f32 / total.max(1) as f32;
     }
 
-    // 2. Painted blue eyes inside the face band (y: 51%..66%, x: ±6.5% around slot center)
+    // 2. Electric-blue V-shaped / rotating arrow above each slot (y: 19%..43%, x: ±9.5% around slot center).
+    // Requires vibrant electric blue (distinct from pale blue/cyan stage backdrop) AND a compact arrow-sized cluster.
+    let bay0 = popup.y + (ph * 0.19) as u32;
+    let bay1 = popup.y + (ph * 0.43) as u32;
+    let b_safe_x_min = popup.x + (pw * 0.055) as u32;
+    let b_safe_x_max = popup.x + (pw * 0.945) as u32;
+    for (slot_idx, &norm_x) in SLOT_NORM_XS.iter().enumerate() {
+        let cx = popup.x + (pw * norm_x) as u32;
+        let half_w = (pw * 0.095) as u32;
+        let x0 = cx.saturating_sub(half_w).max(b_safe_x_min);
+        let x1 = (cx + half_w).min(b_safe_x_max);
+        let mut hits = 0u32;
+        let mut total = 0u32;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for y in (bay0..bay1).step_by(step_y as usize) {
+            for x in (x0..x1).step_by(step_x as usize) {
+                let p = frame.get_pixel(x, y);
+                let (r, g, b) = (i16::from(p[0]), i16::from(p[1]), i16::from(p[2]));
+                if b >= 195 && b - r >= 95 && g >= 85 {
+                    hits += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                total += 1;
+            }
+        }
+        if hits >= 6 && max_x >= min_x && max_y >= min_y {
+            let bw = (max_x - min_x + step_x) as f32;
+            let bh = (max_y - min_y + step_y) as f32;
+            let box_samples = ((bw / step_x as f32) * (bh / step_y as f32)).max(1.0);
+            let density = hits as f32 / box_samples;
+            if bw <= pw * 0.18 && bh <= ph * 0.22 && density >= 0.10 {
+                blue_arrow_scores[slot_idx] = hits as f32 / total.max(1) as f32;
+            }
+        }
+    }
+
+    // 3. Painted blue eyes inside the face band (y: 51%..66%, x: ±6.5% around slot center)
     let ey0 = popup.y + (ph * 0.51) as u32;
     let ey1 = popup.y + (ph * 0.66) as u32;
     for (slot_idx, &norm_x) in SLOT_NORM_XS.iter().enumerate() {
@@ -330,6 +410,7 @@ pub(crate) fn detect_initial_target(
     };
 
     let (a_best, a_val, a_margin) = excess(arrow_scores);
+    let (ba_best, ba_val, ba_margin) = excess(blue_arrow_scores);
     let (e_best, e_val, e_margin) = excess(eye_scores);
     let (_h_best, _h_val, _h_margin) = excess(halo_scores);
 
@@ -341,6 +422,13 @@ pub(crate) fn detect_initial_target(
             cue: "arrow",
         });
     }
+    if ba_val >= 0.009 && ba_margin >= 0.006 {
+        return Some(TargetDetection {
+            slot: (ba_best + 1) as u8,
+            confidence: (ba_margin * 22.0).min(1.0),
+            cue: "blue_arrow",
+        });
+    }
 
     // Combined fused score across arrow + eyes + halo excess.
     let mut combined = [0.0f32; 4];
@@ -350,6 +438,7 @@ pub(crate) fn detect_initial_target(
 
     for i in 0..4 {
         combined[i] = arrow_scores[i] * 18.0
+            + blue_arrow_scores[i] * 18.0
             + eye_scores[i] * 14.0
             + (halo_scores[i] - halo_med).max(0.0) * 3.5;
     }
@@ -357,6 +446,8 @@ pub(crate) fn detect_initial_target(
     if c_val >= 0.22 && c_margin >= 0.12 {
         let cue = if a_best == c_best && a_margin > 0.004 {
             "arrow"
+        } else if ba_best == c_best && ba_margin > 0.004 {
+            "blue_arrow"
         } else if e_best == c_best && e_val >= 0.012 && e_margin >= 0.007 {
             "eyes"
         } else {

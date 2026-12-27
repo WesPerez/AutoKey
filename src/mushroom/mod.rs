@@ -34,6 +34,11 @@ const ACTIVE_POLL: Duration = Duration::from_millis(16);
 const POPUP_DEBOUNCE_FRAMES: u8 = 2;
 const TARGET_CONFIRM_FRAMES: u8 = 2;
 const POPUP_MISSING_RESET_FRAMES: u8 = 20;
+const MAX_CLICK_RETRIES: u8 = 3;
+const CLICK_RETRY_BACKOFF_MS: u32 = 90;
+const DIGIT_VERIFY_TIMEOUT_MS: u32 = 450;
+const CONFIRM_VERIFY_TIMEOUT_MS: u32 = 450;
+const CONFIRM_VANISH_FRAMES: u8 = 2;
 const MAX_LOGS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,32 @@ pub(crate) enum EngineAction {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingDigitClick {
+    round: u8,
+    slot: u8,
+    roi_x: u32,
+    roi_y: u32,
+    expected_wells: u8,
+    attempts: u8,
+    awaiting_dispatch: bool,
+    observe_only: bool,
+    elapsed_ms: u32,
+    retry_backoff_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingConfirmClick {
+    roi_x: u32,
+    roi_y: u32,
+    attempts: u8,
+    awaiting_dispatch: bool,
+    observe_only: bool,
+    elapsed_ms: u32,
+    retry_backoff_ms: u32,
+    vanish_streak: u8,
+}
+
 /// Pure, deterministic closed-loop state machine for the Fiona mushroom minigame.
 ///
 /// Decoupled from Win32 capture/clicking so both the live worker thread and the
@@ -81,10 +112,11 @@ pub(crate) struct MushroomEngine {
     tracker: Option<MushroomTracker>,
     round_index: u8, // 0..4
     answers: Vec<u8>,
-    post_click_cooldown_ms: u32,
+    pending_digit: Option<PendingDigitClick>,
     confirm_hits: u8,
     confirm_pos: Option<(u32, u32)>,
     confirm_wait_ms: u32,
+    pending_confirm: Option<PendingConfirmClick>,
     completed_runs: u32,
 }
 
@@ -100,10 +132,11 @@ impl MushroomEngine {
             tracker: None,
             round_index: 0,
             answers: Vec::with_capacity(4),
-            post_click_cooldown_ms: 0,
+            pending_digit: None,
             confirm_hits: 0,
             confirm_pos: None,
             confirm_wait_ms: 0,
+            pending_confirm: None,
             completed_runs: 0,
         }
     }
@@ -135,6 +168,63 @@ impl MushroomEngine {
         self.popup_rect.is_some()
     }
 
+    /// Report whether the last emitted `ClickDigit` or `ClickConfirm` was successfully dispatched.
+    ///
+    /// On dispatch failure (`ok == false`), the engine schedules a retry up to `MAX_CLICK_RETRIES`
+    /// instead of advancing the round or marking a run completed. If retries are exhausted,
+    /// the engine safely resets to `WaitingPopup`.
+    pub(crate) fn report_click_result(&mut self, ok: bool) {
+        if let Some(p) = &mut self.pending_digit {
+            if p.awaiting_dispatch {
+                p.awaiting_dispatch = false;
+                p.observe_only = false;
+                if ok {
+                    p.elapsed_ms = 0;
+                } else if p.attempts >= MAX_CLICK_RETRIES {
+                    self.reset_to_waiting();
+                } else {
+                    p.retry_backoff_ms = CLICK_RETRY_BACKOFF_MS;
+                }
+                return;
+            }
+        }
+        if let Some(c) = &mut self.pending_confirm {
+            if c.awaiting_dispatch {
+                c.awaiting_dispatch = false;
+                c.observe_only = false;
+                if ok {
+                    c.elapsed_ms = 0;
+                    c.vanish_streak = 0;
+                } else if c.attempts >= MAX_CLICK_RETRIES {
+                    self.reset_to_waiting();
+                } else {
+                    c.retry_backoff_ms = CLICK_RETRY_BACKOFF_MS;
+                }
+            }
+        }
+    }
+
+    /// Report that automatic clicking is disabled so the engine should passively wait for the
+    /// user's manual click (verified via score-well increment or confirm-dialog dismissal).
+    pub(crate) fn report_observe_only(&mut self) {
+        if let Some(p) = &mut self.pending_digit {
+            if p.awaiting_dispatch {
+                p.awaiting_dispatch = false;
+                p.observe_only = true;
+                p.elapsed_ms = 0;
+                return;
+            }
+        }
+        if let Some(c) = &mut self.pending_confirm {
+            if c.awaiting_dispatch {
+                c.awaiting_dispatch = false;
+                c.observe_only = true;
+                c.elapsed_ms = 0;
+                c.vanish_streak = 0;
+            }
+        }
+    }
+
     fn reset_to_waiting(&mut self) {
         self.phase = Phase::WaitingPopup;
         self.popup_hits = 0;
@@ -145,10 +235,11 @@ impl MushroomEngine {
         self.tracker = None;
         self.round_index = 0;
         self.answers.clear();
-        self.post_click_cooldown_ms = 0;
+        self.pending_digit = None;
         self.confirm_hits = 0;
         self.confirm_pos = None;
         self.confirm_wait_ms = 0;
+        self.pending_confirm = None;
     }
 
     /// Process one captured central-ROI frame taken `dt_ms` ms after the previous frame.
@@ -217,15 +308,81 @@ impl MushroomEngine {
                     }
                 };
 
-                // Brief post-click cooldown while the game registers the digit click and starts the next round.
-                if self.post_click_cooldown_ms > 0 {
-                    self.post_click_cooldown_ms = self.post_click_cooldown_ms.saturating_sub(dt_ms);
-                    if let Some(tracker) = &mut self.tracker {
-                        if self.post_click_cooldown_ms == 0 {
-                            let cur = self.answers.last().copied().unwrap_or_else(|| tracker.target_slot());
-                            tracker.begin_next_round(frame, rect, cur);
-                        }
+                // Verify pending digit click against the live game state before advancing the round.
+                if let Some(mut pending) = self.pending_digit {
+                    if pending.awaiting_dispatch {
+                        self.pending_digit = Some(pending);
+                        return EngineAction::None;
                     }
+                    if pending.retry_backoff_ms > 0 {
+                        pending.retry_backoff_ms = pending.retry_backoff_ms.saturating_sub(dt_ms);
+                        if pending.retry_backoff_ms == 0 {
+                            let (bx, by) = rect.button_center(pending.slot);
+                            pending.roi_x = bx;
+                            pending.roi_y = by;
+                            pending.attempts = pending.attempts.saturating_add(1);
+                            pending.awaiting_dispatch = true;
+                            pending.elapsed_ms = 0;
+                            self.pending_digit = Some(pending);
+                            return EngineAction::ClickDigit {
+                                round: pending.round,
+                                slot: pending.slot,
+                                roi_x: bx,
+                                roi_y: by,
+                            };
+                        }
+                        self.pending_digit = Some(pending);
+                        return EngineAction::None;
+                    }
+
+                    pending.elapsed_ms = pending.elapsed_ms.saturating_add(dt_ms);
+                    let wells = count_filled_wells(frame, rect);
+                    let round4_confirm_visible = pending.round >= 4
+                        && locate_popup(frame).is_none()
+                        && detect_confirm_button(frame).is_some();
+
+                    if wells >= pending.expected_wells || round4_confirm_visible {
+                        self.answers.push(pending.slot);
+                        self.round_index = self.round_index.saturating_add(1);
+                        self.pending_digit = None;
+                        if self.round_index >= 4 {
+                            self.phase = Phase::WaitingConfirm;
+                            self.confirm_hits = u8::from(round4_confirm_visible);
+                            self.confirm_pos = if round4_confirm_visible {
+                                detect_confirm_button(frame)
+                            } else {
+                                None
+                            };
+                            self.confirm_wait_ms = 0;
+                            self.pending_confirm = None;
+                        } else if let Some(tracker) = &mut self.tracker {
+                            tracker.begin_next_round(frame, rect, pending.slot);
+                        }
+                        return EngineAction::None;
+                    }
+
+                    if !pending.observe_only && pending.elapsed_ms >= DIGIT_VERIFY_TIMEOUT_MS {
+                        if pending.attempts < MAX_CLICK_RETRIES {
+                            let (bx, by) = rect.button_center(pending.slot);
+                            pending.roi_x = bx;
+                            pending.roi_y = by;
+                            pending.attempts = pending.attempts.saturating_add(1);
+                            pending.awaiting_dispatch = true;
+                            pending.elapsed_ms = 0;
+                            self.pending_digit = Some(pending);
+                            return EngineAction::ClickDigit {
+                                round: pending.round,
+                                slot: pending.slot,
+                                roi_x: bx,
+                                roi_y: by,
+                            };
+                        }
+                        // Retries exhausted without the game accepting the click -> safe reset.
+                        self.reset_to_waiting();
+                        return EngineAction::None;
+                    }
+
+                    self.pending_digit = Some(pending);
                     return EngineAction::None;
                 }
 
@@ -256,16 +413,20 @@ impl MushroomEngine {
                     TrackEvent::Settled { target_slot, .. } => {
                         let round = self.round_index + 1;
                         let (bx, by) = rect.button_center(target_slot);
-                        self.answers.push(target_slot);
-                        self.round_index = self.round_index.saturating_add(1);
-                        if self.round_index >= 4 {
-                            self.phase = Phase::WaitingConfirm;
-                            self.confirm_hits = 0;
-                            self.confirm_pos = None;
-                            self.confirm_wait_ms = 0;
-                        } else {
-                            self.post_click_cooldown_ms = 180;
-                        }
+                        let prev_wells = count_filled_wells(frame, rect);
+                        let expected_wells = prev_wells.saturating_add(1).max(round).min(4);
+                        self.pending_digit = Some(PendingDigitClick {
+                            round,
+                            slot: target_slot,
+                            roi_x: bx,
+                            roi_y: by,
+                            expected_wells,
+                            attempts: 1,
+                            awaiting_dispatch: true,
+                            observe_only: false,
+                            elapsed_ms: 0,
+                            retry_backoff_ms: 0,
+                        });
                         EngineAction::ClickDigit {
                             round,
                             slot: target_slot,
@@ -277,13 +438,78 @@ impl MushroomEngine {
             }
             Phase::WaitingConfirm => {
                 self.confirm_wait_ms = self.confirm_wait_ms.saturating_add(dt_ms);
+                if let Some(mut pending) = self.pending_confirm {
+                    if pending.awaiting_dispatch {
+                        self.pending_confirm = Some(pending);
+                        return EngineAction::None;
+                    }
+                    if pending.retry_backoff_ms > 0 {
+                        pending.retry_backoff_ms = pending.retry_backoff_ms.saturating_sub(dt_ms);
+                        if pending.retry_backoff_ms == 0 {
+                            if let Some((cx, cy)) = detect_confirm_button(frame) {
+                                pending.roi_x = cx;
+                                pending.roi_y = cy;
+                            }
+                            pending.attempts = pending.attempts.saturating_add(1);
+                            pending.awaiting_dispatch = true;
+                            pending.elapsed_ms = 0;
+                            self.pending_confirm = Some(pending);
+                            return EngineAction::ClickConfirm {
+                                roi_x: pending.roi_x,
+                                roi_y: pending.roi_y,
+                            };
+                        }
+                        self.pending_confirm = Some(pending);
+                        return EngineAction::None;
+                    }
+
+                    pending.elapsed_ms = pending.elapsed_ms.saturating_add(dt_ms);
+                    if let Some((cx, cy)) = detect_confirm_button(frame) {
+                        pending.vanish_streak = 0;
+                        pending.roi_x = cx;
+                        pending.roi_y = cy;
+                        if !pending.observe_only && pending.elapsed_ms >= CONFIRM_VERIFY_TIMEOUT_MS {
+                            if pending.attempts < MAX_CLICK_RETRIES {
+                                pending.attempts = pending.attempts.saturating_add(1);
+                                pending.awaiting_dispatch = true;
+                                pending.elapsed_ms = 0;
+                                self.pending_confirm = Some(pending);
+                                return EngineAction::ClickConfirm {
+                                    roi_x: cx,
+                                    roi_y: cy,
+                                };
+                            }
+                            // Confirm dialog never dismissed after retries -> reset without claiming success.
+                            self.reset_to_waiting();
+                            return EngineAction::None;
+                        }
+                    } else {
+                        pending.vanish_streak = pending.vanish_streak.saturating_add(1);
+                        if pending.vanish_streak >= CONFIRM_VANISH_FRAMES {
+                            self.completed_runs = self.completed_runs.saturating_add(1);
+                            self.reset_to_waiting();
+                            return EngineAction::None;
+                        }
+                    }
+                    self.pending_confirm = Some(pending);
+                    return EngineAction::None;
+                }
+
                 if let Some((cx, cy)) = detect_confirm_button(frame) {
                     self.confirm_hits = self.confirm_hits.saturating_add(1);
                     self.confirm_pos = Some((cx, cy));
                     if self.confirm_hits >= 2 {
-                        self.completed_runs = self.completed_runs.saturating_add(1);
                         let pos = self.confirm_pos.unwrap_or((cx, cy));
-                        self.reset_to_waiting();
+                        self.pending_confirm = Some(PendingConfirmClick {
+                            roi_x: pos.0,
+                            roi_y: pos.1,
+                            attempts: 1,
+                            awaiting_dispatch: true,
+                            observe_only: false,
+                            elapsed_ms: 0,
+                            retry_backoff_ms: 0,
+                            vanish_streak: 0,
+                        });
                         return EngineAction::ClickConfirm {
                             roi_x: pos.0,
                             roi_y: pos.1,
@@ -307,7 +533,12 @@ pub(super) struct Snapshot {
     pub phase: Phase,
     pub message: String,
     pub frames: u64,
+    pub fresh_frames: u64,
+    pub stale_frames: u64,
+    pub capture_failures: u64,
     pub fps: f32,
+    pub fresh_fps: f32,
+    pub last_capture_ms: f32,
     pub last_proc_ms: f32,
     pub popup_visible: bool,
     pub target_slot: Option<u8>,
@@ -323,7 +554,12 @@ impl Default for Snapshot {
             phase: Phase::Idle,
             message: "待机 · 开启监控后将自动检测中央蘑菇弹窗并追踪点击".into(),
             frames: 0,
+            fresh_frames: 0,
+            stale_frames: 0,
+            capture_failures: 0,
             fps: 0.0,
+            fresh_fps: 0.0,
+            last_capture_ms: 0.0,
             last_proc_ms: 0.0,
             popup_visible: false,
             target_slot: None,
@@ -430,6 +666,14 @@ impl Panel {
             let mut st = state.lock();
             st.phase = Phase::WaitingPopup;
             st.message = "正在监控中央区域 · 等待菲欧娜蘑菇弹窗出现".into();
+            st.frames = 0;
+            st.fresh_frames = 0;
+            st.stale_frames = 0;
+            st.capture_failures = 0;
+            st.fps = 0.0;
+            st.fresh_fps = 0.0;
+            st.last_capture_ms = 0.0;
+            st.last_proc_ms = 0.0;
             st.answers.clear();
             st.target_slot = None;
             st.initial_cue = None;
@@ -443,19 +687,31 @@ impl Panel {
                 let mut prev_tick = Instant::now();
                 let mut fps_window_start = Instant::now();
                 let mut fps_frames = 0u32;
+                let mut fps_fresh_frames = 0u32;
                 let mut current_fps = 0.0f32;
+                let mut current_fresh_fps = 0.0f32;
+                let mut prev_fingerprint: Option<u64> = None;
 
                 while !cancel.load(Ordering::Acquire) && binding.is_current(&snapshot) {
+                    let loop_start = Instant::now();
                     let region = central_region(snapshot.target());
+                    let capture_start = Instant::now();
                     let frame = match capture_central_roi(snapshot.target(), region) {
                         Ok(f) => f,
                         Err(err) => {
-                            state.lock().message = format!("中央区域截图失败 · {err:#}");
+                            let mut st = state.lock();
+                            st.capture_failures = st.capture_failures.saturating_add(1);
+                            st.message = format!("中央区域截图失败 · {err:#}");
                             thread::park_timeout(Duration::from_millis(80));
                             prev_tick = Instant::now();
                             continue;
                         }
                     };
+                    let capture_ms = capture_start.elapsed().as_secs_f32() * 1000.0;
+
+                    let fp = frame_fingerprint(&frame);
+                    let is_fresh = prev_fingerprint != Some(fp);
+                    prev_fingerprint = Some(fp);
 
                     let now = Instant::now();
                     let dt_ms = now.duration_since(prev_tick).as_millis() as u32;
@@ -466,10 +722,15 @@ impl Panel {
                     let proc_ms = proc_start.elapsed().as_secs_f32() * 1000.0;
 
                     fps_frames += 1;
+                    if is_fresh {
+                        fps_fresh_frames += 1;
+                    }
                     let fps_elapsed = fps_window_start.elapsed().as_secs_f32();
                     if fps_elapsed >= 0.5 {
                         current_fps = fps_frames as f32 / fps_elapsed;
+                        current_fresh_fps = fps_fresh_frames as f32 / fps_elapsed;
                         fps_frames = 0;
+                        fps_fresh_frames = 0;
                         fps_window_start = Instant::now();
                     }
 
@@ -492,16 +753,18 @@ impl Panel {
                                     cfg.click_mode,
                                     &cancel,
                                 );
+                                engine.report_click_result(res.is_ok());
                                 let mut st = state.lock();
                                 match res {
                                     Ok(()) => st.push_log(format!(
-                                        "第 {round} 轮停稳 -> 点击数字 {slot} ({client_x}, {client_y})"
+                                        "第 {round} 轮停稳 -> 已点击数字 {slot} ({client_x}, {client_y})，等待数字格确认"
                                     )),
                                     Err(err) => st.push_log(format!(
-                                        "第 {round} 轮点击数字 {slot} 失败: {err:#}"
+                                        "第 {round} 轮点击数字 {slot} 失败(将重试): {err:#}"
                                     )),
                                 }
                             } else {
+                                engine.report_observe_only();
                                 state.lock().push_log(format!(
                                     "第 {round} 轮停稳 -> 识别结果: {slot} (未开启自动点击)"
                                 ));
@@ -519,16 +782,18 @@ impl Panel {
                                     cfg.click_mode,
                                     &cancel,
                                 );
+                                engine.report_click_result(res.is_ok());
                                 let mut st = state.lock();
                                 match res {
                                     Ok(()) => st.push_log(format!(
-                                        "完成 4 轮 -> 已点击确认框 ({client_x}, {client_y})，闭环完成"
+                                        "完成 4 轮 -> 已点击确认框 ({client_x}, {client_y})，等待弹窗消失确认"
                                     )),
                                     Err(err) => {
-                                        st.push_log(format!("点击确认框失败: {err:#}"))
+                                        st.push_log(format!("点击确认框失败(将重试): {err:#}"))
                                     }
                                 }
                             } else {
+                                engine.report_observe_only();
                                 state.lock().push_log("检测到完成确认框 (未开启自动确认)");
                             }
                         }
@@ -538,8 +803,15 @@ impl Panel {
                     {
                         let mut st = state.lock();
                         st.frames = st.frames.saturating_add(1);
+                        if is_fresh {
+                            st.fresh_frames = st.fresh_frames.saturating_add(1);
+                        } else {
+                            st.stale_frames = st.stale_frames.saturating_add(1);
+                        }
                         st.phase = engine.phase();
                         st.fps = current_fps;
+                        st.fresh_fps = current_fresh_fps;
+                        st.last_capture_ms = capture_ms;
                         st.last_proc_ms = proc_ms;
                         st.popup_visible = engine.popup_visible();
                         st.target_slot = engine.target_slot();
@@ -553,7 +825,7 @@ impl Panel {
                         Phase::LockingTarget | Phase::TrackingShuffle => ACTIVE_POLL,
                         _ => IDLE_POLL,
                     };
-                    let spent = proc_start.elapsed();
+                    let spent = loop_start.elapsed();
                     if let Some(rem) = target_poll.checked_sub(spent) {
                         thread::park_timeout(rem);
                     }
@@ -606,6 +878,32 @@ fn phase_message(phase: Phase, slot: Option<u8>, done_rounds: usize) -> String {
         ),
         Phase::WaitingConfirm => "4 个数字已点击完成 · 正在等待中央确认框".into(),
     }
+}
+
+/// Fast sampled 64-bit FNV-1a fingerprint to distinguish genuinely updated frames from stale copies.
+fn frame_fingerprint(frame: &RgbaImage) -> u64 {
+    let (w, h) = frame.dimensions();
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let raw = frame.as_raw();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ ((u64::from(w) << 32) | u64::from(h));
+    let step_x = (w / 16).max(1) as usize;
+    let step_y = (h / 12).max(1) as usize;
+    let stride = w as usize * 4;
+    let mut y = 0usize;
+    while y < h as usize {
+        let mut x = 0usize;
+        while x < w as usize {
+            let off = y * stride + x * 4;
+            let px = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            hash ^= u64::from(px);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    hash
 }
 
 /// Compute the central ROI rectangle `[x, y, w, h]` in client coordinates.
