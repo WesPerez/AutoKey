@@ -852,12 +852,14 @@ enum Page {
     Automatic,
     Workflow,
     Navigation,
+    Mushroom,
 }
 
 pub struct AutoKeyApp {
     tasks: Arc<RwLock<crate::workflow::TaskBook>>,
     page: Page,
     navigation: crate::navigation::Panel,
+    mushroom: crate::mushroom::Panel,
     workflow_editor: crate::workflow::ui::Editor,
     monitor_editor: crate::monitor::ui::Editor,
     control_editor: Option<crate::control_keys::ui::Editor>,
@@ -896,6 +898,7 @@ pub struct AutoKeyApp {
 impl Drop for AutoKeyApp {
     fn drop(&mut self) {
         self.navigation.shutdown();
+        self.mushroom.shutdown();
         crate::logging::log_event("shutdown_stage", "gui_workers begin");
         crate::window::clear_own_main_window();
         self.key_capture.cancel();
@@ -984,6 +987,7 @@ impl AutoKeyApp {
                 command_tx.clone(),
                 key_capture.clone(),
             ),
+            mushroom: crate::mushroom::Panel::new(bound_window.clone()),
             tasks,
             page: Page::Automatic,
             workflow_editor: Default::default(),
@@ -1083,7 +1087,7 @@ impl AutoKeyApp {
         egui::TopBottomPanel::top("header")
             .exact_height(if short { 34. } else { 52. })
             .frame(egui::Frame::none().fill(CARD_BG)
-                .inner_margin(egui::Margin::symmetric(if compact { 6. } else { 14. }, 3.)))
+                .inner_margin(egui::Margin::symmetric(if compact { 6. } else if short { 8. } else { 14. }, 3.)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().interact_size.y = if short { 25. } else { 32. };
@@ -1091,6 +1095,9 @@ impl AutoKeyApp {
                         ui.spacing_mut().item_spacing.x = 3.;
                         ui.spacing_mut().button_padding.x = 5.;
                     } else {
+                        if short {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                        }
                         let edge = if short { 26. } else { 34. };
                         let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(edge),egui::Sense::hover());
                         let p = ui.painter();
@@ -1109,6 +1116,7 @@ impl AutoKeyApp {
                     for (tab, symbol, label, running, shortcut) in [
                         (Page::Automatic, Icon::Keyboard, "自动按键", self.is_running.load(Ordering::Acquire), self.control_label(crate::control_keys::Action::Automatic).as_str()),
                         (Page::Navigation, Icon::Route, "识图寻路", self.navigation.running(), "当前页按钮"),
+                        (Page::Mushroom, Icon::ScanSearch, "蘑菇识别", self.mushroom.running(), "当前页按钮"),
                         (Page::Workflow, Icon::Workflow, "任务编排", self.workflow_running.load(Ordering::Acquire), "独立任务快捷键"),
                     ] {
                         let selected = self.page == tab;
@@ -1118,7 +1126,7 @@ impl AutoKeyApp {
                             ui.add(egui::Button::new(egui::RichText::new(label).color(ink))
                                 .fill(fill).stroke(egui::Stroke::NONE))
                         } else {
-                            tool_button(ui, symbol, label, 104., ink, fill)
+                            tool_button(ui, symbol, label, if short { 88. } else { 104. }, ink, fill)
                         };
                         if selected {
                             let rect = response.rect;
@@ -1139,13 +1147,16 @@ impl AutoKeyApp {
                         self.settings_strip(ui, true);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let running = if self.page == Page::Navigation { self.navigation.running() } else if self.page == Page::Workflow { self.workflow_running.load(Ordering::Acquire) }
+                        let running = if self.page == Page::Navigation { self.navigation.running() } else if self.page == Page::Mushroom { self.mushroom.running() } else if self.page == Page::Workflow { self.workflow_running.load(Ordering::Acquire) }
                             else { self.is_running.load(Ordering::Acquire) };
                         if ui
                             .add_enabled_ui(running || self.page != Page::Workflow || !self.workflow_editor.busy(), |ui| {
                                 if self.page == Page::Navigation {
                                     if running { tool_button(ui, Icon::Square, "停止寻路", 108., CARD_BG, STOP_RED) }
                                     else { tool_button(ui, Icon::Play, "开启寻路", 108., CARD_BG, ACCENT_BLUE) }
+                                } else if self.page == Page::Mushroom {
+                                    if running { tool_button(ui, Icon::Square, "停止监控", 108., CARD_BG, STOP_RED) }
+                                    else { tool_button(ui, Icon::Play, "开启监控", 108., CARD_BG, ACCENT_BLUE) }
                                 } else { action_button(ui, running) }
                             })
                             .inner
@@ -1156,6 +1167,8 @@ impl AutoKeyApp {
                         {
                             if self.page == Page::Navigation {
                                 self.navigation.toggle();
+                            } else if self.page == Page::Mushroom {
+                                self.mushroom.toggle();
                             } else {
                                 let _ = self.command_tx.send(match (self.page, running) {
                                     (Page::Workflow, true) => AppCommand::StopWorkflow,
@@ -1205,6 +1218,11 @@ impl AutoKeyApp {
         if self.page == Page::Navigation {
             settings_trigger(ui, SettingsPane::Target);
             ui.label("共用绑定窗口 · 执行中 Esc 停止寻路");
+            return;
+        }
+        if self.page == Page::Mushroom {
+            settings_trigger(ui, SettingsPane::Target);
+            ui.label("共用绑定窗口 · 仅监控中央蘑菇弹窗并自动追踪点击");
             return;
         }
         if self.page == Page::Workflow {
@@ -2265,6 +2283,21 @@ impl AutoKeyApp {
                         });
                         return;
                     }
+                    if self.page == Page::Mushroom {
+                        let message = self.mushroom.status();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&message)
+                                        .size(12.)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(message);
+                        });
+                        return;
+                    }
                     let active_profile = if self.page == Page::Workflow {
                         self.workflow_profile.read()
                     } else {
@@ -2446,6 +2479,8 @@ impl eframe::App for AutoKeyApp {
             self.render_settings(ctx);
             if self.page == Page::Navigation {
                 self.render_navigation(ctx);
+            } else if self.page == Page::Mushroom {
+                self.mushroom.show(ctx);
             } else if self.page == Page::Workflow {
                 crate::monitor::ui::suspend_paste();
                 self.workflow_editor.show(
@@ -2465,6 +2500,8 @@ impl eframe::App for AutoKeyApp {
         self.render_control_settings(ctx);
         let repaint_after = if self.navigation.running() && self.page == Page::Navigation {
             Duration::from_millis(120)
+        } else if self.mushroom.running() && self.page == Page::Mushroom {
+            Duration::from_millis(80)
         } else if self.close_save.is_some() {
             Duration::from_millis(25)
         } else if self.is_running.load(Ordering::Acquire)

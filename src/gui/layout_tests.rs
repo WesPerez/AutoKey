@@ -30,6 +30,7 @@ fn fixture() -> AutoKeyApp {
             command_tx.clone(),
             key_capture.clone(),
         ),
+        mushroom: crate::mushroom::Panel::new(Default::default()),
         workflow_editor: Default::default(),
         monitor_editor: Default::default(),
         control_editor: None,

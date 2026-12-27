@@ -17,6 +17,7 @@ mod input;
 mod key_capture;
 mod logging;
 mod monitor;
+mod mushroom;
 mod navigation;
 mod output_gate;
 mod overlay;

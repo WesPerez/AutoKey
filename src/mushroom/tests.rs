@@ -1,0 +1,903 @@
+//! Comprehensive unit & synthetic 120-scenario closed-loop test suite for the mushroom tracker.
+//!
+//! Covers:
+//! - Real captured fixtures (reference arrow image + video popup frames)
+//! - Negative rejection (blank, noise, off-center panels, non-popup UI)
+//! - 120 synthetic multi-round animated video scenarios spanning:
+//!   * All 4 initial target slots (1, 2, 3, 4)
+//!   * Rotating / tilted / bobbing / fading arrows, eyes-only cues, halo cues
+//!   * Diverse shuffle topologies: adjacent swaps, long-range (1<->4), simultaneous dual swaps,
+//!     3-way rotations, head-on crossings with vertical arcs & heavy mid-cross overlap
+//!   * Variable speeds (slow, medium, fast, ultra-fast) & capture intervals (16ms, 25ms, 33ms, 40ms)
+//!   * Lighting tints, cast shadows, Gaussian/salt noise, motion blur, DPI resolutions & offsets
+//!   * Full 4-round closed loop -> 4 digit button clicks -> green "確認" button click
+
+use super::*;
+use image::{Rgba, RgbaImage};
+use std::time::Instant;
+
+fn fixture(bytes: &[u8]) -> RgbaImage {
+    image::load_from_memory(bytes).unwrap().to_rgba8()
+}
+
+/// Deterministic xorshift32 PRNG for reproducible synthetic scenarios.
+struct Rng(u32);
+
+impl Rng {
+    fn new(seed: u32) -> Self {
+        Self(seed.max(1))
+    }
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+    fn range_usize(&mut self, lo: usize, hi_excl: usize) -> usize {
+        lo + (self.next_u32() as usize % (hi_excl - lo).max(1))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SwapPattern {
+    SinglePair(usize, usize),
+    DualPairs((usize, usize), (usize, usize)),
+    ThreeCycle(usize, usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct SceneConfig {
+    seed: u32,
+    frame_w: u32,
+    frame_h: u32,
+    popup_x: u32,
+    popup_y: u32,
+    popup_w: u32,
+    popup_h: u32,
+    initial_slot: u8, // 1..=4
+    arrow_angle_deg: f32,
+    eyes_only: bool,
+    shadow_strength: f32, // 0.0..=0.45
+    color_tint: [f32; 3], // RGB multipliers (e.g. left/right stage tint)
+    noise_level: u8,
+    dt_ms: u32,
+    swap_duration_ms: u32,
+    swaps_per_round: usize,
+    arc_height_frac: f32,
+    motion_blur_ghost: bool,
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn blend_px(img: &mut RgbaImage, x: i32, y: i32, color: [u8; 3], alpha: f32) {
+    if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+        return;
+    }
+    let p = img.get_pixel_mut(x as u32, y as u32);
+    let inv = 1.0 - alpha;
+    p[0] = clamp_u8(p[0] as f32 * inv + color[0] as f32 * alpha);
+    p[1] = clamp_u8(p[1] as f32 * inv + color[1] as f32 * alpha);
+    p[2] = clamp_u8(p[2] as f32 * inv + color[2] as f32 * alpha);
+    p[3] = 255;
+}
+
+fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, w: i32, h: i32, color: [u8; 3]) {
+    let x_lo = x0.max(0);
+    let y_lo = y0.max(0);
+    let x_hi = (x0 + w).min(img.width() as i32);
+    let y_hi = (y0 + h).min(img.height() as i32);
+    for y in y_lo..y_hi {
+        for x in x_lo..x_hi {
+            *img.get_pixel_mut(x as u32, y as u32) = Rgba([color[0], color[1], color[2], 255]);
+        }
+    }
+}
+
+fn fill_ellipse(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let x0 = (cx - rx).floor() as i32;
+    let x1 = (cx + rx).ceil() as i32;
+    let y0 = (cy - ry).floor() as i32;
+    let y1 = (cy + ry).ceil() as i32;
+    for y in y0..=y1 {
+        let dy = (y as f32 - cy) / ry.max(1.0);
+        for x in x0..=x1 {
+            let dx = (x as f32 - cx) / rx.max(1.0);
+            if dx * dx + dy * dy <= 1.0 {
+                blend_px(img, x, y, color, alpha);
+            }
+        }
+    }
+}
+
+/// Draw a stylized mushroom sprite matching Fiona's silhouette: dark outline, dotted cap,
+/// golden crown, cream face, optional blue eyes/halo, and optional cast ground shadow.
+fn draw_mushroom(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    pw: f32,
+    ph: f32,
+    is_marked: bool,
+    shadow_strength: f32,
+    tint: [f32; 3],
+    alpha: f32,
+) {
+    let rx = pw * 0.072;
+    let ry = ph * 0.095;
+
+    let apply_tint = |rgb: [u8; 3]| -> [u8; 3] {
+        [
+            clamp_u8(rgb[0] as f32 * tint[0]),
+            clamp_u8(rgb[1] as f32 * tint[1]),
+            clamp_u8(rgb[2] as f32 * tint[2]),
+        ]
+    };
+
+    // Ground shadow
+    if shadow_strength > 0.01 {
+        fill_ellipse(
+            img,
+            cx + rx * 0.12,
+            cy + ry * 1.15,
+            rx * 0.92,
+            ry * 0.25,
+            [65, 65, 78],
+            shadow_strength * alpha,
+        );
+    }
+
+    // Glowing halo around marked Fiona
+    if is_marked {
+        fill_ellipse(
+            img,
+            cx,
+            cy,
+            rx * 1.45,
+            ry * 1.55,
+            [250, 248, 210],
+            0.35 * alpha,
+        );
+    }
+
+    // Dark silhouette outline (strong edge signature)
+    fill_ellipse(img, cx, cy - ry * 0.22, rx * 1.08, ry * 0.88, [72, 42, 58], alpha);
+    // Cap fill
+    fill_ellipse(
+        img,
+        cx,
+        cy - ry * 0.22,
+        rx * 0.96,
+        ry * 0.76,
+        apply_tint([232, 138, 198]),
+        alpha,
+    );
+    // White polka dots on cap
+    fill_ellipse(img, cx - rx * 0.42, cy - ry * 0.35, rx * 0.22, ry * 0.20, [252, 248, 252], alpha);
+    fill_ellipse(img, cx + rx * 0.38, cy - ry * 0.30, rx * 0.24, ry * 0.22, [252, 248, 252], alpha);
+    fill_ellipse(img, cx, cy - ry * 0.62, rx * 0.18, ry * 0.16, [252, 248, 252], alpha);
+
+    // Golden crown on top
+    fill_ellipse(
+        img,
+        cx + rx * 0.22,
+        cy - ry * 1.02,
+        rx * 0.30,
+        ry * 0.26,
+        apply_tint([242, 196, 52]),
+        alpha,
+    );
+
+    // Cream face/body below cap
+    fill_ellipse(img, cx, cy + ry * 0.56, rx * 0.76, ry * 0.56, [85, 62, 48], alpha);
+    fill_ellipse(
+        img,
+        cx,
+        cy + ry * 0.56,
+        rx * 0.68,
+        ry * 0.48,
+        apply_tint([250, 232, 198]),
+        alpha,
+    );
+
+    // Eyes: painted bright blue if marked, closed tan lids otherwise
+    if is_marked {
+        fill_ellipse(img, cx - rx * 0.26, cy + ry * 0.54, rx * 0.14, ry * 0.16, [55, 145, 242], alpha);
+        fill_ellipse(img, cx + rx * 0.24, cy + ry * 0.54, rx * 0.14, ry * 0.16, [55, 145, 242], alpha);
+    } else {
+        fill_ellipse(img, cx - rx * 0.26, cy + ry * 0.50, rx * 0.13, ry * 0.06, [185, 152, 110], alpha);
+        fill_ellipse(img, cx + rx * 0.24, cy + ry * 0.50, rx * 0.13, ry * 0.06, [185, 152, 110], alpha);
+    }
+}
+
+/// Draw a rotatable orange-red downward pointer arrow above `(cx, cy)`.
+fn draw_rotating_arrow(img: &mut RgbaImage, cx: f32, cy: f32, size: f32, angle_deg: f32) {
+    let rad = angle_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let half = size.ceil() as i32;
+    for dy in -half..=half {
+        for dx in -half..=half {
+            // Inverse-rotate into canonical arrow frame
+            let lx = (dx as f32 * cos_a + dy as f32 * sin_a) / size;
+            let ly = (-dx as f32 * sin_a + dy as f32 * cos_a) / size;
+            let in_shaft = lx.abs() <= 0.26 && (-0.85..=0.05).contains(&ly);
+            let in_head = (0.05..=0.90).contains(&ly) && lx.abs() <= (0.90 - ly) * 0.85;
+            if in_shaft || in_head {
+                blend_px(img, cx.round() as i32 + dx, cy.round() as i32 + dy, [238, 72, 24], 1.0);
+            }
+        }
+    }
+}
+
+/// Render the static popup backdrop (frame, stage, curtains, floor, 4 wells, 4 buttons) once per round.
+fn render_popup_backdrop(cfg: &SceneConfig, filled_wells: u8) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([48, 54, 68, 255]));
+    let (px, py, pw, ph) = (
+        cfg.popup_x as i32,
+        cfg.popup_y as i32,
+        cfg.popup_w as i32,
+        cfg.popup_h as i32,
+    );
+    let pwf = cfg.popup_w as f32;
+    let phf = cfg.popup_h as f32;
+
+    // Outer silver frame & inner body
+    fill_rect(&mut img, px, py, pw, ph, [196, 200, 210]);
+    fill_rect(&mut img, px + 4, py + 4, pw - 8, ph - 8, [72, 74, 82]);
+
+    // Blue top header bar
+    fill_rect(
+        &mut img,
+        px + (pwf * 0.02) as i32,
+        py + (phf * 0.02) as i32,
+        (pwf * 0.96) as i32,
+        (phf * 0.10) as i32,
+        [12, 68, 108],
+    );
+
+    // Dark stage backdrop & red side curtains
+    fill_rect(
+        &mut img,
+        px + (pwf * 0.03) as i32,
+        py + (phf * 0.14) as i32,
+        (pwf * 0.94) as i32,
+        (phf * 0.27) as i32,
+        [62, 54, 52],
+    );
+    // Side red curtains (distractor red pixels that must NOT fool arrow detection)
+    fill_rect(
+        &mut img,
+        px + (pwf * 0.025) as i32,
+        py + (phf * 0.14) as i32,
+        (pwf * 0.055) as i32,
+        (phf * 0.34) as i32,
+        [142, 18, 22],
+    );
+    fill_rect(
+        &mut img,
+        px + (pwf * 0.92) as i32,
+        py + (phf * 0.14) as i32,
+        (pwf * 0.055) as i32,
+        (phf * 0.34) as i32,
+        [142, 18, 22],
+    );
+
+    // Bright stage floor
+    fill_rect(
+        &mut img,
+        px + (pwf * 0.03) as i32,
+        py + (phf * 0.40) as i32,
+        (pwf * 0.94) as i32,
+        (phf * 0.39) as i32,
+        [244, 245, 248],
+    );
+
+    // Top 4 dark wells panel
+    let panel_x = px + (pwf * 0.392) as i32;
+    let panel_y = py + (phf * 0.155) as i32;
+    let panel_w = (pwf * 0.216) as i32;
+    let panel_h = (phf * 0.115) as i32;
+    fill_rect(&mut img, panel_x, panel_y, panel_w, panel_h, [102, 102, 108]);
+
+    let well_w = (pwf * 0.041) as i32;
+    let well_h = (phf * 0.072) as i32;
+    let well_gap = (pwf * 0.010) as i32;
+    let wells_x0 = px + (pwf * 0.404) as i32;
+    let wells_y0 = py + (phf * 0.168) as i32;
+    for i in 0..4 {
+        let wx = wells_x0 + i * (well_w + well_gap);
+        fill_rect(&mut img, wx, wells_y0, well_w, well_h, [24, 24, 28]);
+        if (i as u8) < filled_wells {
+            fill_rect(
+                &mut img,
+                wx + well_w / 3,
+                wells_y0 + well_h / 4,
+                (well_w / 3).max(2),
+                (well_h / 2).max(2),
+                [235, 198, 42],
+            );
+        }
+    }
+
+    // Bottom 4 digit buttons (1..=4)
+    let btn_y = py + (phf * 0.82) as i32;
+    let btn_h = (phf * 0.145) as i32;
+    let btn_w = (pwf * 0.22) as i32;
+    for &nx in &vision::SLOT_NORM_XS {
+        let bx = px + (pwf * nx) as i32 - btn_w / 2;
+        fill_rect(&mut img, bx, btn_y, btn_w, btn_h, [146, 148, 152]);
+        fill_rect(&mut img, bx + 2, btn_y + 2, btn_w - 4, btn_h - 4, [164, 166, 170]);
+    }
+    img
+}
+
+/// Render one full synthetic frame of the Fiona mushroom popup on top of a cached backdrop.
+fn render_popup_frame_on(
+    backdrop: &RgbaImage,
+    cfg: &SceneConfig,
+    positions_norm: &[(f32, f32); 4],
+    prev_positions_norm: Option<&[(f32, f32); 4]>,
+    reveal_slot: Option<u8>,
+    rng: &mut Rng,
+) -> RgbaImage {
+    let mut img = backdrop.clone();
+    let px = cfg.popup_x as i32;
+    let py = cfg.popup_y as i32;
+    let pwf = cfg.popup_w as f32;
+    let phf = cfg.popup_h as f32;
+
+    // Optional motion-blur ghost trail behind fast-moving mushrooms
+    if cfg.motion_blur_ghost {
+        if let Some(prev) = prev_positions_norm {
+            for i in 0..4 {
+                let dx = positions_norm[i].0 - prev[i].0;
+                let dy = positions_norm[i].1 - prev[i].1;
+                if dx.hypot(dy) > 0.025 {
+                    let gx = px as f32 + (positions_norm[i].0 - dx * 0.45) * pwf;
+                    let gy = py as f32 + (positions_norm[i].1 - dy * 0.45) * phf;
+                    draw_mushroom(
+                        &mut img,
+                        gx,
+                        gy,
+                        pwf,
+                        phf,
+                        false,
+                        0.0,
+                        cfg.color_tint,
+                        0.30,
+                    );
+                }
+            }
+        }
+    }
+
+    // Draw 4 mushrooms sorted by y so lower mushrooms paint in front of upper ones (realistic occlusion!)
+    let mut draw_order = [0usize, 1, 2, 3];
+    draw_order.sort_by(|&a, &b| positions_norm[a].1.total_cmp(&positions_norm[b].1));
+    for idx in draw_order {
+        let mx = px as f32 + positions_norm[idx].0 * pwf;
+        let my = py as f32 + positions_norm[idx].1 * phf;
+        let is_marked = reveal_slot == Some((idx + 1) as u8);
+        // Simulate realistic left/right stage lighting color shift like the real video
+        let local_tint = if positions_norm[idx].0 < 0.5 {
+            cfg.color_tint
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        draw_mushroom(
+            &mut img,
+            mx,
+            my,
+            pwf,
+            phf,
+            is_marked,
+            cfg.shadow_strength,
+            local_tint,
+            1.0,
+        );
+    }
+
+    // Rotating / tilted arrow above the initial marked mushroom during reveal phase
+    if let Some(slot) = reveal_slot {
+        if !cfg.eyes_only {
+            let idx = (slot - 1) as usize;
+            let ax = px as f32 + positions_norm[idx].0 * pwf;
+            let ay = py as f32 + (positions_norm[idx].1 - 0.19) * phf;
+            draw_rotating_arrow(&mut img, ax, ay, phf * 0.075, cfg.arrow_angle_deg);
+        }
+    }
+
+    // Optional additive sensor / compression noise
+    if cfg.noise_level > 0 {
+        let n = cfg.noise_level as i16;
+        for p in img.pixels_mut() {
+            let jitter = (rng.next_u32() % (n as u32 * 2 + 1)) as i16 - n;
+            p[0] = (i16::from(p[0]) + jitter).clamp(0, 255) as u8;
+            p[1] = (i16::from(p[1]) + jitter).clamp(0, 255) as u8;
+            p[2] = (i16::from(p[2]) + jitter).clamp(0, 255) as u8;
+        }
+    }
+    img
+}
+
+/// Render the post-completion confirmation dialog containing the centered green "確認" button.
+fn render_confirm_dialog(cfg: &SceneConfig, rng: &mut Rng) -> (RgbaImage, (u32, u32)) {
+    let mut img = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([52, 58, 72, 255]));
+    let cx = cfg.popup_x + cfg.popup_w / 2;
+    let cy = cfg.popup_y + cfg.popup_h / 2;
+    let dw = (cfg.popup_w as f32 * 0.62) as i32;
+    let dh = (cfg.popup_h as f32 * 0.42) as i32;
+    fill_rect(&mut img, cx as i32 - dw / 2, cy as i32 - dh / 2, dw, dh, [238, 240, 244]);
+    fill_rect(&mut img, cx as i32 - dw / 2 + 4, cy as i32 - dh / 2 + 4, dw - 8, dh / 4, [24, 96, 152]);
+
+    let bw = (cfg.popup_w as f32 * 0.17) as i32;
+    let bh = (cfg.popup_h as f32 * 0.09) as i32;
+    let bx = cx as i32 - bw / 2;
+    let by = cy as i32 + (dh as f32 * 0.14) as i32;
+    fill_rect(&mut img, bx, by, bw, bh, [112, 188, 42]);
+    fill_rect(&mut img, bx + bw / 4, by + bh / 3, bw / 2, bh / 3, [245, 250, 240]);
+
+    if cfg.noise_level > 0 {
+        let n = cfg.noise_level as i16;
+        for p in img.pixels_mut() {
+            let jitter = (rng.next_u32() % (n as u32 * 2 + 1)) as i16 - n;
+            p[0] = (i16::from(p[0]) + jitter).clamp(0, 255) as u8;
+            p[1] = (i16::from(p[1]) + jitter).clamp(0, 255) as u8;
+            p[2] = (i16::from(p[2]) + jitter).clamp(0, 255) as u8;
+        }
+    }
+    let btn_center = ((bx + bw / 2) as u32, (by + bh / 2) as u32);
+    (img, btn_center)
+}
+
+/// Run one complete 4-round animated video simulation through `MushroomEngine` and verify:
+/// - Exact initial target lock
+/// - Exact 4-round answer sequence matching ground truth
+/// - Every digit click lands inside the correct bottom button rectangle
+/// - Final confirm click lands inside the green "確認" button
+/// Returns `(total_frames_processed, total_proc_ms)`.
+fn simulate_full_video_scenario(cfg: &SceneConfig) -> Result<(u32, f64), String> {
+    let mut rng = Rng::new(cfg.seed);
+    let mut engine = MushroomEngine::new();
+    let mut total_frames = 0u32;
+    let mut total_proc_ms = 0.0f64;
+
+    let rest_xs = tracker::canonical_slot_xs();
+    let rest_y = 0.52f32;
+    let rest_pos = |slot_idx: usize| (rest_xs[slot_idx], rest_y);
+
+    // 1. Pre-popup idle frames (must not false-trigger)
+    let blank = RgbaImage::from_pixel(cfg.frame_w, cfg.frame_h, Rgba([44, 50, 62, 255]));
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let act = engine.step(&blank, cfg.dt_ms);
+        total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        total_frames += 1;
+        if act != EngineAction::None {
+            return Err(format!("False trigger before popup: {act:?}"));
+        }
+    }
+
+    // 2. Reveal phase: popup opens with marked target at `cfg.initial_slot`
+    let reveal_backdrop = render_popup_backdrop(cfg, 0);
+    let init_positions: [(f32, f32); 4] = std::array::from_fn(rest_pos);
+    for f in 0..6 {
+        let mut local_cfg = *cfg;
+        // Rotate arrow smoothly frame-by-frame if angle != 0
+        local_cfg.arrow_angle_deg += f as f32 * 8.0;
+        let frame = render_popup_frame_on(&reveal_backdrop, &local_cfg, &init_positions, None, Some(cfg.initial_slot), &mut rng);
+        let t0 = Instant::now();
+        let act = engine.step(&frame, cfg.dt_ms);
+        total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        total_frames += 1;
+        if act != EngineAction::None {
+            return Err(format!("Premature click during reveal: {act:?}"));
+        }
+    }
+    if engine.phase() != Phase::TrackingShuffle {
+        return Err(format!(
+            "Failed to lock initial target (slot={}): phase={:?}",
+            cfg.initial_slot,
+            engine.phase()
+        ));
+    }
+    if engine.target_slot() != Some(cfg.initial_slot) {
+        return Err(format!(
+            "Wrong initial slot locked: got {:?}, expected {}",
+            engine.target_slot(),
+            cfg.initial_slot
+        ));
+    }
+
+    // 3. Four animated shuffle rounds!
+    // Track ground-truth slot occupancy: `occ[slot_idx] = mushroom_id`, with `target_mush` initially at `initial_slot - 1`.
+    let mut current_target_slot_idx = (cfg.initial_slot - 1) as usize;
+    let mut expected_answers = Vec::with_capacity(4);
+    let mut recorded_clicks = Vec::with_capacity(4);
+
+    for round in 0..4u8 {
+        let round_backdrop = if round == 0 {
+            reveal_backdrop.clone()
+        } else {
+            render_popup_backdrop(cfg, round)
+        };
+        // Build random shuffle sequence for this round
+        let mut occ = [0usize, 1, 2, 3]; // occ[slot] = entity_id
+        let target_entity = occ[current_target_slot_idx];
+        let mut pos: [(f32, f32); 4] = std::array::from_fn(rest_pos);
+        let mut prev_pos: Option<[(f32, f32); 4]> = None;
+
+        let mut feed_frame = |frame: &RgbaImage, engine: &mut MushroomEngine| -> Result<bool, String> {
+            let t0 = Instant::now();
+            let act = engine.step(frame, cfg.dt_ms);
+            total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            total_frames += 1;
+            if let EngineAction::ClickDigit {
+                round: r,
+                slot,
+                roi_x,
+                roi_y,
+            } = act
+            {
+                recorded_clicks.push((r, slot, roi_x, roi_y));
+                return Ok(true);
+            } else if act != EngineAction::None {
+                return Err(format!("Unexpected action during round {}: {act:?}", round + 1));
+            }
+            Ok(false)
+        };
+
+        // Wait through cooldown frames between rounds
+        if round > 0 {
+            let cool_frames = (220 / cfg.dt_ms).max(4);
+            for _ in 0..cool_frames {
+                let frame = render_popup_frame_on(&round_backdrop, cfg, &pos, None, None, &mut rng);
+                feed_frame(&frame, &mut engine)?;
+            }
+        }
+
+        for swap_i in 0..cfg.swaps_per_round {
+            // Choose pattern: single pair, simultaneous dual pairs, or 3-cycle!
+            let pattern = match (cfg.seed as usize + round as usize * 7 + swap_i * 3) % 5 {
+                0 | 1 => {
+                    let a = rng.range_usize(0, 4);
+                    let mut b = rng.range_usize(0, 4);
+                    while b == a {
+                        b = rng.range_usize(0, 4);
+                    }
+                    SwapPattern::SinglePair(a, b)
+                }
+                2 | 3 => {
+                    // Simultaneous dual swap (all 4 mushrooms moving at once!)
+                    match rng.range_usize(0, 3) {
+                        0 => SwapPattern::DualPairs((0, 1), (2, 3)),
+                        1 => SwapPattern::DualPairs((0, 2), (1, 3)),
+                        _ => SwapPattern::DualPairs((0, 3), (1, 2)),
+                    }
+                }
+                _ => {
+                    // 3-way cyclic rotation!
+                    let skip = rng.range_usize(0, 4);
+                    let mut trio = [0usize; 3];
+                    let mut k = 0;
+                    for s in 0..4 {
+                        if s != skip {
+                            trio[k] = s;
+                            k += 1;
+                        }
+                    }
+                    if rng.next_u32() % 2 == 0 {
+                        SwapPattern::ThreeCycle(trio[0], trio[1], trio[2])
+                    } else {
+                        SwapPattern::ThreeCycle(trio[2], trio[1], trio[0])
+                    }
+                }
+            };
+
+            // Mapping: for each entity currently at `from_slot`, where does it move?
+            let mut dst_slot_of_src = [0usize, 1, 2, 3];
+            let mut arc_sign = [0.0f32; 4];
+            match pattern {
+                SwapPattern::SinglePair(a, b) => {
+                    dst_slot_of_src[a] = b;
+                    dst_slot_of_src[b] = a;
+                    arc_sign[a] = -1.0;
+                    arc_sign[b] = 1.0;
+                }
+                SwapPattern::DualPairs((a, b), (c, d)) => {
+                    dst_slot_of_src[a] = b;
+                    dst_slot_of_src[b] = a;
+                    dst_slot_of_src[c] = d;
+                    dst_slot_of_src[d] = c;
+                    arc_sign[a] = -1.0;
+                    arc_sign[b] = 1.0;
+                    arc_sign[c] = -0.85;
+                    arc_sign[d] = 0.85;
+                }
+                SwapPattern::ThreeCycle(a, b, c) => {
+                    dst_slot_of_src[a] = b;
+                    dst_slot_of_src[b] = c;
+                    dst_slot_of_src[c] = a;
+                    arc_sign[a] = -1.0;
+                    arc_sign[b] = -0.5;
+                    arc_sign[c] = 1.0;
+                }
+            }
+
+            let steps = (cfg.swap_duration_ms / cfg.dt_ms).max(5);
+            let start_pos = pos;
+            for st in 1..=steps {
+                let u = st as f32 / steps as f32;
+                // Smooth ease-in-out cubic trajectory with distinct upper/lower vertical arcs
+                let ease = u * u * (3.0 - 2.0 * u);
+                let arc = (u * std::f32::consts::PI).sin() * cfg.arc_height_frac;
+                let mut next_pos = start_pos;
+                for src_s in 0..4 {
+                    let ent = occ[src_s];
+                    let dst_s = dst_slot_of_src[src_s];
+                    let x0 = rest_xs[src_s];
+                    let x1 = rest_xs[dst_s];
+                    next_pos[ent] = (x0 + (x1 - x0) * ease, rest_y + arc_sign[src_s] * arc);
+                }
+                let frame = render_popup_frame_on(&round_backdrop, cfg, &next_pos, prev_pos.as_ref(), None, &mut rng);
+                feed_frame(&frame, &mut engine)?;
+                prev_pos = Some(next_pos);
+                pos = next_pos;
+            }
+
+            // Commit slot permutation
+            let old_occ = occ;
+            for src_s in 0..4 {
+                occ[dst_slot_of_src[src_s]] = old_occ[src_s];
+            }
+            // Snap exact resting positions for 1 brief frame between consecutive swaps
+            for (s, &ent) in occ.iter().enumerate() {
+                pos[ent] = rest_pos(s);
+            }
+        }
+
+        // Ground-truth final slot for this round
+        current_target_slot_idx = occ.iter().position(|&e| e == target_entity).unwrap();
+        let expected_slot = (current_target_slot_idx + 1) as u8;
+        expected_answers.push(expected_slot);
+
+        // Feed resting frames until the tracker settles and emits ClickDigit
+        let settle_frames = (360 / cfg.dt_ms).max(10);
+        for _ in 0..settle_frames {
+            let frame = render_popup_frame_on(&round_backdrop, cfg, &pos, None, None, &mut rng);
+            if feed_frame(&frame, &mut engine)? {
+                break;
+            }
+        }
+        drop(feed_frame);
+
+        if recorded_clicks.len() != (round as usize + 1) {
+            return Err(format!(
+                "Round {} did not emit ClickDigit (recorded={:?})",
+                round + 1,
+                recorded_clicks
+            ));
+        }
+        let (r, got_slot, click_x, click_y) = recorded_clicks[round as usize];
+        if r != round + 1 || got_slot != expected_slot {
+            return Err(format!(
+                "Round {} mismatch: got slot {}, expected {} (seed={})",
+                round + 1,
+                got_slot,
+                expected_slot,
+                cfg.seed
+            ));
+        }
+        // Verify click coordinate falls right inside the expected bottom button!
+        let expected_bx = cfg.popup_x as f32 + cfg.popup_w as f32 * vision::SLOT_NORM_XS[expected_slot as usize - 1];
+        let expected_by = cfg.popup_y as f32 + cfg.popup_h as f32 * vision::BUTTON_NORM_Y;
+        if (click_x as f32 - expected_bx).abs() > cfg.popup_w as f32 * 0.08
+            || (click_y as f32 - expected_by).abs() > cfg.popup_h as f32 * 0.08
+        {
+            return Err(format!(
+                "Round {} button click ({click_x},{click_y}) missed expected ({expected_bx:.1},{expected_by:.1})",
+                round + 1
+            ));
+        }
+    }
+
+    // 4. Verify final confirmation dialog detection & click!
+    if engine.phase() != Phase::WaitingConfirm {
+        return Err(format!("Expected WaitingConfirm after 4 rounds, got {:?}", engine.phase()));
+    }
+    let (confirm_img, (gt_cx, gt_cy)) = render_confirm_dialog(cfg, &mut rng);
+    let mut confirm_clicked = None;
+    for _ in 0..4 {
+        let t0 = Instant::now();
+        let act = engine.step(&confirm_img, cfg.dt_ms);
+        total_proc_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        total_frames += 1;
+        if let EngineAction::ClickConfirm { roi_x, roi_y } = act {
+            confirm_clicked = Some((roi_x, roi_y));
+            break;
+        }
+    }
+    let Some((cx, cy)) = confirm_clicked else {
+        return Err("Failed to detect and click final confirm button".into());
+    };
+    if (cx as i32 - gt_cx as i32).abs() > (cfg.popup_w as i32 / 10).max(16)
+        || (cy as i32 - gt_cy as i32).abs() > (cfg.popup_h as i32 / 12).max(12)
+    {
+        return Err(format!(
+            "Confirm click ({cx},{cy}) missed expected ({gt_cx},{gt_cy})"
+        ));
+    }
+    if engine.completed_runs() != 1 || engine.phase() != Phase::WaitingPopup {
+        return Err(format!(
+            "Engine did not cleanly finish & reset: runs={}, phase={:?}",
+            engine.completed_runs(),
+            engine.phase()
+        ));
+    }
+
+    Ok((total_frames, total_proc_ms))
+}
+
+#[test]
+fn real_fixtures_locate_popup_and_detect_initial_target() {
+    // Reference image: marked mushroom is in slot 2
+    let ref_img = fixture(include_bytes!("../../tests/fixtures/mushroom-reference-arrow.png"));
+    let ref_rect = locate_popup(&ref_img).expect("reference popup should be detected");
+    let ref_det = detect_initial_target(&ref_img, ref_rect)
+        .expect("reference marked slot should be detected");
+    assert_eq!(ref_det.slot, 2, "reference image arrow points to slot 2");
+
+    // Additional real video frames should all locate the popup reliably
+    for bytes in [
+        include_bytes!("../../tests/fixtures/mushroom-video-arrow.png").as_slice(),
+        include_bytes!("../../tests/fixtures/mushroom-video-6700.png").as_slice(),
+        include_bytes!("../../tests/fixtures/mushroom-video-6725.png").as_slice(),
+        include_bytes!("../../tests/fixtures/mushroom-video-6775.png").as_slice(),
+        include_bytes!("../../tests/fixtures/mushroom-video-6900.png").as_slice(),
+    ] {
+        let img = fixture(bytes);
+        assert!(locate_popup(&img).is_some(), "video popup frame should be detected");
+    }
+}
+
+#[test]
+fn rejects_blank_random_noise_and_uniform_dark_blocks() {
+    let blank = RgbaImage::from_pixel(800, 500, Rgba([82, 91, 103, 255]));
+    assert!(locate_popup(&blank).is_none());
+    assert!(detect_confirm_button(&blank).is_none());
+
+    let mut noise = RgbaImage::new(800, 500);
+    let mut rng = Rng::new(0x2f9e_54a1);
+    for px in noise.pixels_mut() {
+        let v = rng.next_u32();
+        *px = Rgba([(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+    }
+    assert!(locate_popup(&noise).is_none());
+    assert!(detect_confirm_button(&noise).is_none());
+
+    // Solid dark banner in the upper-middle should NOT be mistaken for 4 separated dark wells
+    let mut dark_bar = RgbaImage::from_pixel(800, 500, Rgba([160, 165, 170, 255]));
+    fill_rect(&mut dark_bar, 260, 80, 280, 60, [20, 20, 24]);
+    assert!(locate_popup(&dark_bar).is_none());
+}
+
+#[test]
+fn synthetic_120_video_scenarios_achieve_100_percent_closed_loop_accuracy() {
+    // 120 diverse end-to-end 4-round animated scenarios (480 tracked rounds + 120 confirm clicks!)
+    // Varying: initial slot (1..=4), resolution & offset, arrow rotation, eyes-only fallback,
+    // shadow strength, stage color tint, sensor noise, capture interval (16/25/33/40 ms),
+    // shuffle speed (fast..slow), arc height, and motion-blur ghost trails.
+    let resolutions: [(u32, u32, u32, u32, u32, u32); 4] = [
+        (640, 440, 40, 28, 560, 382),
+        (800, 540, 70, 42, 660, 450),
+        (960, 640, 120, 65, 720, 491),
+        (720, 500, 30, 32, 620, 423),
+    ];
+    let dts: [u32; 4] = [16, 25, 33, 40];
+    let durations: [u32; 4] = [240, 340, 460, 620];
+    let tints: [[f32; 3]; 4] = [
+        [1.0, 1.0, 1.0],
+        [0.82, 1.06, 0.86], // greenish left stage lighting like the real video
+        [0.92, 0.90, 1.10], // cool blue stage lighting
+        [1.08, 0.96, 0.84], // warm amber stage lighting
+    ];
+
+    let configs: Vec<(u32, SceneConfig)> = (0..120u32)
+        .map(|i| {
+            let (fw, fh, px, py, pw, ph) = resolutions[(i as usize) % resolutions.len()];
+            let jitter_x = (i % 5) * 4;
+            let jitter_y = ((i / 5) % 4) * 3;
+            let dt_ms = dts[(i as usize / 4) % dts.len()];
+            let swap_duration_ms = durations[(i as usize / 16) % durations.len()].max(dt_ms * 6);
+            (
+                i,
+                SceneConfig {
+                    seed: 0x51A7_0001u32.wrapping_add(i.wrapping_mul(7919)),
+                    frame_w: fw,
+                    frame_h: fh,
+                    popup_x: (px + jitter_x).min(fw - pw - 2),
+                    popup_y: (py + jitter_y).min(fh - ph - 2),
+                    popup_w: pw,
+                    popup_h: ph,
+                    initial_slot: ((i % 4) + 1) as u8,
+                    arrow_angle_deg: ((i % 9) as f32 - 4.0) * 10.0, // -40..+40 deg rotating arrow
+                    eyes_only: i % 10 == 9, // 10% of scenarios test arrow-absent eyes/halo fallback!
+                    shadow_strength: (i % 5) as f32 * 0.10, // 0.0..0.40 ground shadows
+                    color_tint: tints[(i as usize / 3) % tints.len()],
+                    noise_level: ((i % 4) * 5) as u8, // 0..15 noise
+                    dt_ms,
+                    swap_duration_ms,
+                    swaps_per_round: 3 + (i as usize % 3), // 3..5 swaps per round
+                    arc_height_frac: 0.075 + (i % 4) as f32 * 0.02, // 0.075..0.135 vertical separation
+                    motion_blur_ghost: i % 3 == 0,
+                },
+            )
+        })
+        .collect();
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let chunk_size = configs.len().div_ceil(workers);
+    let mut results: Vec<(u32, SceneConfig, Result<(u32, f64), String>)> =
+        Vec::with_capacity(configs.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in configs.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|&(i, cfg)| (i, cfg, simulate_full_video_scenario(&cfg)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for h in handles {
+            results.extend(h.join().expect("scenario worker panicked"));
+        }
+    });
+    results.sort_by_key(|(i, _, _)| *i);
+
+    let total_scenarios = results.len() as u32;
+    let mut passed = 0u32;
+    let mut total_frames = 0u64;
+    let mut total_ms = 0.0f64;
+    let mut failures = Vec::new();
+    for (i, cfg, res) in results {
+        match res {
+            Ok((frames, ms)) => {
+                passed += 1;
+                total_frames += u64::from(frames);
+                total_ms += ms;
+            }
+            Err(err) => {
+                failures.push(format!(
+                    "Scenario #{i} (slot={}, dt={}ms, dur={}ms): {err}",
+                    cfg.initial_slot, cfg.dt_ms, cfg.swap_duration_ms
+                ));
+            }
+        }
+    }
+
+    let avg_ms = total_ms / total_frames.max(1) as f64;
+    eprintln!(
+        "[mushroom-120-benchmark] passed={passed}/{total_scenarios} ({:.2}%), total_frames={total_frames}, avg={avg_ms:.2} ms/frame",
+        passed as f64 * 100.0 / total_scenarios as f64
+    );
+    assert!(
+        failures.is_empty(),
+        "Expected 100% pass rate across 120 scenarios, got {passed}/{total_scenarios}. First failures:\n{}",
+        failures.into_iter().take(10).collect::<Vec<_>>().join("\n")
+    );
+}
