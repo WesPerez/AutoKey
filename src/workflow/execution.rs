@@ -166,7 +166,10 @@ impl SearchWindow {
         action: &Action,
         matcher: &vision::Matcher,
         control: &mut Control<'_>,
-        capture: &mut impl FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+        capture: &mut impl FnMut(
+            &BindingSnapshot,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Arc<RgbaImage>>,
     ) -> Result<Option<((u32, u32), vision::Hit)>> {
         let spec = action.recognition().context("缺少识图配置")?;
         let timeout_ms = spec.timeout_ms.context("缺少识图超时")?;
@@ -350,7 +353,7 @@ pub(super) fn execute_with_capture(
         output,
         status,
         task_id,
-        &mut capture,
+        &mut |snap, check| capture(snap, check).map(Arc::new),
         None,
     )
 }
@@ -377,7 +380,7 @@ pub(super) fn execute_slice(
         output,
         status,
         task_id,
-        &mut capture,
+        &mut |snap, check| capture(snap, check).map(Arc::new),
         None,
     )
 }
@@ -392,7 +395,10 @@ pub(super) fn execute_slice_with_wait_capture<'a>(
     output: &Arc<OutputGate>,
     status: &RwLock<String>,
     task_id: u64,
-    mut capture: &mut dyn FnMut(&BindingSnapshot, &mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+    mut capture: &mut dyn FnMut(
+        &BindingSnapshot,
+        &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Arc<RgbaImage>>,
     mut wait_capture: Option<
         &'a mut dyn FnMut(
             &BindingSnapshot,
@@ -586,7 +592,7 @@ pub(super) fn execute_slice_with_wait_capture<'a>(
                     let snap = control.snapshot.clone();
                     let frame = match wait_capture.as_deref_mut() {
                         Some(recent) => recent(&snap, *poll_ms, &mut || control.check()),
-                        None => capture(&snap, &mut || control.check()).map(Arc::new),
+                        None => capture(&snap, &mut || control.check()),
                     };
                     control.check()?;
                     ensure!(binding.is_current(&snap), "绑定窗口已更改");
@@ -873,18 +879,14 @@ pub(super) fn execute_slice_with_wait_capture<'a>(
                         .context("点击复核截图阶段失败")?;
                         ensure!(frame.dimensions() == size, "窗口尺寸已变化，请重新识图");
                         expected_size = Some(size);
-                        let hit = locate(
-                            Arc::new(frame),
-                            prepared[found].as_ref().unwrap(),
-                            *region,
-                            || {
+                        let hit =
+                            locate(frame, prepared[found].as_ref().unwrap(), *region, || {
                                 control.check()?;
                                 platform::ensure_image_foreground(&snap, &ClickOptions::default())?;
                                 ensure!(Instant::now() <= deadline, "点击复核超时，请缩小搜索区域");
                                 Ok(())
-                            },
-                        )?
-                        .context("点击前复核未匹配，已停止")?;
+                            })?
+                            .context("点击前复核未匹配，已停止")?;
                         ensure!(!hit.ambiguous, "点击前复核有多个目标，已停止");
                         hit.center()
                     } else {

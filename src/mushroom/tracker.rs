@@ -1,22 +1,24 @@
 //! High-speed, color-invariant 4-mushroom multi-object trajectory tracker.
 //!
 //! Self-calibrates a grayscale + Sobel-edge template from the live popup's 4 resting
-//! slots, runs coarse-to-fine ZM-NCC + true 2D local-maxima detection (< 1.5 ms/frame),
+//! slots, runs coarse-to-fine ZM-NCC + true 2D local-maxima detection,
 //! and solves optimal 4-track global assignment with constant-velocity prediction,
 //! vertical-arc separation, and occlusion coasting.
 
+mod spotlight;
 use super::vision::PopupRect;
 #[cfg(test)]
 use super::vision::SLOT_NORM_XS;
 use image::RgbaImage;
 
 pub(crate) const STAGE_W: usize = 192;
-pub(crate) const STAGE_H: usize = 84;
+pub(crate) const STAGE_H: usize = 92;
 const TPL_W: usize = 20;
 const TPL_H: usize = 20;
 const STAGE_Y0_NORM: f32 = 0.24;
-const STAGE_Y1_NORM: f32 = 0.80;
-/// Resting mushroom vertical center inside the normalized popup (`~0.52`).
+const STAGE_Y1_NORM: f32 = 0.85;
+/// Nominal anchor for the compact correlation template. High-contrast floor edges
+/// are unreliable indicators of the resting row.
 const REST_Y_NORM: f32 = 0.52;
 
 /// Precomputed elliptical interior mask offsets `(tx, ty)` inside `TPL_W × TPL_H` so
@@ -63,6 +65,29 @@ pub(crate) struct Track {
     pub occluded_ms: u32,
 }
 
+/// A backlit interval yields a slot permutation, not pixel velocity.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlotSegment {
+    pub from: u8,
+    pub to: u8,
+    pub slots: [u8; 4],
+    pub samples: usize,
+    pub span_ms: u32,
+    pub quality: f32,
+    pub margin: f32,
+    pub trusted: bool,
+}
+
+impl SlotSegment {
+    pub(super) fn direction(&self) -> &'static str {
+        match self.to.cmp(&self.from) {
+            std::cmp::Ordering::Less => "左",
+            std::cmp::Ordering::Greater => "右",
+            std::cmp::Ordering::Equal => "同槽",
+        }
+    }
+}
+
 /// Outcome of feeding one frame into `MushroomTracker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackEvent {
@@ -76,6 +101,7 @@ pub(crate) enum TrackEvent {
 
 /// Self-calibrated 4-mushroom tracker for a single popup session (across all 4 rounds).
 pub(crate) struct MushroomTracker {
+    spotlight: Option<spotlight::Spotlight>,
     tpl_gray: Vec<f32>,
     tpl_edge: Vec<f32>,
     slot_xs: [f32; 4],
@@ -86,9 +112,19 @@ pub(crate) struct MushroomTracker {
     /// Calibration-frame grayscale stage used to reject static background false peaks.
     init_gray: Vec<f32>,
     prev_gray: Vec<f32>,
+    /// Reusable stage-sized scratch buffers to avoid repeated large per-frame allocations.
+    cur_gray: Vec<f32>,
+    edge_buf: Vec<f32>,
+    coarse_buf: Vec<f32>,
+    cands_buf: Vec<(f32, usize, usize)>,
+    peaks_buf: Vec<Peak>,
     pub(crate) in_motion: bool,
     pub(crate) motion_frames: u32,
     pub(crate) still_ms: u32,
+    /// Whether at least one continuous clean stationary observation has established the
+    /// current stillness baseline (prevents the first frame after motion or an interruption
+    /// from crediting the preceding gap toward `still_ms`).
+    still_evidence_armed: bool,
     /// Total frames processed in the current round.
     pub round_frames: u32,
     /// Last measured stage motion energy.
@@ -98,16 +134,59 @@ pub(crate) struct MushroomTracker {
 impl MushroomTracker {
     /// Initialize a new tracker from a resting popup frame and the locked initial target slot (`1..=4`).
     pub(crate) fn new(frame: &RgbaImage, popup: PopupRect, initial_target_slot: u8) -> Self {
-        let gray = extract_stage_gray(frame, popup);
-        let edge = compute_sobel_mag(&gray, STAGE_W, STAGE_H);
-        let rest_y = ((REST_Y_NORM - STAGE_Y0_NORM) / (STAGE_Y1_NORM - STAGE_Y0_NORM))
-            * STAGE_H as f32;
+        // Spotlight fitting never uses the full 2-D templates or NCC buffers.
+        if let Some(spotlight) = spotlight::Spotlight::detect(frame, popup) {
+            let slot_xs = popup.slot_xs_in(STAGE_W as u32);
+            let rest_y =
+                (REST_Y_NORM - STAGE_Y0_NORM) * STAGE_H as f32 / (STAGE_Y1_NORM - STAGE_Y0_NORM);
+            let tracks = slot_xs.map(|x| Track {
+                x,
+                y: rest_y,
+                vx: 0.,
+                vy: 0.,
+                ax: 0.,
+                occluded_ms: 0,
+            });
+            return Self {
+                spotlight: Some(spotlight),
+                slot_xs,
+                rest_y,
+                tracks,
+                target_id: initial_target_slot.clamp(1, 4) as usize - 1,
+                tpl_gray: Vec::new(),
+                tpl_edge: Vec::new(),
+                init_gray: Vec::new(),
+                prev_gray: Vec::new(),
+                cur_gray: Vec::new(),
+                edge_buf: Vec::new(),
+                coarse_buf: Vec::new(),
+                cands_buf: Vec::new(),
+                peaks_buf: Vec::new(),
+                in_motion: false,
+                motion_frames: 0,
+                still_ms: 0,
+                still_evidence_armed: false,
+                round_frames: 0,
+                last_motion: 0.,
+            };
+        }
+        let mut cur_gray = vec![0.0f32; STAGE_W * STAGE_H];
+        let mut edge_buf = vec![0.0f32; STAGE_W * STAGE_H];
+        let vw = STAGE_W - TPL_W + 1;
+        let vh = STAGE_H - TPL_H + 1;
+        let mut coarse_buf = vec![-1.0f32; ((vw + 1) / 2) * ((vh + 1) / 2)];
+        let mut cands_buf = Vec::with_capacity(48);
+        let mut peaks_buf = Vec::with_capacity(8);
+        extract_stage_gray_into(frame, popup, &mut cur_gray);
+        compute_sobel_mag_into(&cur_gray, STAGE_W, STAGE_H, &mut edge_buf);
         let slot_xs = popup.slot_xs_in(STAGE_W as u32);
 
         // Self-calibrate canonical mushroom template by averaging the 3 unmarked resting slots
         // (excluding the initially marked slot so its bright halo/eyes/arrow never pollute the template).
         let mask = interior_mask();
         let target_id = initial_target_slot.clamp(1, 4) as usize - 1;
+        let rest_y =
+            (REST_Y_NORM - STAGE_Y0_NORM) * STAGE_H as f32 / (STAGE_Y1_NORM - STAGE_Y0_NORM);
         let build_template = |centers: &[(f32, f32); 4]| -> (Vec<f32>, Vec<f32>) {
             let mut tg = vec![0.0f32; mask.len()];
             let mut te = vec![0.0f32; mask.len()];
@@ -121,8 +200,8 @@ impl MushroomTracker {
                     .clamp(0, (STAGE_H - TPL_H) as isize) as usize;
                 for (mi, &(tx, ty)) in mask.iter().enumerate() {
                     let src = (y0 + ty) * STAGE_W + x0 + tx;
-                    tg[mi] += gray[src] / 3.0;
-                    te[mi] += edge[src] / 3.0;
+                    tg[mi] += cur_gray[src] / 3.0;
+                    te[mi] += edge_buf[src] / 3.0;
                 }
             }
             normalize_zero_mean_unit(&mut tg);
@@ -143,11 +222,21 @@ impl MushroomTracker {
         });
         // Refine initial resting positions by matching each expected slot to its nearest strong peak,
         // then re-extracting the canonical template at the exact aligned resting centers.
-        let peaks = detect_peaks(&gray, &edge, &tpl_gray, &tpl_edge, 0.30, |_, _, _| false);
+        detect_peaks_into(
+            &cur_gray,
+            &edge_buf,
+            &tpl_gray,
+            &tpl_edge,
+            0.30,
+            |_, _, _| false,
+            &mut coarse_buf,
+            &mut cands_buf,
+            &mut peaks_buf,
+        );
         let mut matched_all = true;
         let mut refined = [(0.0f32, 0.0f32); 4];
         for i in 0..4 {
-            let best_for_slot = peaks
+            let best_for_slot = peaks_buf
                 .iter()
                 .filter(|p| (p.x - slot_xs[i]).abs() < 18.0 && (p.y - rest_y).abs() < 12.0)
                 .max_by(|a, b| a.score.total_cmp(&b.score));
@@ -171,25 +260,36 @@ impl MushroomTracker {
         let refined_y = (tracks[0].y + tracks[1].y + tracks[2].y + tracks[3].y) * 0.25;
 
         Self {
+            spotlight: None,
             tpl_gray,
             tpl_edge,
             slot_xs: refined_xs,
             rest_y: refined_y,
             tracks,
             target_id,
-            init_gray: gray.clone(),
-            prev_gray: gray,
+            init_gray: cur_gray.clone(),
+            prev_gray: cur_gray.clone(),
+            cur_gray,
+            edge_buf,
+            coarse_buf,
+            cands_buf,
+            peaks_buf,
             in_motion: false,
             motion_frames: 0,
             still_ms: 0,
+            still_evidence_armed: false,
             round_frames: 0,
             last_motion: 0.0,
         }
     }
 
     /// Reset round state before the next shuffle round starts, anchoring the target at `slot` (`1..=4`).
-    pub(crate) fn begin_next_round(&mut self, frame: &RgbaImage, popup: PopupRect, current_target_slot: u8) {
-        let gray = extract_stage_gray(frame, popup);
+    pub(crate) fn begin_next_round(
+        &mut self,
+        frame: &RgbaImage,
+        popup: PopupRect,
+        current_target_slot: u8,
+    ) {
         for i in 0..4 {
             self.tracks[i] = Track {
                 x: self.slot_xs[i],
@@ -200,14 +300,38 @@ impl MushroomTracker {
                 occluded_ms: 0,
             };
         }
+        if let Some(s) = &mut self.spotlight {
+            s.reset();
+        } else {
+            extract_stage_gray_into(frame, popup, &mut self.cur_gray);
+        }
         self.target_id = current_target_slot.clamp(1, 4) as usize - 1;
-        self.init_gray = gray.clone();
-        self.prev_gray = gray;
+        self.init_gray.copy_from_slice(&self.cur_gray);
+        self.prev_gray.copy_from_slice(&self.cur_gray);
         self.in_motion = false;
         self.motion_frames = 0;
         self.still_ms = 0;
+        self.still_evidence_armed = false;
         self.round_frames = 0;
         self.last_motion = 0.0;
+    }
+
+    pub(super) fn uses_spotlight(&self) -> bool {
+        self.spotlight.is_some()
+    }
+
+    pub(super) fn take_slot_segment(&mut self) -> Option<SlotSegment> {
+        self.spotlight.as_mut()?.segment.take()
+    }
+
+    /// Invalidate accumulated continuous stillness evidence (e.g. after occlusion, structure loss,
+    /// capture failure, or a long sampling gap) so the first recovered frame cannot settle at once.
+    pub(crate) fn clear_stillness(&mut self) {
+        if let Some(s) = &mut self.spotlight {
+            s.interrupt();
+        }
+        self.still_ms = 0;
+        self.still_evidence_armed = false;
     }
 
     /// Current 1-indexed slot (`1..=4`) nearest to the tracked target mushroom.
@@ -220,7 +344,7 @@ impl MushroomTracker {
         self.tracks[self.target_id]
     }
 
-    /// Current tracked states of all 4 mushrooms in stage coordinates (`192×84`).
+    /// Current tracked states of all 4 mushrooms in stage coordinates (`192×92`).
     pub(crate) fn all_tracks(&self) -> [Track; 4] {
         self.tracks
     }
@@ -256,28 +380,89 @@ impl MushroomTracker {
     }
 
     /// Feed one new frame captured `dt_ms` milliseconds after the previous frame.
+    #[cfg(test)]
     pub(crate) fn update(&mut self, frame: &RgbaImage, popup: PopupRect, dt_ms: u32) -> TrackEvent {
-        let dt_ms = dt_ms.clamp(8, 120);
+        self.update_with_still_dt(frame, popup, dt_ms, dt_ms)
+    }
+
+    /// Feed one new frame with separate motion integration step (`motion_dt_ms`) and continuous
+    /// visible stillness increment (`still_dt_ms`).
+    ///
+    /// Pass `still_dt_ms = 0` on the first recovered frame after an interruption or sampling gap
+    /// so un-observed interruption time is never credited toward the `180 ms` settle gate.
+    pub(crate) fn update_with_still_dt(
+        &mut self,
+        frame: &RgbaImage,
+        popup: PopupRect,
+        motion_dt_ms: u32,
+        still_dt_ms: u32,
+    ) -> TrackEvent {
+        let dt_ms = motion_dt_ms.clamp(8, 120);
+        let still_dt_ms = still_dt_ms.min(dt_ms);
         let dt_scale = (dt_ms as f32 / 16.67).clamp(0.5, 4.0);
         self.round_frames = self.round_frames.saturating_add(1);
+        if let Some(s) = &mut self.spotlight {
+            let (map, moved, ready) = s.update(frame, popup, dt_ms, self.target_id);
+            for (i, slot) in map.iter().enumerate() {
+                self.tracks[i].x = self.slot_xs[*slot];
+            }
+            let all_slots = map.map(|x| x as u8 + 1);
+            let target_slot = all_slots[self.target_id];
+            self.in_motion = moved && !ready;
+            return if ready {
+                TrackEvent::Settled {
+                    target_slot,
+                    all_slots,
+                }
+            } else if moved {
+                TrackEvent::Moving {
+                    current_target_slot: target_slot,
+                }
+            } else {
+                TrackEvent::WaitingMotion
+            };
+        }
 
-        let gray = extract_stage_gray(frame, popup);
-        let edge = compute_sobel_mag(&gray, STAGE_W, STAGE_H);
+        extract_stage_gray_into(frame, popup, &mut self.cur_gray);
+        compute_sobel_mag_into(&self.cur_gray, STAGE_W, STAGE_H, &mut self.edge_buf);
 
         // Compute mean absolute frame difference over the stage.
         let mut diff_sum = 0.0f32;
-        for (&a, &b) in gray.iter().zip(self.prev_gray.iter()) {
+        for (&a, &b) in self.cur_gray.iter().zip(self.prev_gray.iter()) {
             diff_sum += (a - b).abs();
         }
-        let motion = diff_sum / gray.len() as f32;
+        let motion = diff_sum / self.cur_gray.len() as f32;
         self.last_motion = motion;
 
         // Detect mushroom candidate peaks while rejecting static-background false peaks
         // BEFORE capping peak count, so horizon/curtain false peaks can never evict real mushrooms.
-        let peaks = detect_peaks(&gray, &edge, &self.tpl_gray, &self.tpl_edge, 0.43, |px, py, sc| {
-            self.is_static_background_peak(&gray, &self.prev_gray, px, py, sc)
-        });
-        self.prev_gray = gray;
+        {
+            let slot_xs = &self.slot_xs;
+            let rest_y = self.rest_y;
+            let init_gray = &self.init_gray;
+            let prev_gray = &self.prev_gray;
+            let cur_gray = &self.cur_gray;
+            let edge_buf = &self.edge_buf;
+            let tpl_gray = &self.tpl_gray;
+            let tpl_edge = &self.tpl_edge;
+            detect_peaks_into(
+                cur_gray,
+                edge_buf,
+                tpl_gray,
+                tpl_edge,
+                0.43,
+                |px, py, sc| {
+                    is_static_background_peak_with(
+                        slot_xs, rest_y, init_gray, cur_gray, prev_gray, px, py, sc,
+                    )
+                },
+                &mut self.coarse_buf,
+                &mut self.cands_buf,
+                &mut self.peaks_buf,
+            );
+        }
+        std::mem::swap(&mut self.prev_gray, &mut self.cur_gray);
+        let peaks = &self.peaks_buf;
 
         // Constant-velocity (+ bounded same-direction acceleration) prediction for each track.
         // Along a vertical swap arc, motion away from `rest_y` decelerates toward the apex,
@@ -425,9 +610,8 @@ impl MushroomTracker {
             &mut best_choice,
         );
 
-        let mut assigned: [Option<(f32, f32)>; 4] = std::array::from_fn(|i| {
-            best_choice[i].map(|pi| (peaks[pi].x, peaks[pi].y))
-        });
+        let mut assigned: [Option<(f32, f32)>; 4] =
+            std::array::from_fn(|i| best_choice[i].map(|pi| (peaks[pi].x, peaks[pi].y)));
         let mut recovered = [false; 4];
 
         let mut peak_taken = [false; 6];
@@ -588,12 +772,14 @@ impl MushroomTracker {
         // Use tracked displacement & velocity (immune to additive pixel noise) so noisy resting
         // frames always settle cleanly while ease-in-out troughs never trigger prematurely.
         let all_matched = self.tracks.iter().all(|t| t.occluded_ms == 0);
-        let all_near_rest = all_matched
-            && self.tracks.iter().all(|t| {
-                self.slot_xs
-                    .iter()
-                    .any(|&sx| (t.x - sx).abs() < 5.5 && (t.y - self.rest_y).abs() < 5.5)
+        let target_visible = self.tracks[self.target_id].occluded_ms == 0;
+        let final_slots = assign_final_slots(&self.tracks, &self.slot_xs);
+        let all_distinct_at_rest = all_matched
+            && self.tracks.iter().enumerate().all(|(i, t)| {
+                let sx = self.slot_xs[(final_slots[i] - 1) as usize];
+                (t.x - sx).abs() < 5.5 && (t.y - self.rest_y).abs() < 5.5
             });
+        let all_near_rest = all_distinct_at_rest;
         let actively_moving = if all_near_rest {
             max_speed > 1.55 || max_step_disp > 3.0
         } else {
@@ -604,6 +790,7 @@ impl MushroomTracker {
                 self.in_motion = true;
                 self.motion_frames = 1;
                 self.still_ms = 0;
+                self.still_evidence_armed = false;
                 return TrackEvent::Moving {
                     current_target_slot: self.target_slot(),
                 };
@@ -611,20 +798,34 @@ impl MushroomTracker {
             return TrackEvent::WaitingMotion;
         }
 
-        if actively_moving {
-            self.motion_frames = self.motion_frames.saturating_add(1);
+        if actively_moving || !target_visible || !all_distinct_at_rest {
+            if actively_moving {
+                self.motion_frames = self.motion_frames.saturating_add(1);
+            }
+            // Missing any slot or relying on prediction clears continuous stillness evidence so
+            // the first recovered frame can never immediately emit `Settled`.
             self.still_ms = 0;
+            self.still_evidence_armed = false;
             TrackEvent::Moving {
                 current_target_slot: self.target_slot(),
             }
         } else {
-            self.still_ms = self.still_ms.saturating_add(dt_ms);
+            if !self.still_evidence_armed {
+                // First clean stationary observation after motion or interruption establishes the
+                // baseline only; it contributes 0 ms of stillness.
+                self.still_evidence_armed = true;
+                self.still_ms = 0;
+            } else {
+                self.still_ms = self.still_ms.saturating_add(still_dt_ms);
+            }
             if self.still_ms >= 180 && self.motion_frames >= 3 {
                 // Resolve final distinct slot assignment (guaranteed bijection onto 1..=4).
-                let all_slots = assign_final_slots(&self.tracks, &self.slot_xs);
+                let all_slots = final_slots;
                 let target_slot = all_slots[self.target_id];
-                self.in_motion = false;
-                self.still_ms = 0;
+                // Settling is an observation, not a dispatch. A disabled or
+                // covered button may still prevent this frame from being used.
+                // Keep testing visible rest until the engine accepts a receipt
+                // and calls begin_next_round, or motion interrupts stillness.
                 TrackEvent::Settled {
                     target_slot,
                     all_slots,
@@ -636,46 +837,48 @@ impl MushroomTracker {
             }
         }
     }
+}
 
-    /// Return true when `(px, py)` sits away from all 4 resting slots AND its `TPL_W × TPL_H`
-    /// patch is unchanged from the calibration frame (or unchanged from the previous frame with a
-    /// weak correlation score, catching horizon ridges uncovered once the initial arrow fades).
-    fn is_static_background_peak(
-        &self,
-        gray: &[f32],
-        prev_gray: &[f32],
-        px: f32,
-        py: f32,
-        score: f32,
-    ) -> bool {
-        let near_rest = self
-            .slot_xs
-            .iter()
-            .any(|&sx| (px - sx).hypot(py - self.rest_y) < 14.0);
-        if near_rest {
-            return false;
-        }
-        let x0 = (px.round() as isize - (TPL_W as isize / 2))
-            .clamp(0, (STAGE_W - TPL_W) as isize) as usize;
-        let y0 = (py.round() as isize - (TPL_H as isize / 2))
-            .clamp(0, (STAGE_H - TPL_H) as isize) as usize;
-        let mut diff_init = 0.0f32;
-        let mut diff_prev = 0.0f32;
-        for ty in 0..TPL_H {
-            let off = (y0 + ty) * STAGE_W + x0;
-            for tx in 0..TPL_W {
-                let g = gray[off + tx];
-                diff_init += (g - self.init_gray[off + tx]).abs();
-                diff_prev += (g - prev_gray[off + tx]).abs();
-            }
-        }
-        let n = (TPL_W * TPL_H) as f32;
-        let mad_init = diff_init / n;
-        let mad_prev = diff_prev / n;
-        // With up to ±15 sensor noise, two static frames have E[|e1-e2|] ≈ 10.0, whereas
-        // a real mushroom moving onto empty stage changes the patch MAD by > 35.
-        mad_init < 13.5 || (score < 0.58 && mad_prev < 11.5)
+/// Return true when `(px, py)` sits away from all 4 resting slots AND its `TPL_W × TPL_H`
+/// patch is unchanged from the calibration frame (or unchanged from the previous frame with a
+/// weak correlation score, catching horizon ridges uncovered once the initial arrow fades).
+#[allow(clippy::too_many_arguments)]
+fn is_static_background_peak_with(
+    slot_xs: &[f32; 4],
+    rest_y: f32,
+    init_gray: &[f32],
+    gray: &[f32],
+    prev_gray: &[f32],
+    px: f32,
+    py: f32,
+    score: f32,
+) -> bool {
+    let near_rest = slot_xs
+        .iter()
+        .any(|&sx| (px - sx).hypot(py - rest_y) < 14.0);
+    if near_rest {
+        return false;
     }
+    let x0 =
+        (px.round() as isize - (TPL_W as isize / 2)).clamp(0, (STAGE_W - TPL_W) as isize) as usize;
+    let y0 =
+        (py.round() as isize - (TPL_H as isize / 2)).clamp(0, (STAGE_H - TPL_H) as isize) as usize;
+    let mut diff_init = 0.0f32;
+    let mut diff_prev = 0.0f32;
+    for ty in 0..TPL_H {
+        let off = (y0 + ty) * STAGE_W + x0;
+        for tx in 0..TPL_W {
+            let g = gray[off + tx];
+            diff_init += (g - init_gray[off + tx]).abs();
+            diff_prev += (g - prev_gray[off + tx]).abs();
+        }
+    }
+    let n = (TPL_W * TPL_H) as f32;
+    let mad_init = diff_init / n;
+    let mad_prev = diff_prev / n;
+    // With up to ±15 sensor noise, two static frames have E[|e1-e2|] ≈ 10.0, whereas
+    // a real mushroom moving onto empty stage changes the patch MAD by > 35.
+    mad_init < 13.5 || (score < 0.58 && mad_prev < 11.5)
 }
 
 /// Guaranteed 1-to-1 bijection from the 4 settled tracks to resting slots `1..=4`.
@@ -715,7 +918,7 @@ fn nearest_slot(x: f32, slot_xs: &[f32; 4]) -> u8 {
 }
 
 /// Fast bilinear downscale of the popup stage band directly into a `STAGE_W × STAGE_H` grayscale buffer.
-pub(crate) fn extract_stage_gray(frame: &RgbaImage, popup: PopupRect) -> Vec<f32> {
+fn extract_stage_gray_into(frame: &RgbaImage, popup: PopupRect, out: &mut [f32]) {
     let (fw, fh) = frame.dimensions();
     let raw = frame.as_raw();
     let sx0 = popup.x as f32;
@@ -723,15 +926,12 @@ pub(crate) fn extract_stage_gray(frame: &RgbaImage, popup: PopupRect) -> Vec<f32
     let sw = popup.w as f32;
     let sh = popup.h as f32 * (STAGE_Y1_NORM - STAGE_Y0_NORM);
 
-    let mut out = vec![0.0f32; STAGE_W * STAGE_H];
     for dy in 0..STAGE_H {
-        let fy = (sy0 + (dy as f32 + 0.5) * sh / STAGE_H as f32)
-            .clamp(0.0, (fh - 1) as f32);
+        let fy = (sy0 + (dy as f32 + 0.5) * sh / STAGE_H as f32).clamp(0.0, (fh - 1) as f32);
         let y = fy as u32;
         let row_off = (y * fw) as usize;
         for dx in 0..STAGE_W {
-            let fx = (sx0 + (dx as f32 + 0.5) * sw / STAGE_W as f32)
-                .clamp(0.0, (fw - 1) as f32);
+            let fx = (sx0 + (dx as f32 + 0.5) * sw / STAGE_W as f32).clamp(0.0, (fw - 1) as f32);
             let idx = (row_off + fx as usize) * 4;
             let r = raw[idx] as f32;
             let g = raw[idx + 1] as f32;
@@ -739,19 +939,17 @@ pub(crate) fn extract_stage_gray(frame: &RgbaImage, popup: PopupRect) -> Vec<f32
             out[dy * STAGE_W + dx] = 0.299 * r + 0.587 * g + 0.114 * b;
         }
     }
-    out
 }
 
 /// Fast 3×3 Sobel gradient magnitude on `w × h` grayscale buffer.
-fn compute_sobel_mag(gray: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; w * h];
+fn compute_sobel_mag_into(gray: &[f32], w: usize, h: usize, out: &mut [f32]) {
+    out.fill(0.0);
     for y in 1..h - 1 {
         let r0 = (y - 1) * w;
         let r1 = y * w;
         let r2 = (y + 1) * w;
         for x in 1..w - 1 {
-            let gx = -gray[r0 + x - 1] + gray[r0 + x + 1]
-                - 2.0 * gray[r1 + x - 1]
+            let gx = -gray[r0 + x - 1] + gray[r0 + x + 1] - 2.0 * gray[r1 + x - 1]
                 + 2.0 * gray[r1 + x + 1]
                 - gray[r2 + x - 1]
                 + gray[r2 + x + 1];
@@ -762,7 +960,6 @@ fn compute_sobel_mag(gray: &[f32], w: usize, h: usize) -> Vec<f32> {
             out[r1 + x] = (gx * gx + gy * gy).sqrt();
         }
     }
-    out
 }
 
 fn normalize_zero_mean_unit(buf: &mut [f32]) {
@@ -829,19 +1026,23 @@ fn ncc_at(
 }
 
 /// Coarse-to-fine true 2D local-maxima peak detector (`step = 2` coarse + `±2` fine refinement).
-fn detect_peaks(
+#[allow(clippy::too_many_arguments)]
+fn detect_peaks_into(
     gray: &[f32],
     edge: &[f32],
     tpl_gray: &[f32],
     tpl_edge: &[f32],
     thresh: f32,
     is_rejected: impl Fn(f32, f32, f32) -> bool,
-) -> Vec<Peak> {
+    coarse: &mut Vec<f32>,
+    cands: &mut Vec<(f32, usize, usize)>,
+    peaks: &mut Vec<Peak>,
+) {
     let vw = STAGE_W - TPL_W + 1;
     let vh = STAGE_H - TPL_H + 1;
     let cw = (vw + 1) / 2;
     let ch = (vh + 1) / 2;
-    let mut coarse = vec![-1.0f32; cw * ch];
+    coarse.resize(cw * ch, -1.0f32);
 
     for cy in 0..ch {
         let y = cy * 2;
@@ -856,7 +1057,7 @@ fn detect_peaks(
     // Use a looser coarse threshold because `step = 2` grid points can sit 1px off the sharp peak
     // center, then enforce the exact `thresh` after `±2` fine refinement.
     let coarse_thresh = (thresh * 0.55).min(0.28);
-    let mut cands = Vec::with_capacity(16);
+    cands.clear();
     for cy in 0..ch {
         for cx in 0..cw {
             let val = coarse[cy * cw + cx];
@@ -881,11 +1082,15 @@ fn detect_peaks(
             }
         }
     }
-    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    cands.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     // Refine candidates in ±2 full-res window, rejecting static background before capping count.
-    let mut peaks: Vec<Peak> = Vec::with_capacity(8);
-    for (_, bx, by) in cands.into_iter().take(48) {
+    peaks.clear();
+    for &(_, bx, by) in cands.iter().take(48) {
         let x_lo = bx.saturating_sub(2);
         let x_hi = (bx + 2).min(vw - 1);
         let y_lo = by.saturating_sub(2);
@@ -956,8 +1161,12 @@ fn detect_peaks(
             }
         }
     }
-    peaks.sort_by(|a, b| b.score.total_cmp(&a.score));
-    peaks
+    peaks.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.x.total_cmp(&b.x))
+    });
 }
 
 /// Enumerate all 4-element permutations drawn from `0..k` (`k >= 4`).

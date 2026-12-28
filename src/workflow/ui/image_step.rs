@@ -452,14 +452,14 @@ impl Editor {
                 Ok((snapshot, preview)) => {
                     let binding = binding.clone();
                     self.job(ctx, task, false, move |cancel| {
-                        let result = request.run(
+                        let result = request.run_shared(
                             || {
                                 ensure!(!cancel.load(Ordering::Acquire), "已取消");
                                 preview.check()?;
                                 ensure!(binding.is_current(&snapshot), "绑定已改变");
                                 Ok(())
                             },
-                            |check| platform::capture(&binding, &snapshot, check),
+                            |check| platform::capture_shared(&binding, &snapshot, check),
                         );
                         // Restore even on errors/unwinding, via the UI message
                         // queue. Never wait for a hidden viewport to repaint.

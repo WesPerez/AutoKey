@@ -3386,6 +3386,44 @@ mod tests {
     }
 
     #[test]
+    fn fft_matches_exhaustive_ncc_after_template_size_changes() {
+        for (w, h, seed) in [(33, 32, 1), (67, 45, 2), (129, 32, 3), (34, 33, 4)] {
+            let rgb = seeded_textured_template(w, h, seed);
+            let template = super::GrayFrame::from_rgb(&rgb);
+            let mut frame = seeded_textured_template(w + 25, h + 16, seed + 100);
+            let mut copy = rgb.clone();
+            for v in copy.pixels.iter_mut().step_by(13) {
+                *v = 255 - *v;
+            }
+            paste(&mut frame.pixels, w + 25, 17, 12, &copy);
+            let cache = super::GrayFrameCache::from_rgb(&frame);
+            let mut best = (-2.0, [0; 4]);
+            let stats = template.mean_and_energy();
+            let integral = cache.integral_for_factor(1.);
+            for y in 0..=16 {
+                for x in 0..=25 {
+                    let score = super::normalized_cross_correlation(
+                        cache.full(),
+                        &template,
+                        stats,
+                        x,
+                        y,
+                        integral,
+                    );
+                    if score > best.0 {
+                        best = (score, [x, y, x + w, y + h]);
+                    }
+                }
+            }
+            let hit = super::correlation::search(&cache, &template, 0.5, None).unwrap();
+            assert_eq!((hit.score, hit.box_xyxy), best);
+            assert!(
+                super::correlation::search(&cache, &template, best.0.next_up(), None).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn tiled_scores_agree_with_full_pixels_at_seams_and_threshold() {
         let rgb = seeded_textured_template(33, 32, 41);
         let t = super::GrayFrame::from_rgb(&rgb);

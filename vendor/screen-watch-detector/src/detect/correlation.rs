@@ -167,7 +167,19 @@ pub(super) fn search(
     let bands = pool.map_or(1, |p| p.current_num_threads().min(4).min(rows));
     let scan = |band: usize| {
         FFT_BUFFERS.with(|cell| {
-            let mut bufs = cell.borrow_mut();
+            // A 1024-square transform needs 16 MiB for tile + work. Keep
+            // oversized buffers local so every exit, including cancellation,
+            // releases them. Discard a previous 512-square peak on downshift.
+            let mut local = FftBuffers::default();
+            let mut retained = cell.borrow_mut();
+            let bufs = if n > 512 {
+                &mut local
+            } else {
+                if retained.tile.capacity() > (n * n * 2).max(256 * 256) {
+                    *retained = FftBuffers::default();
+                }
+                &mut *retained
+            };
             if bufs.tile.len() < n * n {
                 bufs.tile.resize(n * n, Complex::default());
             }
@@ -185,127 +197,133 @@ pub(super) fn search(
             let tile = &mut tile[..n * n];
             let work = &mut work[..n * n];
             let scratch = &mut scratch[..scratch_len];
-        // Pack adjacent real tiles into the two components. Convolution with
-        // a real kernel preserves their independence, including at image edges.
-        let mut best: Option<TemplateMatch> = None;
-        let mut cutoff = threshold;
-        let mut cutoff_adj = f64::from(cutoff) - 1e-5;
-        let mut cutoff_sq_t = cutoff_adj * cutoff_adj * stats_energy;
-        for row in (band * rows / bands)..((band + 1) * rows / bands) {
-            let top = row * dy;
-            for left in (0..=w - tw).step_by(2 * dx) {
-                if cancelled() {
-                    return None;
-                }
-                tile.fill(Complex::default());
-                let second = left + dx;
-                for y in 0..n.min(h - top) {
-                    let row = &frame.pixels[(top + y) * w..(top + y + 1) * w];
-                    let line = &mut tile[y * n..(y + 1) * n];
-                    for (out, &v) in line.iter_mut().zip(&row[left..]) {
-                        out.re = v;
-                    }
-                    if second <= w - tw {
-                        for (out, &v) in line.iter_mut().zip(&row[second..]) {
-                            out.im = v;
-                        }
-                    }
-                }
-                transform(tile, work, forward, scratch);
-                for (pixel, &weight) in tile.iter_mut().zip(kernel) {
-                    *pixel *= weight;
-                }
-                transform(tile, work, inverse, scratch);
-                for j in 0..dy.min(h - th + 1 - top) {
+            // Pack adjacent real tiles into the two components. Convolution with
+            // a real kernel preserves their independence, including at image edges.
+            let mut best: Option<TemplateMatch> = None;
+            let mut cutoff = threshold;
+            let mut cutoff_adj = f64::from(cutoff) - 1e-5;
+            let mut cutoff_sq_t = cutoff_adj * cutoff_adj * stats_energy;
+            for row in (band * rows / bands)..((band + 1) * rows / bands) {
+                let top = row * dy;
+                for left in (0..=w - tw).step_by(2 * dx) {
                     if cancelled() {
                         return None;
                     }
-                    let y = (top + j) as u32;
-                    let r0 = y as usize * int_stride;
-                    let r1 = (y as usize + th) * int_stride;
-                    let tile_row = &tile[j * n..];
-                    for base in [left, second] {
-                        if base > w - tw {
-                            break;
+                    tile.fill(Complex::default());
+                    let second = left + dx;
+                    for y in 0..n.min(h - top) {
+                        let row = &frame.pixels[(top + y) * w..(top + y + 1) * w];
+                        let line = &mut tile[y * n..(y + 1) * n];
+                        for (out, &v) in line.iter_mut().zip(&row[left..]) {
+                            out.re = v;
                         }
-                        let use_re = base == left;
-                        for i in 0..dx.min(w - tw + 1 - base) {
-                            let x = (base + i) as u32;
-                            if let Some(hit) = separate_from {
-                                let [l, t, r, b] = hit.box_xyxy;
-                                if x < r
-                                    && y < b
-                                    && x + template.width > l
-                                    && y + template.height > t
+                        if second <= w - tw {
+                            for (out, &v) in line.iter_mut().zip(&row[second..]) {
+                                out.im = v;
+                            }
+                        }
+                    }
+                    transform(tile, work, forward, scratch);
+                    for (pixel, &weight) in tile.iter_mut().zip(kernel) {
+                        *pixel *= weight;
+                    }
+                    transform(tile, work, inverse, scratch);
+                    for j in 0..dy.min(h - th + 1 - top) {
+                        if cancelled() {
+                            return None;
+                        }
+                        let y = (top + j) as u32;
+                        let r0 = y as usize * int_stride;
+                        let r1 = (y as usize + th) * int_stride;
+                        let tile_row = &tile[j * n..];
+                        for base in [left, second] {
+                            if base > w - tw {
+                                break;
+                            }
+                            let use_re = base == left;
+                            for i in 0..dx.min(w - tw + 1 - base) {
+                                let x = (base + i) as u32;
+                                if let Some(hit) = separate_from {
+                                    let [l, t, r, b] = hit.box_xyxy;
+                                    if x < r
+                                        && y < b
+                                        && x + template.width > l
+                                        && y + template.height > t
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let x1 = x as usize;
+                                let x2 = x1 + tw;
+                                let s = sum_slice[r1 + x2] + sum_slice[r0 + x1]
+                                    - sum_slice[r0 + x2]
+                                    - sum_slice[r1 + x1];
+                                let sq = sq_slice[r1 + x2] + sq_slice[r0 + x1]
+                                    - sq_slice[r0 + x2]
+                                    - sq_slice[r1 + x1];
+                                let mean = s * inv_count;
+                                let energy = (sq - s * mean).max(0.0);
+                                if energy <= f64::from(f32::EPSILON) {
+                                    continue;
+                                }
+                                let z = tile_row[i];
+                                let dot =
+                                    f64::from(if use_re { z.re } else { z.im }) - drift * mean;
+                                let lhs = dot + fft_slack;
+                                if cutoff_adj > 0.0 {
+                                    if lhs <= 0.0 || lhs * lhs < cutoff_sq_t * energy {
+                                        continue;
+                                    }
+                                } else if lhs < cutoff_adj * (stats_energy * energy).sqrt() {
+                                    continue;
+                                }
+                                if let Some(hit) = separate_from {
+                                    // Use a strict double-precision comparison for uniqueness.
+                                    let score = separate_score(frame, template, x, y);
+                                    if score > f64::from(hit.score) - 0.03 + 1e-6 {
+                                        return Some(TemplateMatch {
+                                            score: score as f32,
+                                            box_xyxy: [
+                                                x,
+                                                y,
+                                                x + template.width,
+                                                y + template.height,
+                                            ],
+                                            scale: 1.0,
+                                        });
+                                    }
+                                    continue;
+                                }
+                                let score = normalized_cross_correlation(
+                                    frame,
+                                    template,
+                                    stats,
+                                    x,
+                                    y,
+                                    Some(integral),
+                                );
+                                if score >= threshold
+                                    && best.as_ref().is_none_or(|hit| {
+                                        score > hit.score
+                                            || (score == hit.score
+                                                && (y, x) < (hit.box_xyxy[1], hit.box_xyxy[0]))
+                                    })
                                 {
-                                    continue;
-                                }
-                            }
-                            let x1 = x as usize;
-                            let x2 = x1 + tw;
-                            let s = sum_slice[r1 + x2] + sum_slice[r0 + x1]
-                                - sum_slice[r0 + x2]
-                                - sum_slice[r1 + x1];
-                            let sq = sq_slice[r1 + x2] + sq_slice[r0 + x1]
-                                - sq_slice[r0 + x2]
-                                - sq_slice[r1 + x1];
-                            let mean = s * inv_count;
-                            let energy = (sq - s * mean).max(0.0);
-                            if energy <= f64::from(f32::EPSILON) {
-                                continue;
-                            }
-                            let z = tile_row[i];
-                            let dot = f64::from(if use_re { z.re } else { z.im }) - drift * mean;
-                            let lhs = dot + fft_slack;
-                            if cutoff_adj > 0.0 {
-                                if lhs <= 0.0 || lhs * lhs < cutoff_sq_t * energy {
-                                    continue;
-                                }
-                            } else if lhs < cutoff_adj * (stats_energy * energy).sqrt() {
-                                continue;
-                            }
-                            if let Some(hit) = separate_from {
-                                // Use a strict double-precision comparison for uniqueness.
-                                let score = separate_score(frame, template, x, y);
-                                if score > f64::from(hit.score) - 0.03 + 1e-6 {
-                                    return Some(TemplateMatch {
-                                        score: score as f32,
+                                    best = Some(TemplateMatch {
+                                        score,
                                         box_xyxy: [x, y, x + template.width, y + template.height],
                                         scale: 1.0,
                                     });
+                                    cutoff = score;
+                                    cutoff_adj = f64::from(cutoff) - 1e-5;
+                                    cutoff_sq_t = cutoff_adj * cutoff_adj * stats_energy;
                                 }
-                                continue;
-                            }
-                            let score = normalized_cross_correlation(
-                                frame,
-                                template,
-                                stats,
-                                x,
-                                y,
-                                Some(integral),
-                            );
-                            if score >= threshold
-                                && best.as_ref().is_none_or(|hit| {
-                                    score > hit.score
-                                        || (score == hit.score
-                                            && (y, x) < (hit.box_xyxy[1], hit.box_xyxy[0]))
-                                })
-                            {
-                                best = Some(TemplateMatch {
-                                    score,
-                                    box_xyxy: [x, y, x + template.width, y + template.height],
-                                    scale: 1.0,
-                                });
-                                cutoff = score;
-                                cutoff_adj = f64::from(cutoff) - 1e-5;
-                                cutoff_sq_t = cutoff_adj * cutoff_adj * stats_energy;
                             }
                         }
                     }
                 }
             }
-        }
-        best
+            best
         })
     };
     let Some(pool) = pool else {

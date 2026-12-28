@@ -12,10 +12,19 @@ pub(super) struct Request {
 }
 
 impl Request {
+    #[cfg(test)]
     pub fn run(
         &self,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
         mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+    ) -> Result<String> {
+        self.run_shared(check, |check| capture(check).map(Arc::new))
+    }
+
+    pub fn run_shared(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+        mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<Arc<RgbaImage>>,
     ) -> Result<String> {
         check()?;
         let spec = recognition::Recognition {
@@ -145,7 +154,7 @@ mod tests {
                 &matcher,
                 None,
                 || Ok(()),
-                |_| inputs.next().unwrap(),
+                |_| inputs.next().unwrap().map(Arc::new),
                 |_, hit| {
                     notifications += 1;
                     hit
@@ -171,7 +180,7 @@ mod tests {
                 &matcher,
                 None,
                 || Ok(()),
-                |_| Ok(inputs.next().unwrap()),
+                |_| Ok(Arc::new(inputs.next().unwrap())),
                 |_, hit| hit,
             )
             .unwrap()

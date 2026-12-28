@@ -329,8 +329,6 @@ mod tests {
     fn full_queue_recovers_original_release_and_orders_next_down() {
         let (window, bound, target) = fixture();
         let broker = Arc::new(Broker::default());
-        let worker_broker = broker.clone();
-        let worker = thread::spawn(move || worker_broker.run());
         // Cover ordinary, combo and repeat releases through their common sender.
         for vk in [65, 68, 83] {
             broker.post(&bound, target, vk, WM_KEYDOWN, 1).unwrap();
@@ -343,7 +341,22 @@ mod tests {
                 .is_err());
         }
         assert_eq!(broker.state.lock().pending.len(), 3);
+        // Exercise one full-queue retry for the entire batch. Racing drain()
+        // with the worker can make only the first key fail and back off,
+        // leaving different due times for the three independent releases.
+        let due = broker
+            .state
+            .lock()
+            .pending
+            .iter()
+            .map(|p| p.next)
+            .max()
+            .unwrap();
+        assert!(broker.retry(due).is_empty());
+        assert_eq!(broker.state.lock().pending.len(), 3);
         drain(window.0);
+        let worker_broker = broker.clone();
+        let worker = thread::spawn(move || worker_broker.run());
         let limit = Instant::now() + Duration::from_secs(2);
         let mut released = Vec::new();
         while released.len() < 3 && Instant::now() < limit {

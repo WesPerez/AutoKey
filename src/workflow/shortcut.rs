@@ -241,11 +241,14 @@ fn desired_keys() -> Vec<(Owner, Shortcut)> {
         .collect()
 }
 pub fn publish(book: &super::TaskBook) {
-    let desired: Vec<_> = book
+    let desired = book
         .tasks
         .iter()
-        .filter_map(|t| t.shortcut.map(|s| (t.id, s)))
-        .collect();
+        .filter_map(|t| t.shortcut.map(|s| (t.id, s)));
+    if DESIRED.read().iter().copied().eq(desired.clone()) {
+        return;
+    }
+    let desired: Vec<_> = desired.collect();
     let mut current = DESIRED.write();
     if *current != desired {
         *current = desired;

@@ -323,6 +323,7 @@ fn verify_follow_keyboard_order(mode: KeyMode) {
                     assert_eq!(messages(), mouse(29));
                 }
                 let mut captures = 0;
+                let mut second_search_reads = 0;
                 execute_slice(
                     workflow,
                     round,
@@ -363,15 +364,23 @@ fn verify_follow_keyboard_order(mode: KeyMode) {
                                 }
                             }
                             4 => {
-                                let mut expected = if rounds == 1 {
-                                    assert_eq!(captures, 2);
-                                    mouse(11).to_vec()
+                                second_search_reads += 1;
+                                if second_search_reads == 1 {
+                                    let mut expected = if rounds == 1 {
+                                        mouse(11).to_vec()
+                                    } else {
+                                        assert!(captures >= 3);
+                                        vec![]
+                                    };
+                                    expected.extend([(WM_KEYDOWN, 0x56), (WM_KEYUP, 0x56)]);
+                                    assert_eq!(messages(), expected);
+                                    if rounds == 2 {
+                                        // Force a read-only retry after the V pair was consumed.
+                                        anyhow::bail!("transient capture failure");
+                                    }
                                 } else {
-                                    assert!(captures >= 3);
-                                    vec![]
-                                };
-                                expected.extend([(WM_KEYDOWN, 0x56), (WM_KEYUP, 0x56)]);
-                                assert_eq!(messages(), expected);
+                                    assert!(messages().is_empty(), "prior input was replayed");
+                                }
                                 image::imageops::replace(&mut frame, &b, 23, 10);
                             }
                             _ => panic!("unexpected capture at step {}", view.step),

@@ -13,6 +13,7 @@ enum ProfileCommand {
     SaveAs(String),
     Delete(String),
     Autosave,
+    ScheduleSave,
     Flush(Sender<std::result::Result<(), String>>),
     Shutdown,
 }
@@ -56,6 +57,16 @@ impl ProfileHandle {
 
     pub fn delete(&self, name: String) {
         let _ = self.sender.send(ProfileCommand::Delete(name));
+    }
+
+    // Schedule at most one follow-up snapshot. The worker owns the deadline,
+    // so a final edit is saved even if no further UI frame is requested.
+    pub fn schedule_save(&self) {
+        if !self.autosave_pending.swap(true, Ordering::AcqRel)
+            && self.sender.send(ProfileCommand::ScheduleSave).is_err()
+        {
+            self.autosave_pending.store(false, Ordering::Release);
+        }
     }
 
     pub fn request_autosave(&self) {
@@ -121,7 +132,9 @@ impl ProfileSwitcher {
                     config,
                     preferences,
                 };
+                let mut save_at: Option<Instant> = None;
                 loop {
+                    crate::workflow::platform::expire_shared_frame();
                     // A hidden viewport may never ask for autosave. Flush just
                     // the small count file on this existing worker, without
                     // saving PNGs or spawning another background thread.
@@ -129,8 +142,14 @@ impl ProfileSwitcher {
                         crate::logging::log_error("image_monitor_counts", &error);
                         *status.write() = format!("识图次数保存失败：{error:#}");
                     }
-                    let command = match receiver.recv_timeout(Duration::from_secs(5)) {
+                    let wait = save_at.map_or(Duration::from_secs(5), |at| {
+                        at.saturating_duration_since(Instant::now())
+                    });
+                    let command = match receiver.recv_timeout(wait) {
                         Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) if save_at.is_some() => {
+                            ProfileCommand::Autosave
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
@@ -145,7 +164,12 @@ impl ProfileSwitcher {
                             }
                             break;
                         }
+                        ProfileCommand::ScheduleSave => {
+                            save_at = Some(Instant::now() + Duration::from_millis(750));
+                            continue;
+                        }
                         ProfileCommand::Autosave => {
+                            save_at = None;
                             // Clear before the snapshot: edits arriving during disk I/O
                             // must enqueue another save instead of being lost.
                             shared.autosave_pending.store(false, Ordering::Release);
@@ -263,13 +287,29 @@ impl Store {
     }
 
     fn flush(&mut self, shared: &ProfileHandle) -> Result<()> {
-        let (current, preferences) = self.snapshot(shared);
+        // Do not clone templates and task lists on unchanged autosave ticks.
+        // Release the editor and read locks before any disk access.
+        let (current, preferences, tasks) = {
+            let _edit = shared.edit_gate.lock();
+            let current = {
+                let config = self.config.read();
+                (*config != self.saved_config).then(|| config.clone())
+            };
+            let preferences = self.preferences.read().clone();
+            let tasks = self.tasks.read();
+            (
+                current,
+                preferences,
+                (*tasks != self.saved_tasks).then(|| tasks.clone()),
+            )
+        };
         let mut errors = Vec::new();
-        if let Err(error) = self.save_edits(&current, &preferences.selected_config) {
-            errors.push(format!("按键配置：{error:#}"));
+        if let Some(current) = current {
+            if let Err(error) = self.save_edits(&current, &preferences.selected_config) {
+                errors.push(format!("按键配置：{error:#}"));
+            }
         }
-        let tasks = self.tasks.read().clone();
-        if tasks != self.saved_tasks {
+        if let Some(tasks) = tasks {
             match crate::workflow::store::save(&tasks) {
                 Ok(()) => self.saved_tasks = tasks,
                 Err(error) => errors.push(format!("任务：{error:#}")),
@@ -451,6 +491,25 @@ mod tests {
             ..Default::default()
         });
         let handle = worker.handle();
+        // The last edit must persist even if the viewport never repaints.
+        handle.schedule_save();
+        tasks.write().tasks[0].repeat_count = 3;
+        handle.schedule_save();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let saved = std::fs::read(config::app_directory().join("tasks.json"))
+                .ok()
+                .and_then(|data| serde_json::from_slice::<crate::workflow::TaskBook>(&data).ok());
+            if saved.as_ref() == Some(&*tasks.read()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scheduled save did not persist the last edit"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        tasks.write().tasks[0].repeat_count = 2;
         let edit = handle.edit_gate.lock();
         for _ in 0..20 {
             assert!(handle.request_next());

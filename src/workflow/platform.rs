@@ -3,7 +3,7 @@ use crate::window::{BindingSnapshot, BoundWindow, WindowBinding};
 use anyhow::{bail, ensure, Context, Result};
 use image::RgbaImage;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -18,81 +18,174 @@ const MAX_PIXELS: u64 = 8_500_000;
 static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
 static CAPTURE_WAIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static CAPTURE_WAKE: parking_lot::Condvar = parking_lot::Condvar::new();
+static NEXT_SHARED_FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct SharedClientFrame {
+pub(crate) struct SharedFrame {
+    pub image: Arc<RgbaImage>,
+    pub seq: u64,
+    pub captured_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedFrameMeta {
+    seq: u64,
     hwnd: isize,
     size: (u32, u32),
     origin: POINT,
     captured_at: Instant,
+    covered: Vec<RECT>,
+}
+
+struct SharedClientFrame {
+    meta: SharedFrameMeta,
     frame: Arc<RgbaImage>,
 }
 
 static SHARED_CLIENT_FRAME: parking_lot::Mutex<Option<SharedClientFrame>> =
     parking_lot::Mutex::new(None);
 
+fn validate_shared_reuse(
+    meta: &SharedFrameMeta,
+    hwnd: isize,
+    size: (u32, u32),
+    origin: POINT,
+    minimized: bool,
+    covered: Option<&[RECT]>,
+    now: Instant,
+    max_age: Duration,
+) -> bool {
+    if minimized || meta.hwnd != hwnd || meta.size != size || meta.origin != origin {
+        return false;
+    }
+    if now.saturating_duration_since(meta.captured_at) > max_age {
+        return false;
+    }
+    matches!(covered, Some(rects) if rects == meta.covered.as_slice())
+}
+
 /// Store the latest visible full-client capture at most once every ~25 ms so read-only
 /// background monitors (such as idle mushroom popup watching and concurrent polling) can
 /// reuse it without another GDI capture or `CAPTURE_BUSY` contention.
-fn publish_shared_frame(hwnd: isize, size: (u32, u32), origin: POINT, image: &RgbaImage) {
+fn publish_shared_frame(
+    hwnd: isize,
+    size: (u32, u32),
+    origin: POINT,
+    covered: Vec<RECT>,
+    frame: Arc<RgbaImage>,
+) -> u64 {
     let now = Instant::now();
     {
         let guard = SHARED_CLIENT_FRAME.lock();
         if let Some(entry) = guard.as_ref() {
-            if entry.hwnd == hwnd
-                && entry.size == size
-                && entry.origin == origin
-                && now.saturating_duration_since(entry.captured_at) < Duration::from_millis(25)
+            if entry.meta.hwnd == hwnd
+                && entry.meta.size == size
+                && entry.meta.origin == origin
+                && entry.meta.covered == covered
+                && now.saturating_duration_since(entry.meta.captured_at) < Duration::from_millis(25)
             {
-                return;
+                return entry.meta.seq;
             }
         }
     }
-    let frame = Arc::new(image.clone());
+    let seq = NEXT_SHARED_FRAME_SEQ.fetch_add(1, Ordering::AcqRel);
     *SHARED_CLIENT_FRAME.lock() = Some(SharedClientFrame {
-        hwnd,
-        size,
-        origin,
-        captured_at: now,
+        meta: SharedFrameMeta {
+            seq,
+            hwnd,
+            size,
+            origin,
+            captured_at: now,
+            covered,
+        },
         frame,
     });
+    seq
 }
 
-/// Slice a client-relative ROI from a very recent full-client capture of the same window,
-/// avoiding redundant GDI BitBlt and lock contention during idle monitoring.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn shared_client_crop(
-    target: &BoundWindow,
-    region: [u32; 4],
-    max_age: Duration,
-) -> Option<RgbaImage> {
-    let (frame, size) = {
+/// Validate geometry and occlusion once before borrowing immutable client pixels.
+/// The caller can sample an ROI without first copying the whole rectangle.
+#[cfg(not(test))]
+pub(crate) fn recent_client_frame(target: &BoundWindow, max_age: Duration) -> Option<SharedFrame> {
+    let (meta, frame) = {
         let guard = SHARED_CLIENT_FRAME.lock();
         let entry = guard.as_ref()?;
-        if entry.hwnd != target.hwnd() || entry.captured_at.elapsed() > max_age {
+        if entry.meta.hwnd != target.hwnd() || entry.meta.captured_at.elapsed() > max_age {
             return None;
         }
-        (Arc::clone(&entry.frame), entry.size)
+        (entry.meta.clone(), Arc::clone(&entry.frame))
     };
-    let [x, y, w, h] = region;
-    if w == 0 || h == 0 || x.saturating_add(w) > size.0 || y.saturating_add(h) > size.1 {
+    let _dpi = Dpi::enter();
+    if !target.validate() {
         return None;
     }
-    let src_stride = size.0 as usize * 4;
-    let dst_stride = w as usize * 4;
-    let src = frame.as_raw();
-    let mut out = vec![0u8; dst_stride * h as usize];
-    let x_off = x as usize * 4;
-    for row in 0..h as usize {
-        let src_start = (y as usize + row) * src_stride + x_off;
-        let dst_start = row * dst_stride;
-        out[dst_start..dst_start + dst_stride]
-            .copy_from_slice(&src[src_start..src_start + dst_stride]);
+    let hwnd = HWND(target.hwnd() as *mut _);
+    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+    if minimized {
+        return None;
     }
-    RgbaImage::from_raw(w, h, out)
+    let cur_size = client_size(target).ok()?;
+    let mut cur_origin = POINT::default();
+    if !unsafe { ClientToScreen(hwnd, &mut cur_origin).as_bool() } {
+        return None;
+    }
+    let cur_covered = client_coverage(hwnd, cur_origin, cur_size).ok()?;
+    if !validate_shared_reuse(
+        &meta,
+        target.hwnd(),
+        cur_size,
+        cur_origin,
+        minimized,
+        cur_covered.as_deref(),
+        Instant::now(),
+        max_age,
+    ) {
+        return None;
+    }
+    Some(SharedFrame {
+        image: frame,
+        seq: meta.seq,
+        captured_at: meta.captured_at,
+    })
+}
+
+pub(crate) fn copy_crop(
+    frame: &RgbaImage,
+    [x, y, w, h]: [u32; 4],
+    buffer: &mut Option<RgbaImage>,
+) -> Option<RgbaImage> {
+    if w == 0 || h == 0 || x.checked_add(w)? > frame.width() || y.checked_add(h)? > frame.height() {
+        return None;
+    }
+    let src_stride = frame.width() as usize * 4;
+    let dst_stride = w as usize * 4;
+    let mut image = buffer
+        .take()
+        .filter(|buf| buf.dimensions() == (w, h))
+        .unwrap_or_else(|| RgbaImage::new(w, h));
+    let start = y as usize * src_stride + x as usize * 4;
+    for (row, dst) in image.as_mut().chunks_exact_mut(dst_stride).enumerate() {
+        let i = start + row * src_stride;
+        dst.copy_from_slice(&frame.as_raw()[i..i + dst_stride]);
+    }
+    Some(image)
+}
+
+/// Called by the existing housekeeping loop even while the viewport is hidden.
+pub(crate) fn expire_shared_frame() {
+    let mut guard = SHARED_CLIENT_FRAME.lock();
+    if guard
+        .as_ref()
+        .is_some_and(|e| e.meta.captured_at.elapsed() >= Duration::from_secs(1))
+    {
+        let old = guard.take();
+        drop(guard);
+        drop(old);
+    }
 }
 
 /// Reuse a fresh visible full-client frame within `max_age` as a shared `Arc<RgbaImage>`
 /// for read-only polling monitors without cloning the full 4+ MB pixel buffer.
+/// Validates live HWND, geometry, minimized state, and occlusion rectangles before reusing.
 pub(crate) fn capture_recent_shared(
     binding: &Arc<WindowBinding>,
     snapshot: &BindingSnapshot,
@@ -102,40 +195,12 @@ pub(crate) fn capture_recent_shared(
     check()?;
     ensure!(binding.is_current(snapshot), "绑定窗口已更改");
     #[cfg(not(test))]
-    {
-        let target = snapshot.target();
-        let cached = {
-            let guard = SHARED_CLIENT_FRAME.lock();
-            guard.as_ref().and_then(|entry| {
-                (entry.hwnd == target.hwnd() && entry.captured_at.elapsed() <= max_age)
-                    .then(|| (entry.size, entry.origin, Arc::clone(&entry.frame)))
-            })
-        };
-        if let Some((size, origin, frame)) = cached {
-            let _dpi = Dpi::enter();
-            if let Ok(cur_size) = client_size(target) {
-                let mut cur_origin = POINT::default();
-                let hwnd = HWND(target.hwnd() as *mut _);
-                let ok_origin = unsafe { ClientToScreen(hwnd, &mut cur_origin).as_bool() };
-                if ok_origin && cur_size == size && cur_origin == origin {
-                    return Ok(frame);
-                }
-            }
-        }
+    if let Some(cached) = recent_client_frame(snapshot.target(), max_age) {
+        check()?;
+        ensure!(binding.is_current(snapshot), "截图期间绑定已更改");
+        return Ok(cached.image);
     }
-    capture(binding, snapshot, check).map(Arc::new)
-}
-
-/// Reuse a fresh visible full-client frame within `max_age` for read-only polling monitors
-/// that need an owned `RgbaImage` (such as background image/text monitoring).
-pub(crate) fn capture_recent(
-    binding: &Arc<WindowBinding>,
-    snapshot: &BindingSnapshot,
-    max_age: Duration,
-    check: impl FnMut() -> Result<()>,
-) -> Result<RgbaImage> {
-    capture_recent_shared(binding, snapshot, max_age, check)
-        .map(|frame| Arc::try_unwrap(frame).unwrap_or_else(|shared| (*shared).clone()))
+    capture_shared(binding, snapshot, check)
 }
 pub(super) struct Dpi(DPI_AWARENESS_CONTEXT);
 impl Dpi {
@@ -209,18 +274,30 @@ pub fn client_size(target: &BoundWindow) -> Result<(u32, u32)> {
     Ok((r.right as u32, r.bottom as u32))
 }
 
-/// At most one native capture can be outstanding, even if the target hangs.
+// Owned fixtures for the tests that edit captured pixels.
+#[cfg(test)]
 pub fn capture(
     binding: &Arc<WindowBinding>,
     snapshot: &BindingSnapshot,
-    mut check: impl FnMut() -> Result<()>,
+    check: impl FnMut() -> Result<()>,
 ) -> Result<RgbaImage> {
+    capture_shared(binding, snapshot, check)
+        .map(|frame| Arc::try_unwrap(frame).unwrap_or_else(|shared| (*shared).clone()))
+}
+
+/// Capture a fresh frame as an immutable `Arc<RgbaImage>`, sharing the same allocation
+/// with `SHARED_CLIENT_FRAME` so read-only consumers avoid cloning the full pixel buffer.
+pub(crate) fn capture_shared(
+    binding: &Arc<WindowBinding>,
+    snapshot: &BindingSnapshot,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Arc<RgbaImage>> {
     let started = Instant::now();
     check()?;
     ensure!(binding.is_current(snapshot), "绑定窗口已更改");
     #[cfg(test)]
     if let Some(capture) = binding.test_capture {
-        return capture();
+        return capture().map(Arc::new);
     }
     let deadline = Instant::now() + Duration::from_secs(4);
     let busy = acquire_capture(&CAPTURE_BUSY, || {
@@ -305,6 +382,17 @@ pub(crate) fn navigation_frame(
     target: &BoundWindow,
     region: Option<[u32; 4]>,
 ) -> Result<RgbaImage> {
+    navigation_frame_reusing(target, region, None)
+}
+
+// The caller owns the scratch image exclusively. Always replace every pixel,
+// including masked alpha, before exposing the new frame to a consumer.
+#[cfg(not(test))]
+pub(crate) fn navigation_frame_reusing(
+    target: &BoundWindow,
+    region: Option<[u32; 4]>,
+    buffer: Option<RgbaImage>,
+) -> Result<RgbaImage> {
     let _dpi = Dpi::enter();
     let hwnd = HWND(target.hwnd() as *mut _);
     let started = Instant::now();
@@ -318,7 +406,10 @@ pub(crate) fn navigation_frame(
     let size = client_size(target)?;
     let [x, y, w, h] = region.unwrap_or([0, 0, size.0.min(800), size.1.min(480)]);
     ensure!(
-        x + w <= size.0 && y + h <= size.1 && w > 0 && h > 0,
+        x.checked_add(w).is_some_and(|r| r <= size.0)
+            && y.checked_add(h).is_some_and(|b| b <= size.1)
+            && w > 0
+            && h > 0,
         "小地图范围已变化"
     );
     let origin = || -> Result<POINT> {
@@ -334,7 +425,7 @@ pub(crate) fn navigation_frame(
     };
     let pt = origin()?;
     let covered = client_coverage(hwnd, pt, (w, h))?.context("请让目标左上角可见")?;
-    let mut image = read_client(hwnd, (w, h), Some(pt))?;
+    let mut image = read_client(hwnd, (w, h), Some(pt), buffer)?;
     ensure!(
         origin()? == pt
             && client_size(target)? == size
@@ -348,7 +439,7 @@ pub(crate) fn navigation_frame(
 fn capture_native(
     target: &BoundWindow,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<RgbaImage> {
+) -> Result<Arc<RgbaImage>> {
     check()?;
     let _dpi = Dpi::enter();
     let size = client_size(target)?;
@@ -365,7 +456,7 @@ fn capture_native(
     let coverage = client_coverage(hwnd, origin, size)?;
     let visible = coverage.is_some();
     check()?;
-    let mut image = read_client(hwnd, size, visible.then_some(origin))?;
+    let mut image = read_client(hwnd, size, visible.then_some(origin), None)?;
     check()?;
     let mut after = POINT::default();
     ensure!(
@@ -385,9 +476,6 @@ fn capture_native(
     if let Some(covered) = &coverage {
         mask_covered(&mut image, origin, covered);
     }
-    if visible {
-        publish_shared_frame(target.hwnd(), size, origin, &image);
-    }
     let (mut dark, mut masked) = (0usize, 0usize);
     for p in image.as_raw().chunks_exact(4).step_by(64) {
         dark += usize::from(p[0].max(p[1]).max(p[2]) <= 8);
@@ -395,6 +483,11 @@ fn capture_native(
     }
     let samples = image.as_raw().len().div_ceil(4 * 64).max(1);
     let (dark_percent, masked_percent) = (dark * 100 / samples, masked * 100 / samples);
+    let frame = Arc::new(image);
+    let covered_count = coverage.as_ref().map_or(0, Vec::len);
+    if let Some(covered) = coverage {
+        publish_shared_frame(target.hwnd(), size, origin, covered, Arc::clone(&frame));
+    }
     crate::logging::log_event(
         "workflow_capture",
         &format!(
@@ -405,10 +498,12 @@ fn capture_native(
                 "printwindow"
             },
             target.hwnd(),
-            coverage.as_ref().map_or(0, Vec::len), origin.x, origin.y
+            covered_count,
+            origin.x,
+            origin.y
         ),
     );
-    Ok(image)
+    Ok(frame)
 }
 
 // Keep visible client pixels even under a small overlay. Obscured pixels get
@@ -613,8 +708,17 @@ impl ReusableDib {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let bitmap = match CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                let _ = DeleteDC(memory);
+                return Err(error.into());
+            }
+        };
         if bitmap.is_invalid() || bits.is_null() {
+            if !bitmap.is_invalid() {
+                let _ = DeleteObject(bitmap);
+            }
             let _ = DeleteDC(memory);
             bail!("CreateDIBSection 失败");
         }
@@ -660,6 +764,7 @@ fn read_client(
     hwnd: HWND,
     (width, height): (u32, u32),
     screen: Option<POINT>,
+    buffer: Option<RgbaImage>,
 ) -> Result<RgbaImage> {
     let needs_clear = match screen {
         Some(origin) => unsafe {
@@ -679,6 +784,7 @@ fn read_client(
         (width, height),
         screen.is_some(),
         needs_clear,
+        buffer,
         |memory, source| unsafe {
             if let Some(origin) = screen {
                 let left = origin.x.max(GetSystemMetrics(SM_XVIRTUALSCREEN));
@@ -719,7 +825,7 @@ fn read_client_pixels(
     screen: bool,
     draw: impl FnOnce(HDC, HDC) -> Result<()>,
 ) -> Result<RgbaImage> {
-    read_client_pixels_inner(hwnd, (width, height), screen, true, draw)
+    read_client_pixels_inner(hwnd, (width, height), screen, true, None, draw)
 }
 
 fn read_client_pixels_inner(
@@ -727,6 +833,7 @@ fn read_client_pixels_inner(
     (width, height): (u32, u32),
     screen: bool,
     clear_before_draw: bool,
+    buffer: Option<RgbaImage>,
     draw: impl FnOnce(HDC, HDC) -> Result<()>,
 ) -> Result<RgbaImage> {
     unsafe {
@@ -753,24 +860,21 @@ fn read_client_pixels_inner(
             let _ = GdiFlush();
             let byte_len = width as usize * height as usize * 4;
             let bgra = std::slice::from_raw_parts(dib.bits, byte_len);
-            let mut pixels = Vec::with_capacity(byte_len);
-            #[allow(clippy::uninit_vec)]
-            pixels.set_len(byte_len);
-            let mut any_non_black = screen;
+            let mut image = buffer
+                .filter(|image| image.dimensions() == (width, height))
+                .unwrap_or_else(|| RgbaImage::new(width, height));
+            let pixels: &mut [u8] = image.as_mut();
+            // Keep the visible path free of a pixel-by-pixel reduction.
             for (src, dst) in bgra.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
-                let b = src[0];
-                let g = src[1];
-                let r = src[2];
-                if !any_non_black && (b | g | r) != 0 {
-                    any_non_black = true;
-                }
-                dst[0] = r;
-                dst[1] = g;
-                dst[2] = b;
-                dst[3] = 255;
+                dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
             }
-            ensure!(any_non_black, "后台截图返回黑屏，请保持目标窗口可见");
-            RgbaImage::from_raw(width, height, pixels).context("截图格式无效")
+            if !screen {
+                ensure!(
+                    pixels.chunks_exact(4).any(|p| (p[0] | p[1] | p[2]) != 0),
+                    "后台截图返回黑屏，请保持目标窗口可见"
+                );
+            }
+            Ok(image)
         })
     }
 }
@@ -1424,6 +1528,25 @@ mod mouse_tests {
     use std::cell::RefCell;
 
     #[test]
+    fn crop_reuses_storage_and_replaces_every_pixel_including_alpha() {
+        let frame = RgbaImage::from_fn(12, 8, |x, y| {
+            image::Rgba([x as u8, y as u8, 3, (x % 2) as u8])
+        });
+        let mut buffer = Some(RgbaImage::new(5, 4));
+        let old = buffer.as_ref().unwrap().as_ptr();
+        assert!(copy_crop(&frame, [u32::MAX, 0, 2, 1], &mut buffer).is_none());
+        let crop = copy_crop(&frame, [7, 4, 5, 4], &mut buffer).unwrap();
+        assert_eq!(crop.as_ptr(), old);
+        assert_eq!(
+            crop,
+            image::imageops::crop_imm(&frame, 7, 4, 5, 4).to_image()
+        );
+        buffer = Some(crop);
+        let resized = copy_crop(&frame, [0, 0, 2, 1], &mut buffer).unwrap();
+        assert_eq!(resized.dimensions(), (2, 1));
+    }
+
+    #[test]
     fn one_pixel_offscreen_edge_masks_only_that_edge_and_preserves_client_coordinates() {
         let rect = RECT {
             left: -1,
@@ -1510,6 +1633,49 @@ mod mouse_tests {
     }
 
     #[test]
+    #[ignore = "paired local GDI readback measurement"]
+    fn benchmark_hidden_gdi_readback_reuse() {
+        use crate::input::tests::HiddenWindow;
+        let root = HiddenWindow::create(HWND::default());
+        for (w, h) in [(1000, 700), (1366, 768), (3840, 2160)] {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut scratch = Some(RgbaImage::new(w, h));
+            for i in 0..31 {
+                for path in [i % 2, 1 - i % 2] {
+                    let buffer = if path == 1 { scratch.take() } else { None };
+                    let ptr = buffer.as_ref().map(|frame| frame.as_ptr());
+                    let start = Instant::now();
+                    // Paint the memory DC only. Read back through the same DIB
+                    // and BGRA conversion as a visible client capture.
+                    let frame =
+                        read_client_pixels_inner(root.0, (w, h), true, false, buffer, |dc, _| {
+                            unsafe { PatBlt(dc, 0, 0, w as i32, h as i32, WHITENESS) }.ok()?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    if i > 0 {
+                        samples[path].push(start.elapsed().as_micros());
+                    }
+                    assert_eq!(frame.get_pixel(w - 1, h - 1).0, [255; 4]);
+                    if path == 1 {
+                        assert_eq!(Some(frame.as_ptr()), ptr);
+                        scratch = Some(frame);
+                    }
+                }
+            }
+            for values in &mut samples {
+                values.sort_unstable();
+            }
+            eprintln!(
+                "gdi {w}x{h} allocated_us={} reused_us={} avoided_bytes={}",
+                samples[0][15],
+                samples[1][15],
+                w * h * 4
+            );
+        }
+    }
+
+    #[test]
     fn hidden_gdi_readback_keeps_pixels_and_does_not_change_input_state() {
         let _dpi = Dpi::enter();
         let name: Vec<u16> = format!("AutoKeyCapture{}", fastrand::u64(..))
@@ -1561,17 +1727,30 @@ mod mouse_tests {
                     assert_eq!(frame.get_pixel(18, 20).0, [0x44, 0x55, 0x66, 255]);
                 }
                 assert!(read_client_pixels(root, (19, 21), false, |_, _| Ok(())).is_err());
+                let mut scratch = RgbaImage::from_pixel(19, 21, image::Rgba([0; 4]));
+                let pointer = scratch.as_ptr();
                 for _ in 0..16 {
                     // Explicitly paint only this hidden fixture into the same
                     // GDI readback path; no user windows or desktop pixels.
-                    let frame = read_client_pixels(root, (19, 21), false, |dc, _| {
-                        SendMessageW(root, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM(0));
-                        Ok(())
-                    })
+                    let frame = read_client_pixels_inner(
+                        root,
+                        (19, 21),
+                        false,
+                        true,
+                        Some(scratch),
+                        |dc, _| {
+                            SendMessageW(root, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM(0));
+                            Ok(())
+                        },
+                    )
                     .unwrap();
                     assert_eq!(frame.dimensions(), (19, 21));
                     assert_eq!(frame.get_pixel(0, 0).0, [0x11, 0x22, 0x33, 255]);
                     assert_eq!(frame.get_pixel(18, 20).0, [0x44, 0x55, 0x66, 255]);
+                    assert_eq!(frame.as_ptr(), pointer);
+                    assert!(frame.pixels().all(|p| p[3] == 255));
+                    scratch = frame;
+                    scratch.fill(0);
                 }
                 let mut after = RECT::default();
                 GetClipCursor(&mut after).unwrap();
@@ -2480,5 +2659,164 @@ mod mouse_tests {
         let _ = stop_tx.send(());
         fixture.join().unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn shared_frame_reuse_validation_rejects_geometry_minimized_occlusion_and_age_changes() {
+        let now = Instant::now();
+        let rect_a = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 30,
+        };
+        let rect_b = RECT {
+            left: 10,
+            top: 0,
+            right: 60,
+            bottom: 30,
+        };
+        let meta = SharedFrameMeta {
+            seq: 7,
+            hwnd: 0x1234,
+            size: (1366, 768),
+            origin: POINT { x: 80, y: 100 },
+            captured_at: now,
+            covered: vec![rect_a],
+        };
+        let max_age = Duration::from_millis(125);
+
+        // Exact match within max_age -> allowed.
+        assert!(validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            false,
+            Some(&[rect_a]),
+            now + Duration::from_millis(50),
+            max_age,
+        ));
+        // Different HWND -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x5678,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            false,
+            Some(&[rect_a]),
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Different size -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1280, 720),
+            POINT { x: 80, y: 100 },
+            false,
+            Some(&[rect_a]),
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Different origin -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 81, y: 100 },
+            false,
+            Some(&[rect_a]),
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Minimized -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            true,
+            Some(&[rect_a]),
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Occlusion rectangles changed -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            false,
+            Some(&[rect_b]),
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Became non-visible / PrintWindow-only -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            false,
+            None,
+            now + Duration::from_millis(10),
+            max_age,
+        ));
+        // Expired beyond max_age -> rejected.
+        assert!(!validate_shared_reuse(
+            &meta,
+            0x1234,
+            (1366, 768),
+            POINT { x: 80, y: 100 },
+            false,
+            Some(&[rect_a]),
+            now + Duration::from_millis(126),
+            max_age,
+        ));
+    }
+
+    #[test]
+    fn publish_shared_frame_shares_arc_without_cloning_and_bumps_seq_on_change() {
+        let img = Arc::new(RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let seq1 = publish_shared_frame(
+            0x9999,
+            (16, 16),
+            POINT { x: 0, y: 0 },
+            vec![],
+            Arc::clone(&img),
+        );
+        {
+            let guard = SHARED_CLIENT_FRAME.lock();
+            let entry = guard.as_ref().expect("published");
+            assert!(
+                Arc::ptr_eq(&entry.frame, &img),
+                "must share same Arc buffer"
+            );
+            assert_eq!(entry.meta.seq, seq1);
+        }
+        // Occlusion change within 25ms must still publish and advance seq.
+        let img2 = Arc::new(RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([11, 20, 30, 255]),
+        ));
+        let seq2 = publish_shared_frame(
+            0x9999,
+            (16, 16),
+            POINT { x: 0, y: 0 },
+            vec![RECT {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            }],
+            Arc::clone(&img2),
+        );
+        assert!(seq2 > seq1, "occlusion change must produce a new frame seq");
     }
 }

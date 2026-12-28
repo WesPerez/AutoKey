@@ -117,6 +117,10 @@ impl Counters {
 
 static COUNTERS: once_cell::sync::Lazy<Counters> = once_cell::sync::Lazy::new(Counters::default);
 
+pub(crate) fn try_revision() -> Option<u64> {
+    COUNTERS.state.try_lock().map(|state| state.revision)
+}
+
 pub fn initialize() -> Result<()> {
     COUNTERS.load(crate::config::app_directory().join("image-monitor-counts.json"))
 }

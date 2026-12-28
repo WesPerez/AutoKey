@@ -30,7 +30,7 @@ fn fixture() -> AutoKeyApp {
             command_tx.clone(),
             key_capture.clone(),
         ),
-        mushroom: crate::mushroom::Panel::new(Default::default()),
+        mushroom: crate::mushroom::Panel::new(Default::default(), Default::default()),
         workflow_editor: Default::default(),
         monitor_editor: Default::default(),
         control_editor: None,
@@ -49,7 +49,8 @@ fn fixture() -> AutoKeyApp {
         bound_window: Arc::new(WindowBinding::default()),
         status: Arc::new(RwLock::new("Ready".to_owned())),
         _activation_wake: ActivationWake {
-            stop: Arc::new(AtomicBool::new(false)),
+            // The headless fixture has no native activation listener.
+            stop: Arc::new(AtomicBool::new(true)),
             worker: None,
         },
         profile_name_edit: String::new(),
@@ -63,7 +64,6 @@ fn fixture() -> AutoKeyApp {
         tray: None,
         last_icon_state: None,
         last_icon_attempt: None,
-        last_autosave: Instant::now(),
         profiles: ProfileHandle::for_layout_test(PROFILE),
         profile_revision: 0,
         taskbar: TaskbarDecoration::new(),
@@ -2543,4 +2543,64 @@ fn monitor_grid_has_fixed_four_columns_editable_order_and_unshifted_icon() {
     layout.stable_frame();
     layout.app.page = Page::Automatic;
     layout.stable_frame();
+}
+
+#[test]
+#[ignore = "offline four-page UI timing"]
+fn independent_headless_frame_audit() {
+    for (page, label) in [
+        (Page::Automatic, "automatic"),
+        (Page::Workflow, "workflow"),
+        (Page::Navigation, "navigation"),
+        (Page::Mushroom, "mushroom"),
+    ] {
+        let mut layout = Layout::new(vec2(1366., 768.), 1.0);
+        layout.app.placement_checked = true;
+        layout.app.last_icon_state = Some((
+            IconStatus {
+                running: false,
+                repeat_enabled: crate::resident::master_enabled(),
+            },
+            layout.app.displayed_profile(),
+        ));
+        layout.app.page = page;
+        let mut samples = Vec::new();
+        let mut delay = Duration::ZERO;
+        for i in 0..170 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), layout.size)),
+                time: Some(i as f64 / 60.),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let out = layout.ctx.run(input, |ctx| layout.app.update_ui(ctx));
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            if i >= 20 {
+                samples.push(us);
+            }
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            std::hint::black_box(out);
+        }
+        assert_eq!(delay, Duration::MAX, "idle {label} requested repaint");
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "ui {label} p50={:.1}us p95={:.1}us repaint={delay:?}",
+            samples[75], samples[142]
+        );
+    }
+}
+
+#[test]
+fn missing_activation_worker_keeps_a_fallback_repaint() {
+    let mut layout = Layout::new(vec2(1366., 768.), 1.0);
+    layout.app.placement_checked = true;
+    layout
+        .app
+        ._activation_wake
+        .stop
+        .store(false, Ordering::Release);
+    let output = layout.stable_frame();
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_secs(1)
+    );
 }

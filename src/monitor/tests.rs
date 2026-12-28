@@ -920,3 +920,50 @@ fn transparent_recheck_fast_path_keeps_odd_width_and_partial_alpha() {
         assert!(!crate::image_match::visible_rect(&frame, [0, 1, width, 2]));
     }
 }
+
+#[test]
+#[ignore = "paired offline cache-hit benchmark, same immutable pixels"]
+fn benchmark_shared_frame_cache_hit() {
+    for (w, h) in [(1366, 768), (3840, 2160)] {
+        let mut settings = Settings::default();
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([17, 93, 241, 255]));
+        let tpl = picture(11);
+        image::imageops::replace(&mut img, &tpl.decode().unwrap(), 95, 90);
+        let expected = settings.add(tpl).unwrap();
+        let frame = Arc::new(img);
+        let mut detector = Detector::prepare(&settings).unwrap();
+        assert_eq!(
+            detector.scan(frame.clone(), || Ok(())).unwrap().0,
+            [expected]
+        );
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..22 {
+            for path in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                let input = if path == 0 {
+                    Arc::new((*frame).clone())
+                } else {
+                    frame.clone()
+                };
+                let (hits, cached) = detector
+                    .scan(std::hint::black_box(input), || Ok(()))
+                    .unwrap();
+                let cost = start.elapsed().as_nanos();
+                assert!(cached);
+                assert_eq!(hits, [expected]);
+                if i > 0 {
+                    samples[path].push(cost);
+                }
+            }
+        }
+        for times in &mut samples {
+            times.sort_unstable();
+        }
+        eprintln!(
+            "cache_hit {w}x{h} owned_ns={} shared_ns={} avoided_bytes={}",
+            samples[0][10],
+            samples[1][10],
+            frame.len()
+        );
+    }
+}

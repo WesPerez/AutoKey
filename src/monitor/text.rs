@@ -119,9 +119,9 @@ fn contains(text: &str, term: &str, tolerant: bool) -> bool {
     false
 }
 
-type Scan = (image::RgbaImage, Result<Vec<u64>>);
+type Scan = (Arc<image::RgbaImage>, Result<Vec<u64>>);
 struct Request {
-    frame: image::RgbaImage,
+    frame: Arc<image::RgbaImage>,
     cancelled: Arc<AtomicBool>,
     reply: SyncSender<Scan>,
 }
@@ -163,7 +163,7 @@ impl Worker {
 
     pub fn scan(
         &self,
-        frame: image::RgbaImage,
+        frame: Arc<image::RgbaImage>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Scan> {
         let (reply, answer) = mpsc::sync_channel(1);

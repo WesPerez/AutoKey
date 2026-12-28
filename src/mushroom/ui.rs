@@ -172,15 +172,16 @@ pub(super) fn show_panel(
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("本局 4 次答案:").color(TEXT_SECONDARY));
+                        ui.label(egui::RichText::new("本局计分格").color(TEXT_SECONDARY));
                         ui.add_space(6.0);
                         for round in 0..4usize {
-                            let label = snap
-                                .answers
-                                .get(round)
-                                .map(|d| format!("第{}轮: {d}", round + 1))
-                                .unwrap_or_else(|| format!("第{}轮: -", round + 1));
-                            let filled = snap.answers.get(round).is_some();
+                            let digit = snap.score[round];
+                            let filled = digit != 0;
+                            let label = if filled {
+                                format!("第{}轮: {digit}", round + 1)
+                            } else {
+                                format!("第{}轮: -", round + 1)
+                            };
                             egui::Frame::none()
                                 .fill(if filled {
                                     egui::Color32::from_rgb(232, 245, 236)

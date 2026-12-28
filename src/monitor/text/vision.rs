@@ -113,13 +113,19 @@ fn content(frame: &RgbaImage) -> Option<Area> {
     let first = frame[(0, 0)];
     let mut area = Area { x: 0, y: 0, w, h };
     let stride = w as usize * 4;
-    let blank = first.0.repeat(w as usize);
+    let mut blank = [0u8; 1024];
+    for px in blank.chunks_exact_mut(4) {
+        px.copy_from_slice(&first.0);
+    }
     let mut top = h;
     let mut bottom = 0;
     let mut left = w;
     let mut right = 0;
     for (y, row) in frame.as_raw().chunks_exact(stride).enumerate() {
-        if row == blank {
+        if row
+            .chunks(blank.len())
+            .all(|part| part == &blank[..part.len()])
+        {
             continue;
         }
         let y = y as u32;
@@ -246,8 +252,12 @@ impl Area {
             return false;
         }
         existing.iter().any(|&g| {
-            let ix = (self.x + self.w).min(g.x + g.w).saturating_sub(self.x.max(g.x));
-            let iy = (self.y + self.h).min(g.y + g.h).saturating_sub(self.y.max(g.y));
+            let ix = (self.x + self.w)
+                .min(g.x + g.w)
+                .saturating_sub(self.x.max(g.x));
+            let iy = (self.y + self.h)
+                .min(g.y + g.h)
+                .saturating_sub(self.y.max(g.y));
             let inter = u64::from(ix) * u64::from(iy);
             let g_area = u64::from(g.w) * u64::from(g.h);
             inter * 10 >= area * 7 && area * 10 >= g_area * 6
@@ -257,7 +267,7 @@ impl Area {
 
 // Bound the exact RGBA changes (including visibility). Only walk to
 // individual edges on rows that actually grow the changed rectangle.
-fn changed(prev: &RgbaImage, frame: &RgbaImage) -> Option<Area> {
+fn changed(prev: &RgbaImage, frame: &RgbaImage) -> Option<Vec<Area>> {
     let (w, h) = frame.dimensions();
     if prev.dimensions() != (w, h) || w.max(h) < 256 {
         return None;
@@ -276,7 +286,7 @@ fn changed(prev: &RgbaImage, frame: &RgbaImage) -> Option<Area> {
         top = top.min(y as u32);
         bottom = y as u32 + 1;
         if bottom - top > 768 {
-            return None;
+            return sparse_patches(prev, frame);
         }
         if a[..left] != b[..left] {
             left = a[..left]
@@ -296,7 +306,7 @@ fn changed(prev: &RgbaImage, frame: &RgbaImage) -> Option<Area> {
             right = stride - (trailing & !3);
         }
         if right.saturating_sub(left) > 768 * 4 {
-            return None;
+            return sparse_patches(prev, frame);
         }
     }
     if bottom == 0 {
@@ -309,7 +319,66 @@ fn changed(prev: &RgbaImage, frame: &RgbaImage) -> Option<Area> {
         w: right as u32 / 4 - x,
         h: bottom - top,
     };
-    (area.w * area.h < w * h / 2).then_some(area)
+    (area.w * area.h < w * h / 2).then(|| vec![area])
+}
+
+// Large spans may be two unrelated small changes. Bound every changed
+// RGBA byte, including alpha, and merge patches with overlapping OCR margins.
+// Fall back to global layout for dense, fragmented or contiguous large edits.
+fn sparse_patches(prev: &RgbaImage, frame: &RgbaImage) -> Option<Vec<Area>> {
+    let (w, h) = frame.dimensions();
+    let stride = w as usize * 4;
+    let mut areas: Vec<Area> = Vec::with_capacity(4);
+    for (y, (a, b)) in prev
+        .as_raw()
+        .chunks_exact(stride)
+        .zip(frame.as_raw().chunks_exact(stride))
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        for (chunk, (old, new)) in a.chunks(256).zip(b.chunks(256)).enumerate() {
+            if old == new {
+                continue;
+            }
+            let left = old.iter().zip(new).position(|(a, b)| a != b)? / 4;
+            let right = old.iter().zip(new).rposition(|(a, b)| a != b)? / 4 + 1;
+            let mut p = Area {
+                x: (chunk * 64 + left) as u32,
+                y: y as u32,
+                w: (right - left) as u32,
+                h: 1,
+            };
+            while let Some(i) = areas
+                .iter()
+                .position(|&other| margin(p, w, h).intersects(margin(other, w, h)))
+            {
+                let other = areas.swap_remove(i);
+                let x = p.x.min(other.x);
+                let y = p.y.min(other.y);
+                p = Area {
+                    x,
+                    y,
+                    w: (p.x + p.w).max(other.x + other.w) - x,
+                    h: (p.y + p.h).max(other.y + other.h) - y,
+                };
+            }
+            if areas.len() == 4 || p.w.max(p.h) > 768 {
+                return None;
+            }
+            areas.push(p);
+        }
+    }
+    let pixels = areas
+        .iter()
+        .map(|&p| {
+            let a = margin(p, w, h);
+            u64::from(a.w) * u64::from(a.h)
+        })
+        .sum::<u64>();
+    areas.sort_unstable_by_key(|p| (p.y, p.x));
+    (areas.len() > 1 && pixels * 4 < u64::from(w) * u64::from(h)).then_some(areas)
 }
 
 // Four changed corners on a sizeable patch typically indicate a newly
@@ -386,32 +455,40 @@ impl Engine {
         if w < 6 || h < 6 {
             return Ok(());
         }
-        let delta = self
-            .previous
-            .upgrade()
-            .and_then(|prev| changed(&prev, frame).map(|a| (a, panel(a, &prev, frame))));
+        let delta = self.previous.upgrade().and_then(|prev| {
+            changed(&prev, frame).map(|patches| {
+                patches
+                    .into_iter()
+                    .map(|p| {
+                        let is_panel = panel(p, &prev, frame);
+                        let region = if is_panel { p } else { margin(p, w, h) };
+                        (p, region, is_panel)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
         // The weak reference only allows reuse while the caller retains
         // this exact input. Invalidate it before starting fallible work.
         self.previous = Weak::new();
         let mut groups = vec![];
-        if let Some((patch, is_panel)) = delta {
-            // A new dialog can cover an unrelated line. Keep its native
-            // margins independent of the layout behind it. A partial update
-            // to a long line, on the other hand, needs the whole line.
-            let region = if is_panel { patch } else { margin(patch, w, h) };
+        if let Some(patches) = delta {
+            // Retain only runs unaffected by *all* patches. Keep independent
+            // crops separate so a phrase can never be joined across columns.
             let mut intact = self.complete;
             for lines in &self.groups {
-                // Split at affected lines. Keep the remaining runs separate.
-                let touched = |line: &Line| expanded(line.area, w, h).intersects(patch);
-                // A line reappearing at a paragraph boundary can now join
-                // adjacent visible rows. A partial crop cannot prove that a
-                // multiline phrase is absent. Recheck the page on a miss,
-                // using cached crops for rows whose pixels haven't changed.
-                if !is_panel
-                    && intact
-                    && lines
+                let touched = |line: &Line| {
+                    patches
                         .iter()
-                        .any(|l| touched(l) || region.intersects(l.area))
+                        .any(|&(p, _, _)| expanded(line.area, w, h).intersects(p))
+                };
+                if intact
+                    && lines.iter().any(|line| {
+                        patches.iter().any(|&(p, region, is_panel)| {
+                            !is_panel
+                                && (expanded(line.area, w, h).intersects(p)
+                                    || region.intersects(line.area))
+                        })
+                    })
                 {
                     intact = false;
                 }
@@ -422,20 +499,25 @@ impl Engine {
                     }
                 }
             }
-            let lines = self.read_region(frame, region, cancel)?;
-            let done = visit(&lines);
-            if done || (intact && groups.len() < 64) {
+            let retained = groups.len();
+            let mut patches = patches.into_iter().peekable();
+            while let Some((_, region, _)) = patches.next() {
+                check(cancel)?;
+                let lines = self.read_region(frame, region, cancel)?;
+                let done = visit(&lines);
                 if !lines.is_empty() {
                     groups.push(lines);
                 }
-                return self.remember(frame, groups, intact);
+                if done {
+                    return self.remember(frame, groups, intact && patches.peek().is_none());
+                }
             }
-            // Recompute the global context below, retaining the native
-            // crop as an independent reading for very small text.
-            groups.clear();
-            if !lines.is_empty() {
-                groups.push(lines);
+            if intact && groups.len() < 64 {
+                return self.remember(frame, groups, true);
             }
+            // A partial line or incomplete previous result requires the page
+            // on a miss. Only carry over the newly recognized native crops.
+            groups.drain(..retained);
         }
         let Some(region) = content(frame) else {
             return self.remember(frame, vec![], true);
@@ -466,11 +548,7 @@ impl Engine {
                 // unless they are very compact (where downscaling could hide small text).
                 let covered_by_global = !global_boxes.is_empty()
                     && area.w.max(area.h) > 220
-                    && global_boxes
-                        .iter()
-                        .filter(|b| b.intersects(area))
-                        .count()
-                        >= 2;
+                    && global_boxes.iter().filter(|b| b.intersects(area)).count() >= 2;
                 if covered_by_global {
                     continue;
                 }
@@ -542,15 +620,9 @@ impl Engine {
         sample(frame, region, size, &mut self.sampled);
         check(cancel)?;
         let sampled_hash = fnv1a_64(&self.sampled);
-        if let Some(i) = self
-            .layouts
-            .iter()
-            .position(|layout| {
-                layout.hash == sampled_hash
-                    && layout.source == [w, h]
-                    && layout.pixels == self.sampled
-            })
-        {
+        if let Some(i) = self.layouts.iter().position(|layout| {
+            layout.hash == sampled_hash && layout.source == [w, h] && layout.pixels == self.sampled
+        }) {
             let entry = self.layouts.remove(i).unwrap();
             let boxes = entry.boxes.clone();
             self.layouts.push_back(entry);
@@ -823,9 +895,12 @@ fn sample(frame: &RgbaImage, region: Area, [w, h]: [usize; 2], out: &mut Vec<u8>
                     bot_row[ro] as f32,
                 )
             };
-            b_plane[dst_off + x] = ((a0 * wx0 + b0 * wx1) * wy0 + (c0 * wx0 + d0 * wx1) * wy1).round() as u8;
-            g_plane[dst_off + x] = ((a1 * wx0 + b1 * wx1) * wy0 + (c1 * wx0 + d1 * wx1) * wy1).round() as u8;
-            r_plane[dst_off + x] = ((a2 * wx0 + b2 * wx1) * wy0 + (c2 * wx0 + d2 * wx1) * wy1).round() as u8;
+            b_plane[dst_off + x] =
+                ((a0 * wx0 + b0 * wx1) * wy0 + (c0 * wx0 + d0 * wx1) * wy1).round() as u8;
+            g_plane[dst_off + x] =
+                ((a1 * wx0 + b1 * wx1) * wy0 + (c1 * wx0 + d1 * wx1) * wy1).round() as u8;
+            r_plane[dst_off + x] =
+                ((a2 * wx0 + b2 * wx1) * wy0 + (c2 * wx0 + d2 * wx1) * wy1).round() as u8;
         }
     }
 }
@@ -907,6 +982,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_changes_cover_all_modified_pixels_and_do_not_join_distant_columns() {
+        let old = RgbaImage::from_pixel(1920, 1080, image::Rgba([10, 20, 30, 255]));
+        let mut new = old.clone();
+        for (x, y) in [(63, 0), (64, 1), (1919, 1079), (1915, 1070)] {
+            new[(x, y)][3] = 0;
+        }
+        let areas = changed(&old, &new).unwrap();
+        assert_eq!(areas.len(), 2);
+        assert_eq!(
+            (areas[0].x, areas[0].y, areas[0].w, areas[0].h),
+            (63, 0, 2, 2)
+        );
+        assert_eq!(
+            (areas[1].x, areas[1].y, areas[1].w, areas[1].h),
+            (1915, 1070, 5, 10)
+        );
+        assert!(content(&old).is_none());
+        assert_eq!(content(&new).unwrap().w, 1920 - (63 - 16));
+        for x in 0..1000 {
+            new[(x, 10)][0] += 1;
+        }
+        assert!(changed(&old, &new).is_none());
+        assert!(changed(&old, &old).is_none());
+    }
+
+    #[test]
     fn sampling_preserves_every_normalized_channel_and_mask() {
         let frame = RgbaImage::from_fn(256, 33, |x, y| {
             image::Rgba([
@@ -979,6 +1080,61 @@ mod tests {
         assert!(engine
             .locate_region(&page, Area { x: 0, y: 0, w, h }, &AtomicBool::new(true))
             .is_err());
+    }
+
+    #[test]
+    #[ignore = "paired offline OCR measurement on retained consecutive frames"]
+    fn bench_rten_sparse_frames() {
+        let src = image::open("tests/fixtures/mushroom-video-arrow.png")
+            .unwrap()
+            .into_rgba8();
+        let frame = image::imageops::resize(&src, 1366, 768, image::imageops::FilterType::Triangle);
+        let mut altered = frame.clone();
+        altered.put_pixel(10, 10, image::Rgba([1, 2, 3, 255]));
+        altered.put_pixel(1350, 750, image::Rgba([3, 2, 1, 255]));
+        let frames = [Arc::new(frame), Arc::new(altered)];
+        assert_eq!(changed(&frames[0], &frames[1]).unwrap().len(), 2);
+        let cancel = AtomicBool::new(false);
+        let mut engines = [Engine::new().unwrap(), Engine::new().unwrap()];
+        let mut times = [Vec::new(), Vec::new()];
+        let mut reference = None;
+        for i in 0..12 {
+            for path in [i % 2, 1 - i % 2] {
+                let engine = &mut engines[path];
+                if path == 0 {
+                    engine.previous = Weak::new();
+                }
+                let idx = i % 2;
+                let mut lines = Vec::new();
+                let start = std::time::Instant::now();
+                engine
+                    .read(&frames[idx], &cancel, |batch| {
+                        lines.extend(batch.iter().map(|line| line.text.clone()));
+                        false
+                    })
+                    .unwrap();
+                let us = start.elapsed().as_micros();
+                lines.sort();
+                assert!(!lines.is_empty());
+                if let Some(ref original) = reference {
+                    assert_eq!(&lines, original);
+                } else {
+                    reference = Some(lines);
+                }
+                if i > 0 {
+                    times[path].push(us);
+                }
+            }
+        }
+        for values in &mut times {
+            values.sort_unstable();
+        }
+        eprintln!(
+            "ocr_retained full_us={} sparse_us={} lines={}",
+            times[0][5],
+            times[1][5],
+            reference.unwrap().len()
+        );
     }
 
     #[test]

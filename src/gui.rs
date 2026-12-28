@@ -49,7 +49,6 @@ pub(crate) fn normal_numeric_cursor(response: egui::Response) -> egui::Response 
     response
 }
 
-const AUTOSAVE_INTERVAL: Duration = Duration::from_millis(750);
 const TASKBAR_ICON_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const TRAY_ICON_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const TRAY_NOTIFY_ID_SEARCH_LIMIT: u32 = 16;
@@ -449,13 +448,20 @@ struct ActivationWake {
 }
 
 impl ActivationWake {
-    fn spawn(handle: isize, context: egui::Context) -> Self {
+    fn spawn(
+        handle: isize,
+        context: egui::Context,
+        mut changed: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name(crate::stealth::random_thread_name())
             .spawn(move || {
                 while !worker_stop.load(Ordering::Acquire) {
+                    if changed() {
+                        context.request_repaint();
+                    }
                     if SingleInstance::wait_for_activation(handle, 100) {
                         crate::logging::log_event(
                             "single_instance",
@@ -886,7 +892,6 @@ pub struct AutoKeyApp {
     tray: Option<TrayController>,
     last_icon_state: Option<(IconStatus, String)>,
     last_icon_attempt: Option<((IconStatus, String), Instant)>,
-    last_autosave: Instant,
     profiles: ProfileHandle,
     profile_revision: u64,
     taskbar: TaskbarDecoration,
@@ -938,9 +943,13 @@ impl AutoKeyApp {
         profiles: ProfileHandle,
     ) -> Self {
         profiles.attach_context(egui_context.clone());
-        let edit_gate = profiles.edit_gate.clone();
-        let _edit = edit_gate.lock();
-        let profile_name_edit = preferences.read().selected_config.clone();
+        let (profile_name_edit, profile_revision) = {
+            let _edit = profiles.edit_gate.lock();
+            (
+                preferences.read().selected_config.clone(),
+                profiles.revision(),
+            )
+        };
         let mut tray = if std::env::var_os(crate::obfstr!("SYSUTIL_DISABLE_TRAY")).is_some() {
             None
         } else {
@@ -978,16 +987,59 @@ impl AutoKeyApp {
         }
         let autostart_hide_at = (started_by_autostart && tray.is_some())
             .then(|| Instant::now() + Duration::from_millis(750));
+        // Reuse the single-instance wait loop for hotkey and binding changes,
+        // including installations without a tray. No new polling thread.
+        let activation_wake = {
+            let automatic = is_running.clone();
+            let workflow = workflow_running.clone();
+            let binding = bound_window.clone();
+            let messages = [status.clone(), workflow_status.clone()];
+            let mut previous = None;
+            let mut last = [String::new(), String::new()];
+            let mut monitor_profile = String::new();
+            let mut monitor_message = String::new();
+            let mut counts_revision = 0;
+            ActivationWake::spawn(activation_handle, egui_context, move || {
+                let state = (
+                    automatic.load(Ordering::Acquire),
+                    workflow.load(Ordering::Acquire),
+                    binding.generation(),
+                    crate::resident::master_enabled(),
+                    crate::monitor::background::enabled(),
+                );
+                let mut changed = previous.replace(state) != Some(state);
+                for (message, old) in messages.iter().zip(&mut last) {
+                    if let Some(value) = message.try_read() {
+                        if *value != *old {
+                            old.clone_from(&value);
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(status) = crate::monitor::STATUS.try_read() {
+                    if monitor_profile != status.profile || monitor_message != status.message {
+                        monitor_profile.clone_from(&status.profile);
+                        monitor_message.clone_from(&status.message);
+                        changed = true;
+                    }
+                }
+                if let Some(revision) = crate::monitor::counts::try_revision() {
+                    changed |= counts_revision != revision;
+                    counts_revision = revision;
+                }
+                changed
+            })
+        };
         Self {
             config,
             navigation: crate::navigation::Panel::new(
-                output,
+                output.clone(),
                 bound_window.clone(),
                 tasks.clone(),
                 command_tx.clone(),
                 key_capture.clone(),
             ),
-            mushroom: crate::mushroom::Panel::new(bound_window.clone()),
+            mushroom: crate::mushroom::Panel::new(bound_window.clone(), output),
             tasks,
             page: Page::Automatic,
             workflow_editor: Default::default(),
@@ -1003,7 +1055,7 @@ impl AutoKeyApp {
             workflow_profile,
             bound_window,
             status,
-            _activation_wake: ActivationWake::spawn(activation_handle, egui_context),
+            _activation_wake: activation_wake,
             profile_name_edit,
             show_window_selector: false,
             available_windows: Vec::new(),
@@ -1015,8 +1067,7 @@ impl AutoKeyApp {
             tray,
             last_icon_state: None,
             last_icon_attempt: None,
-            last_autosave: Instant::now(),
-            profile_revision: profiles.revision(),
+            profile_revision,
             profiles,
             taskbar: TaskbarDecoration::new(),
             autostart_hide_at,
@@ -1040,13 +1091,6 @@ impl AutoKeyApp {
             self.combo_edit = None;
             // Task drafts are independent of the automatic-key profile.
             self.cancel_capture();
-        }
-    }
-
-    fn autosave_if_changed(&mut self) {
-        if self.last_autosave.elapsed() >= AUTOSAVE_INTERVAL {
-            self.last_autosave = Instant::now();
-            self.profiles.request_autosave();
         }
     }
 
@@ -2335,11 +2379,14 @@ impl eframe::App for AutoKeyApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let edit_gate = self.profiles.edit_gate.clone();
-        let _edit = edit_gate.lock();
+        self.update_ui(ctx);
+    }
+}
+
+impl AutoKeyApp {
+    fn update_ui(&mut self, ctx: &egui::Context) {
         self.navigation.sync_binding();
         self.mushroom.sync_binding();
-        self.sync_background_profile(ctx);
         if !self.placement_checked {
             self.placement_checked = crate::window::check_own_window_placement();
         }
@@ -2367,7 +2414,9 @@ impl eframe::App for AutoKeyApp {
             }
         }
 
-        self.key_capture.update(&self.config);
+        if let Some(deadline) = self.autostart_hide_at {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
 
         // Poll tray events for autostart toggle only.
         // Exit and Show events are handled by the TrayExitWatcher background thread,
@@ -2399,8 +2448,8 @@ impl eframe::App for AutoKeyApp {
             }
         }
 
-        if self.close_save.is_none() {
-            self.autosave_if_changed();
+        if self.last_icon_state.is_none() {
+            ctx.request_repaint_after(TASKBAR_ICON_RETRY_INTERVAL);
         }
 
         let tray_ready = self._tray_exit_watcher.is_available();
@@ -2470,6 +2519,12 @@ impl eframe::App for AutoKeyApp {
             }
         }
 
+        // Keep profile synchronization, recording and the editors atomic with
+        // respect to a switch. Native decoration and close handling stay outside.
+        let edit_gate = self.profiles.edit_gate.clone();
+        let edit = edit_gate.lock();
+        self.sync_background_profile(ctx);
+        self.key_capture.update(&self.config);
         self.render_header(ctx);
         self.render_status_bar(ctx);
         if self.page != Page::Navigation || self.close_save.is_some() {
@@ -2499,24 +2554,37 @@ impl eframe::App for AutoKeyApp {
             }
         }
         self.render_control_settings(ctx);
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let repaint_after = if self.close_save.is_some() {
-            Duration::from_millis(25)
-        } else if minimized {
-            Duration::from_millis(1000)
-        } else if self.navigation.running() && self.page == Page::Navigation {
-            Duration::from_millis(120)
-        } else if self.mushroom.running() && self.page == Page::Mushroom {
-            Duration::from_millis(120)
-        } else if self.is_running.load(Ordering::Acquire)
-            || self.workflow_running.load(Ordering::Acquire)
-            || self.key_capture.active_slot().is_some()
-        {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(750)
-        };
-        ctx.request_repaint_after(repaint_after);
+        drop(edit);
+        if self.close_save.is_none() {
+            self.profiles.schedule_save();
+        }
+        // A bind can originate in the editor itself, after the first sync.
+        self.mushroom.sync_binding();
+        if self.mushroom.rebinding() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.close_save.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        } else if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            let panel_active = (self.navigation.running() && self.page == Page::Navigation)
+                || (self.mushroom.running() && self.page == Page::Mushroom);
+            if panel_active {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else if self.is_running.load(Ordering::Acquire)
+                || self.workflow_running.load(Ordering::Acquire)
+                || self.key_capture.active_slot().is_some()
+            {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else if !self._activation_wake.stop.load(Ordering::Acquire)
+                && self
+                    ._activation_wake
+                    .worker
+                    .as_ref()
+                    .is_none_or(|w| w.is_finished())
+            {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
     }
 }
 

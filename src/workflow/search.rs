@@ -60,7 +60,7 @@ impl Search {
         matcher: &vision::Matcher,
         task_id: Option<u64>,
         mut check: impl FnMut() -> Result<()>,
-        mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<RgbaImage>,
+        mut capture: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<Arc<RgbaImage>>,
         mut observe: impl FnMut(Arc<RgbaImage>, Option<vision::Hit>) -> T,
     ) -> Result<T> {
         let single = spec.timeout_ms.unwrap_or(0) == 0;
@@ -119,7 +119,6 @@ impl Search {
                 }
                 Ok(frame) => {
                     self.frames += 1;
-                    let frame = Arc::new(frame);
                     stage = "match";
                     let matched = if last_miss.take().as_deref() == Some(frame.as_ref()) {
                         bounded().map(|_| {

@@ -170,7 +170,7 @@ pub static STATUS: once_cell::sync::Lazy<RwLock<Status>> =
 // grayscale conversion, exact indexes, and coarse/refine scores stay identical.
 struct Detector {
     prepared: Option<Arc<screen_watch_detector::detect::PreparedDetector>>,
-    previous: Option<image::RgbaImage>,
+    previous: Option<Arc<image::RgbaImage>>,
     matches: Vec<u64>,
     tracked: Vec<screen_watch_detector::detect::Match>,
     match_ms: u64,
@@ -230,11 +230,16 @@ impl Detector {
     }
     fn scan(
         &mut self,
-        frame: image::RgbaImage,
+        frame: impl Into<Arc<image::RgbaImage>>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<(Vec<u64>, bool)> {
         check()?;
-        if self.previous.as_ref() == Some(&frame) {
+        let frame: Arc<image::RgbaImage> = frame.into();
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &frame) || **prev == *frame)
+        {
             self.match_ms = 0;
             self.diagnostic_ms = 0;
             self.text_ms = 0;
@@ -421,7 +426,7 @@ impl Session {
         binding: Arc<WindowBinding>,
         snapshot: BindingSnapshot,
     ) -> Result<Self> {
-        Self::start_with_capture(
+        Self::start_with_shared_capture(
             profile,
             config,
             preferences,
@@ -429,12 +434,13 @@ impl Session {
             binding,
             snapshot,
             |binding, snapshot, check| {
-                platform::capture_recent(binding, snapshot, Duration::from_millis(80), check)
+                platform::capture_recent_shared(binding, snapshot, Duration::from_millis(80), check)
             },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn start_with_capture(
         profile: String,
         config: Arc<RwLock<Config>>,
@@ -447,6 +453,33 @@ impl Session {
                 &BindingSnapshot,
                 &mut dyn FnMut() -> Result<()>,
             ) -> Result<image::RgbaImage>
+            + Send
+            + 'static,
+    ) -> Result<Self> {
+        Self::start_with_shared_capture(
+            profile,
+            config,
+            preferences,
+            edit_gate,
+            binding,
+            snapshot,
+            move |binding, snapshot, check| capture(binding, snapshot, check).map(Arc::new),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_shared_capture(
+        profile: String,
+        config: Arc<RwLock<Config>>,
+        preferences: Arc<RwLock<crate::config::AppPreferences>>,
+        edit_gate: Arc<Mutex<()>>,
+        binding: Arc<WindowBinding>,
+        snapshot: BindingSnapshot,
+        mut capture: impl FnMut(
+                &Arc<WindowBinding>,
+                &BindingSnapshot,
+                &mut dyn FnMut() -> Result<()>,
+            ) -> Result<Arc<image::RgbaImage>>
             + Send
             + 'static,
     ) -> Result<Self> {
